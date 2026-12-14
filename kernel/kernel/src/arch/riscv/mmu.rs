@@ -703,12 +703,7 @@ pub unsafe fn set_leaf_perms(root_phys: usize, va: usize, perms: Perms) -> bool 
 ///
 /// # Safety
 /// `root_phys` must be a live root table that actually maps `va`.
-pub unsafe fn replace_leaf(
-    root_phys: usize,
-    va: usize,
-    new_phys: usize,
-    perms: Perms,
-) -> bool {
+pub unsafe fn replace_leaf(root_phys: usize, va: usize, new_phys: usize, perms: Perms) -> bool {
     let mut table = root_phys;
     for level in (0..LEVELS).rev() {
         let index = (va >> VPN_SHIFT[level]) & INDEX_MASK;

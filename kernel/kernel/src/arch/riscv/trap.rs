@@ -402,10 +402,7 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                     if let Some(vma) = proc.address_space().find_containing(fault_va) {
                         use crate::mm::MemFlags;
                         if vma.flags().contains(MemFlags::ANONYMOUS) {
-                            if proc
-                                .address_space()
-                                .demand_zero_page(fault_va, vma.flags())
-                            {
+                            if proc.address_space().demand_zero_page(fault_va, vma.flags()) {
                                 // Repaired — `mepc` still points at the
                                 // faulting instruction and the hart retries on
                                 // return.

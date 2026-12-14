@@ -219,8 +219,10 @@ pub fn try_handle_user_store_fault(va: usize) -> bool {
 
     // Copy contents through the kernel direct map.
     unsafe {
-        let dst = kernel_phys_to_virt(super::PhysicalAddress::new(usize::try_from(new_frame).unwrap()))
-            .into_raw() as *mut u8;
+        let dst = kernel_phys_to_virt(super::PhysicalAddress::new(
+            usize::try_from(new_frame).unwrap(),
+        ))
+        .into_raw() as *mut u8;
         let src = kernel_phys_to_virt(super::PhysicalAddress::new(phys)).into_raw() as *const u8;
         core::ptr::copy_nonoverlapping(src, dst, PAGE_SIZE);
     }
@@ -229,9 +231,8 @@ pub fn try_handle_user_store_fault(va: usize) -> bool {
     share_frame(new_frame);
 
     // Swap the faulting leaf over to the new, writable frame.
-    let replaced = unsafe {
-        replace_leaf(root, va, usize::try_from(new_frame).unwrap(), new_perms)
-    };
+    let replaced =
+        unsafe { replace_leaf(root, va, usize::try_from(new_frame).unwrap(), new_perms) };
     if !replaced {
         // Should never happen — we just translated this VA successfully.
         unsafe {
@@ -257,15 +258,14 @@ mod tests {
         // 手动初始化
         if COW_REFCOUNTS.get().is_none() {
             COW_PHYS_BASE.get_or_init(|| 0x8000_0000);
-            COW_REFCOUNTS.get_or_init(|| SpinLock::new(
-                (0..256).map(|_| AtomicU16::new(0)).collect(),
-            ));
+            COW_REFCOUNTS
+                .get_or_init(|| SpinLock::new((0..256).map(|_| AtomicU16::new(0)).collect()));
         }
         let phys = 0x8000_2000; // pfn == 2
 
         // share 两次
         assert!(!share_frame(phys)); // prev=0 → false
-        assert!(share_frame(phys));  // prev=1 → true
+        assert!(share_frame(phys)); // prev=1 → true
 
         // drop 第一次: refcount 2→1
         assert!(!drop_frame_ref(phys)); // refcount 没归零

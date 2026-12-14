@@ -90,7 +90,9 @@ pub fn do_mmap(
     } else {
         aspace.mmap_min()
     };
-    let end = start.checked_add(length).ok_or(error::code::EINVAL as isize)? as usize;
+    let end = start
+        .checked_add(length)
+        .ok_or(error::code::EINVAL as isize)? as usize;
 
     match aspace.reserve(start, end, kflags) {
         Ok(_vma) => start as isize,

@@ -379,12 +379,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                 #[cfg(all(paging, target_arch = "riscv64"))]
                 {
                     if let Err(e) = unsafe {
-                        self.map_range(
-                            VirtualAddress::new(va),
-                            src_phys,
-                            P::PAGE_SIZE,
-                            cow_attr,
-                        )
+                        self.map_range(VirtualAddress::new(va), src_phys, P::PAGE_SIZE, cow_attr)
                     } {
                         return Err(e);
                     }
@@ -400,12 +395,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                     let dst = kernel_phys_to_virt(frame).into_raw() as *mut u8;
                     unsafe { core::ptr::copy_nonoverlapping(src, dst, P::PAGE_SIZE) };
                     if let Err(e) = unsafe {
-                        self.map_range(
-                            VirtualAddress::new(va),
-                            frame,
-                            P::PAGE_SIZE,
-                            cow_attr,
-                        )
+                        self.map_range(VirtualAddress::new(va), frame, P::PAGE_SIZE, cow_attr)
                     } {
                         unsafe {
                             self.allocator

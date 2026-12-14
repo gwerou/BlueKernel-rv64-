@@ -26,13 +26,13 @@ pub use stack_startup::UserStackStart;
 #[cfg(all(paging, target_arch = "riscv64"))]
 use crate::allocator::frame::BuddyPagingAlloc;
 #[cfg(all(paging, target_arch = "riscv64"))]
+use crate::allocator::BUDDY_ALLOC;
+#[cfg(all(paging, target_arch = "riscv64"))]
 use crate::arch::riscv::mmu::{flush_tlb, set_leaf_perms, translate, Perms};
 #[cfg(all(paging, target_arch = "riscv64"))]
 use crate::mm::cow;
 #[cfg(paging)]
 use crate::mm::{CachePolicy, MemType};
-#[cfg(all(paging, target_arch = "riscv64"))]
-use crate::allocator::BUDDY_ALLOC;
 #[cfg(paging)]
 use crate::{
     arch::page::PageEntry,
@@ -531,8 +531,8 @@ impl AddressSpace {
         // Zero-fill the frame through the kernel direct map (phys == virt in
         // M-mode).
         unsafe {
-            let dst = crate::mm::kernel_phys_to_virt(PhysicalAddress::new(phys)).into_raw()
-                as *mut u8;
+            let dst =
+                crate::mm::kernel_phys_to_virt(PhysicalAddress::new(phys)).into_raw() as *mut u8;
             core::ptr::write_bytes(dst, 0, PageEntry::PAGE_SIZE);
         }
 
@@ -629,11 +629,9 @@ impl AddressSpace {
         // refcount before returning the frame to buddy (or skipping free if
         // still shared).
         unsafe {
-            state.mapper.release_owned_range(
-                VirtualAddress::new(start),
-                len,
-                || flush_tlb(),
-            );
+            state
+                .mapper
+                .release_owned_range(VirtualAddress::new(start), len, || flush_tlb());
         }
         flush_tlb();
         Ok(())
@@ -752,11 +750,7 @@ impl AddressSpace {
                     if let Some((_, perms)) = unsafe { translate(parent_root_copy, va) } {
                         if perms.contains(Perms::WRITE) {
                             unsafe {
-                                set_leaf_perms(
-                                    parent_root_copy,
-                                    va,
-                                    perms.without(Perms::WRITE),
-                                );
+                                set_leaf_perms(parent_root_copy, va, perms.without(Perms::WRITE));
                             }
                         }
                     }

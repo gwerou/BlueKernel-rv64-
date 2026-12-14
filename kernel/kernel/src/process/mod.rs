@@ -75,7 +75,11 @@ impl SignalState {
     pub const fn new() -> Self {
         // Default: every signal has handler = SIG_DFL (0), no pending, no mask.
         Self {
-            sigaction: [SignalAction { sa_handler: 0, sa_mask: 0, sa_flags: 0 }; 64],
+            sigaction: [SignalAction {
+                sa_handler: 0,
+                sa_mask: 0,
+                sa_flags: 0,
+            }; 64],
             sigpending: 0,
             sigmask: 0,
         }
@@ -122,7 +126,9 @@ impl SignalFrame {
 /// path and can be wired up later.
 #[cfg(target_arch = "riscv64")]
 pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
-    let Some(proc) = current_process() else { return false };
+    let Some(proc) = current_process() else {
+        return false;
+    };
 
     // --- 1. Peek at signal state and pick a candidate.  Drop the lock before
     // doing anything that touches the user's stack or scheduler state. ---
@@ -201,7 +207,9 @@ pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
 /// restored the frame.  Paired with `try_inject_signal` above.
 #[cfg(target_arch = "riscv64")]
 pub(crate) fn pop_signal_mask(_signo: i32, sigaction_mask: u64) {
-    let Some(proc) = current_process() else { return };
+    let Some(proc) = current_process() else {
+        return;
+    };
     let mut sig = proc.signal().irqsave_lock();
     // Pop this signal's bit; also remove any bits we added from sa_mask.
     sig.sigmask &= !(1u64 << _signo as usize);
