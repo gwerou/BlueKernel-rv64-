@@ -251,15 +251,16 @@ pub fn try_handle_user_store_fault(va: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blueos_test_macro::test;
 
     // 简单的单测：不需要真 buddy heap，直接手动设置
     #[test]
     fn share_then_drop_reaches_zero() {
         // 手动初始化
         if COW_REFCOUNTS.get().is_none() {
-            COW_PHYS_BASE.get_or_init(|| 0x8000_0000);
+            COW_PHYS_BASE.call_once(|| 0x8000_0000);
             COW_REFCOUNTS
-                .get_or_init(|| SpinLock::new((0..256).map(|_| AtomicU16::new(0)).collect()));
+                .call_once(|| SpinLock::new((0..256).map(|_| AtomicU16::new(0)).collect()));
         }
         let phys = 0x8000_2000; // pfn == 2
 
