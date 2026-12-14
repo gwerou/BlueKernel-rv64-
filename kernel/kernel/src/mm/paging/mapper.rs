@@ -381,7 +381,20 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                     unsafe {
                         self.map_range(VirtualAddress::new(va), src_phys, P::PAGE_SIZE, cow_attr)?;
                     }
-                    cow::share_frame(src_phys.into_raw());
+                    // `share_frame` counts the child's new reference and reports
+                    // whether the frame was already tracked. An untracked frame
+                    // reads as refcount 0, which `cow` defines as "exclusive, one
+                    // implicit referrer" — so on the first share the parent's
+                    // reference has to be counted as well, otherwise two sharers
+                    // share one count and whichever side releases first hands the
+                    // frame back to buddy while the other keeps a live PTE into
+                    // it. That UAF only surfaces later, as corruption in an
+                    // unrelated allocation (e.g. a TinyArc whose rc already reads
+                    // 0). Once the frame is tracked every sharer is counted
+                    // individually, so later forks only add the child.
+                    if !cow::share_frame(src_phys.into_raw()) {
+                        cow::share_frame(src_phys.into_raw());
+                    }
                 }
                 #[cfg(not(all(paging, target_arch = "riscv64")))]
                 {
