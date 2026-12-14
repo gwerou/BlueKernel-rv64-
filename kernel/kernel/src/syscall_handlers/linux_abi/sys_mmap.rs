@@ -41,7 +41,11 @@ pub fn do_mmap(
     fd: i32,
     _offset: isize,
 ) -> isize {
-    use crate::{error, mm::address_space::MMAP_MIN_DEFAULT, mm::MemFlags, scheduler};
+    use crate::{
+        error,
+        mm::{address_space::MMAP_MIN_DEFAULT, MemFlags},
+        scheduler,
+    };
 
     // --- Only anonymous mappings are supported right now. ---
     if fd != -1 || flags & MAP_ANONYMOUS == 0 || flags & MAP_PRIVATE == 0 {
