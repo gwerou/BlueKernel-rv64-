@@ -617,10 +617,11 @@ impl AddressSpace {
             // If the VMA is now fully inside our range (start <= vma.start()
             // and end >= vma.end()), remove it.
             let trimmed = state.vmas.get(&key).copied();
-            if let Some(v) = trimmed {
-                if start <= v.start() && end >= v.end() {
-                    state.vmas.remove(&key);
-                }
+            if let Some(v) = trimmed
+                && start <= v.start()
+                && end >= v.end()
+            {
+                state.vmas.remove(&key);
             }
         }
 
@@ -631,7 +632,7 @@ impl AddressSpace {
         unsafe {
             state
                 .mapper
-                .release_owned_range(VirtualAddress::new(start), len, || flush_tlb());
+                .release_owned_range(VirtualAddress::new(start), len, flush_tlb);
         }
         flush_tlb();
         Ok(())
@@ -747,11 +748,11 @@ impl AddressSpace {
                     continue;
                 }
                 for va in (start..end).step_by(PageEntry::PAGE_SIZE) {
-                    if let Some((_, perms)) = unsafe { translate(parent_root_copy, va) } {
-                        if perms.contains(Perms::WRITE) {
-                            unsafe {
-                                set_leaf_perms(parent_root_copy, va, perms.without(Perms::WRITE));
-                            }
+                    if let Some((_, perms)) = unsafe { translate(parent_root_copy, va) }
+                        && perms.contains(Perms::WRITE)
+                    {
+                        unsafe {
+                            set_leaf_perms(parent_root_copy, va, perms.without(Perms::WRITE));
                         }
                     }
                 }

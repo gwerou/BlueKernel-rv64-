@@ -378,10 +378,8 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                 // shares the source PFN directly — no new frame, no memcpy.
                 #[cfg(all(paging, target_arch = "riscv64"))]
                 {
-                    if let Err(e) = unsafe {
-                        self.map_range(VirtualAddress::new(va), src_phys, P::PAGE_SIZE, cow_attr)
-                    } {
-                        return Err(e);
+                    unsafe {
+                        self.map_range(VirtualAddress::new(va), src_phys, P::PAGE_SIZE, cow_attr)?;
                     }
                     cow::share_frame(src_phys.into_raw());
                 }

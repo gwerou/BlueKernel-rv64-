@@ -308,6 +308,7 @@ macro_rules! syscall_table {
     };
 }
 
+#[allow(clippy::macro_metavars_in_unsafe)]
 #[macro_export]
 macro_rules! map_args {
     ($args:expr_2021, $idx:expr_2021) => {};
