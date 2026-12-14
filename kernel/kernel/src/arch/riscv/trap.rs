@@ -328,6 +328,20 @@ fn might_switch_context(from: &Context, ra: usize) -> usize {
 extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: usize) -> usize {
     debug_assert!(!super::local_irq_enabled());
     let sp = ctx as *const _ as usize;
+
+    // Every U-mode return path should check for pending signals before
+    // restoring the saved context.  Wrap `sp` with this helper so each arm
+    // stays a simple `=> arm_after_user_arm(ctx, sp)` or explicit `return sp`.
+    #[cfg(target_arch = "riscv64")]
+    fn arm_after_user_arm(ctx: &mut Context, sp: usize) -> usize {
+        crate::process::try_inject_signal(ctx);
+        sp
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    fn arm_after_user_arm(_ctx: &mut Context, sp: usize) -> usize {
+        sp
+    }
+
     match mcause & (INTERRUPT_MASK | 0x3f) {
         #[cfg(has_plic)]
         EXTERN_INT => {
@@ -342,7 +356,10 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
         }
         // Cause 11 (M-mode) and cause 8 (U-mode) are both `ecall`; a user
         // process raising a syscall arrives as the latter.
-        ECALL | ECALL_FROM_U => handle_ecall(ctx, cont),
+        ECALL | ECALL_FROM_U => {
+            let result = handle_ecall(ctx, cont);
+            arm_after_user_arm(ctx, result)
+        }
         // --- Copy-on-write store fault (mcause 15) on a present RO page.
         // Fork stripped W from every RW page in both parent and child tables;
         // the first writer hits a store access fault (R=1 W=0 present-page),
@@ -356,7 +373,7 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
         {
             // Fault fixed; `mepc` still points at the faulting instruction
             // and we'll return from `handle_trap` normally so the hart retries.
-            sp
+            arm_after_user_arm(ctx, sp)
         }
         // Every remaining synchronous exception from U-mode is fatal to the
         // *process*, never to the kernel. This is deliberately a whitelist of
@@ -392,7 +409,7 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                                 // Repaired — `mepc` still points at the
                                 // faulting instruction and the hart retries on
                                 // return.
-                                return sp;
+                                return arm_after_user_arm(ctx, sp);
                             } else {
                                 // OOM — fall through and kill.
                                 crate::kearly_println!(
@@ -410,6 +427,18 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                             // page is genuinely fatal.
                         }
                     }
+                }
+            }
+            // --- Last-ditch: fatal fault.  Try a registered signal handler
+            // before committing to kill.  Only the crashy fault classes get a
+            // shot — misaligned fetch/store are genuinely kernel bugs we want
+            // to catch loud, and ecall/S-mode syscalls already dispatch above.
+            #[cfg(target_arch = "riscv64")]
+            {
+                use crate::process::try_inject_signal;
+                if try_inject_signal(ctx) {
+                    // Handler injected; normal trap exit runs and we'll retry.
+                    return arm_after_user_arm(ctx, sp);
                 }
             }
             crate::kearly_println!(

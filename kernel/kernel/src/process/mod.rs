@@ -40,6 +40,174 @@ pub struct Pid(pub u32);
 
 pub const ROOT_PID: Pid = Pid(1);
 
+/// Per-process signal handler state — simplified single-buffer model for the
+/// first signal in the SIGRTMIN…SIGRTMAX range that fits in 64 bits (signals
+/// 1..63; signal 0 reserved as the null mask and must never be delivered).
+#[derive(Copy, Clone)]
+pub(crate) struct SignalAction {
+    /// Handler address in user memory.
+    ///
+    /// `0` = `SIG_DFL` (kernel default), `usize::MAX` = `SIG_IGN`. The user
+    /// side uses libc constants (`SA_DFL`, `SA_IGN`) which map into those
+    /// sentinels; we only ever compare against the two bounds.
+    pub sa_handler: usize,
+    /// Signals to block while the handler runs.
+    pub sa_mask: u64,
+    /// `SA_RESTART`, `SA_RESETHAND` etc. Low bits only; we ignore the rest.
+    pub sa_flags: u32,
+}
+
+// Rust gives it a non-exhaustive non-C-layout by default — `#[repr(C)]` makes
+// the slot predictable so we can drop the whole table into a zero-init.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub(crate) struct SignalState {
+    /// One [`SignalAction`] per POSIX signal number. We cap at 64 slots
+    /// (enough for the standard 31 regular + 31 realtime signals).
+    pub sigaction: [SignalAction; 64],
+    /// Signals that have been delivered but not yet acted on.
+    pub sigpending: u64,
+    /// Signals currently masked by this thread's `sigprocmask`.
+    pub sigmask: u64,
+}
+
+impl SignalState {
+    pub const fn new() -> Self {
+        // Default: every signal has handler = SIG_DFL (0), no pending, no mask.
+        Self {
+            sigaction: [SignalAction { sa_handler: 0, sa_mask: 0, sa_flags: 0 }; 64],
+            sigpending: 0,
+            sigmask: 0,
+        }
+    }
+}
+
+/// Stack frame we build on the user stack to deliver a signal handler.
+///
+/// When a user thread takes a signal, we snapshot its current trap frame into
+/// one of these, push it onto the user stack, and redirect `mepc` to the
+/// handler with `a0 = signo, a1 = 0, a2 = &frame`. The handler runs on that
+/// frame and when it returns (directly, or through `sigreturn`), `rt_sigreturn`
+/// copies the snapshot back into the live trap frame.
+///
+/// On rv64 this is `Context` (272 B) + `signo:i32` (4 B) + 4 B padding → 280 B,
+/// which is a whole multiple of 8 — we hand it directly to the user side.
+#[repr(C)]
+pub(crate) struct SignalFrame {
+    /// Saved trap-time context.  `sigreturn` restores from this.
+    pub ctx: crate::arch::riscv::Context,
+    /// Signal number.  Doubles as the syscall-style checksum so we can tell
+    /// whether the frame was built by us or by a foreign implementation.
+    pub signo: i32,
+}
+
+impl SignalFrame {
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+}
+
+/// Try to deliver the first pending signal we can act on.
+///
+/// Called from the trap-return path **after** the full Context has been
+/// populated.  If there is any non-masked pending signal whose handler is
+/// not `SIG_DFL` (0) or `SIG_IGN` (`usize::MAX`), this modifies `ctx` in
+/// place — snapshots the current state into a [`SignalFrame`] on the user
+/// stack, points `mepc` at the handler, and wires up the three argument
+/// registers (`a0 = signo, a1 = 0, a2 = &frame`).  Returns `true` if it did
+/// inject a handler (the caller should proceed to the normal trap exit),
+/// `false` if nothing needed doing (caller may fall through to the fatal arm
+/// if we were invoked from there).
+///
+/// **Only rv64**.  `Context` is an arch-specific shape and we don't try to
+/// abstract over it here.  AArch64 follows the same layout in its user syscall
+/// path and can be wired up later.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
+    let Some(proc) = current_process() else { return false };
+
+    // --- 1. Peek at signal state and pick a candidate.  Drop the lock before
+    // doing anything that touches the user's stack or scheduler state. ---
+    let (signo, action) = {
+        let mut sig = proc.signal().irqsave_lock();
+        let pending = sig.sigpending & !sig.sigmask;
+        if pending == 0 {
+            return false;
+        }
+        let mut signo: i32 = -1;
+        for i in 1..64 {
+            if pending & (1u64 << i) != 0 {
+                signo = i as i32;
+                break;
+            }
+        }
+        if signo < 0 {
+            return false;
+        }
+        let bit = 1u64 << signo as usize;
+        sig.sigpending &= !bit; // consume — we're acting on it now
+        let action = sig.sigaction[signo as usize]; // Copy
+        if action.sa_handler == 0 {
+            drop(sig);
+            return false; // SIG_DFL → caller decides to kill
+        }
+        if action.sa_handler == usize::MAX {
+            // SIG_IGN — already consumed the pending bit; done.
+            return false;
+        }
+        (signo, action)
+    };
+
+    // --- 2. Build SignalFrame on the user stack.  No locks held. ---
+    let user_sp = ctx.mscratch;
+    let new_sp = (user_sp - SignalFrame::SIZE) & !15usize;
+    let frame_addr = new_sp;
+
+    // SAFETY: `new_sp` is inside the current user address space (we took it
+    // from `mscratch`, saved on trap entry pointing at the user stack).
+    // The address space stays committed — we hold no scheduler lock and the
+    // trap entry disabled interrupts for us.
+    let frame_ptr = frame_addr as *mut SignalFrame;
+    unsafe {
+        let mut frame = core::ptr::read(frame_ptr);
+        frame.ctx = *ctx;
+        frame.signo = signo;
+        core::ptr::write(frame_ptr, frame);
+    }
+
+    // --- 3. Redirect the trap frame into the handler. ---
+    ctx.a0 = signo as usize;
+    ctx.a1 = 0;
+    ctx.a2 = frame_addr;
+    ctx.mscratch = new_sp;
+    ctx.mepc = action.sa_handler;
+
+    // --- 4. Push the signal's own bit + sa_mask onto the per-process mask
+    // so a recursive delivery blocks the handler we just set up. ---
+    {
+        let mut sig = proc.signal().irqsave_lock();
+        sig.sigmask |= 1u64 << signo as usize;
+        sig.sigmask |= action.sa_mask;
+    }
+
+    crate::kearly_println!(
+        "inject_signal: sig={} handler=0x{:x} frame=0x{:x}",
+        signo,
+        action.sa_handler,
+        frame_addr,
+    );
+    true
+}
+
+/// Remove the signal's bit from the process mask after `sigreturn` has
+/// restored the frame.  Paired with `try_inject_signal` above.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn pop_signal_mask(_signo: i32, sigaction_mask: u64) {
+    let Some(proc) = current_process() else { return };
+    let mut sig = proc.signal().irqsave_lock();
+    // Pop this signal's bit; also remove any bits we added from sa_mask.
+    sig.sigmask &= !(1u64 << _signo as usize);
+    sig.sigmask &= !sigaction_mask;
+}
+
 #[inline]
 pub fn current_process() -> Option<Arc<Process>> {
     scheduler::current_thread_ref().process()
@@ -321,6 +489,8 @@ pub struct Process {
     // This process's open-file table.
     #[cfg(enable_vfs)]
     fd_manager: SpinLock<FdManager>,
+    // Signal handlers and pending state for this process.
+    signal: SpinLock<SignalState>,
 }
 
 // SAFETY: `Process` would otherwise be `!Send` only because `threads` holds a
@@ -354,6 +524,8 @@ impl Process {
 
             #[cfg(enable_vfs)]
             fd_manager: SpinLock::new(FdManager::new()),
+
+            signal: SpinLock::new(SignalState::new()),
         });
         // SAFETY: `arc` is the sole strong ref and is not yet observable by any
         // other thread, so this `&mut Process` aliases no live reference.
@@ -371,6 +543,13 @@ impl Process {
         let child_as = Arc::new(AddressSpace::new()?);
         #[cfg(paging)]
         AddressSpace::duplicate_from(&child_as, &parent.address_space)?;
+        // Signal state — copy handler table and mask, but the child starts
+        // with no pending signals of its own.
+        let parent_sig = parent.signal.irqsave_lock();
+        let mut child_sig = *parent_sig;
+        child_sig.sigpending = 0;
+        drop(parent_sig);
+
         let arc = Arc::new(Self {
             pid,
             topology: SpinLock::new(ProcessTopology {
@@ -384,6 +563,8 @@ impl Process {
             address_space: child_as,
             #[cfg(enable_vfs)]
             fd_manager: SpinLock::new(parent.fd_manager.irqsave_lock().clone()),
+
+            signal: SpinLock::new(child_sig),
         });
         // SAFETY: `arc` is the sole strong ref and is not yet observable.
         let p = unsafe { Arc::as_ptr(&arc).cast_mut().as_mut().unwrap() };
@@ -398,6 +579,14 @@ impl Process {
 
     pub fn parent(&self) -> Option<Arc<Process>> {
         self.topology.irqsave_read().parent.upgrade()
+    }
+
+    /// Access this process's signal state.  Callers take the returned
+    /// `SpinLockGuard` (via `irqsave_lock()`) under whatever context they
+    /// already hold; the spin lock itself is IRQ-safe and cheap for short
+    /// reads/writes of the `sigaction[]` table or pending mask.
+    pub(crate) fn signal(&self) -> &SpinLock<SignalState> {
+        &self.signal
     }
 
     /// Set this process's parent pointer
