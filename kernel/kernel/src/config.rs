@@ -41,4 +41,14 @@ pub const DEFAULT_STACK_SIZE: usize = 16 << 10;
 #[cfg(all(not(debug_assertions), target_pointer_width = "64"))]
 pub const DEFAULT_STACK_SIZE: usize = 8 << 10;
 
+/// Stack size for the deferred-cleanup worker thread.
+///
+/// The worker runs `Group`/application teardown, which drops the application
+/// owner and with it an address space: a recursive page-table walk plus one
+/// frame release per mapping. That does not fit in `SYSTEM_THREAD_STACK_SIZE`,
+/// which is only one page in optimised builds (4 KiB vs 32 KiB in debug), so
+/// the teardown happily ran off the end of its stack and corrupted whatever
+/// followed it — Thread objects, buddy metadata, intrusive-heap nodes.
+pub const DEFERRED_CLEANUP_STACK_SIZE: usize = 32 << 10;
+
 pub const SOFT_TIMER_THREAD_PRIORITY: ThreadPriority = 0;

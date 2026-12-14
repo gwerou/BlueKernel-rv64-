@@ -88,8 +88,8 @@ fn ensure_worker() -> Result<(), CleanupError> {
     let _irq = DisableInterruptGuard::new();
     STARTED
         .try_call_once(|| {
-            let stack =
-                Stack::from_size(config::SYSTEM_THREAD_STACK_SIZE).ok_or(CleanupError::NoMemory)?;
+            let stack = Stack::from_size(config::DEFERRED_CLEANUP_STACK_SIZE)
+                .ok_or(CleanupError::NoMemory)?;
             let mut worker = Builder::new(Entry::C(run)).set_stack(stack).build();
             if scheduler::queue_ready_thread(IDLE, worker.clone()).is_err() {
                 GlobalQueueVisitor::remove(&mut worker);
