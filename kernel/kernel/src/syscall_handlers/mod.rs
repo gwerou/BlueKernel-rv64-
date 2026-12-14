@@ -879,11 +879,10 @@ fn execve_impl(
 ) -> core::ffi::c_long {
     use core::ffi::{c_char, c_long, CStr};
 
-    // The loader backend and the native code cache are arch-neutral: the profile
-    // comes from `loader::load_request()` and the cache is `KernelCodeCache`,
-    // which does `fence.i` on RISC-V and D-/I-cache maintenance on AArch64. Any
-    // configuration with paging + VFS + USER_MODE can therefore replace its
-    // image; everything else keeps ENOSYS rather than pretending to load.
+    // `load_user_elf` resolves PT_INTERP and maps the ELF interpreter from the
+    // rootfs; its code-cache backend is arch-neutral (fence.i on RISC-V,
+    // D-/I-cache maintenance on AArch64). Requires paging + VFS + USER_MODE;
+    // everything else keeps ENOSYS rather than pretending to load.
     #[cfg(not(all(paging, enable_vfs, user_mode)))]
     {
         -(libc::ENOSYS as c_long)
@@ -892,16 +891,11 @@ fn execve_impl(
     {
         use crate::{
             arch,
-            loader::{
-                adapters::{KernelCodeCache, VfsElfReader},
-                load_request,
-            },
-            mm::AddressSpaceImageAllocator,
+            loader::{adapters::VfsElfReader, load_user_elf, startup::build_elf_user_stack},
             process::current_process,
             vfs,
         };
-        use alloc::{sync::Arc, vec, vec::Vec};
-        use blueos_loader::memory::TargetAddress;
+        use alloc::{string::String, sync::Arc, vec, vec::Vec};
 
         // --- 0. Grab the current process early so we can validate user pointers ---
         let Some(proc) = current_process() else {
@@ -928,7 +922,7 @@ fn execve_impl(
             return -(libc::EFAULT as c_long);
         }
         let path_str = match unsafe { CStr::from_ptr(path) }.to_str() {
-            Ok(s) => s,
+            Ok(s) => String::from(s),
             Err(_) => return -(libc::EINVAL as c_long),
         };
         log::info!("execve: replacing image with {}", path_str);
@@ -967,7 +961,7 @@ fn execve_impl(
         };
 
         // --- 2. Open the executable and wrap it for the loader -------------
-        let file = match vfs::open_path(path_str, libc::O_RDONLY, 0) {
+        let file = match vfs::open_path(&path_str, libc::O_RDONLY, 0) {
             Ok(f) => f,
             Err(e) => return -(e.to_errno() as c_long),
         };
@@ -986,69 +980,33 @@ fn execve_impl(
             return -(libc::ENOMEM as c_long);
         }
 
-        arch::switch_user_address_space(None, Some(new_aspace.root_address()));
-
-        let loaded = match blueos_loader::load_elf(
-            reader,
-            load_request(),
-            AddressSpaceImageAllocator::new(new_aspace.clone()),
-            &mut KernelCodeCache::new(),
-        ) {
+        let old_root = proc.address_space().root_address();
+        let loaded = match load_user_elf(reader, &new_aspace, Some(old_root)) {
             Ok(l) => l,
             Err(err) => {
-                arch::switch_user_address_space(Some(new_aspace.root_address()), None);
                 log::warn!("execve: loader pipeline failed: {:?}", err);
                 return -(libc::ENOEXEC as c_long);
             }
         };
 
-        // Load complete: drop back to kernel-only TTBR0 for stack-frame
-        // construction and entry extraction (all kernel-side work).
-        arch::switch_user_address_space(Some(new_aspace.root_address()), None);
-
-        let entry: TargetAddress = match loaded.entry() {
-            Some(e) => e,
-            None => {
-                log::warn!("execve: ELF has no entry point");
-                return -(libc::ENOEXEC as c_long);
-            }
-        };
-        let pc = entry.get() as usize;
+        let pc = loaded.entry().get() as usize;
 
         // --- 4. Build the ELF startup stack frame (argc/argv/envp/auxv) ----
         //
-        // Borrow the owned Vec<u8> slices as &[&[u8]] for build_user_stack.
+        // Borrow the copies made before replacing the active user table.
         let argv_refs: Vec<&[u8]> = argv_vec.iter().map(|v| v.as_slice()).collect();
         let envp_refs: Vec<&[u8]> = envp_vec.iter().map(|v| v.as_slice()).collect();
-        // auxv: AT_PAGESZ. A full libc startup also wants AT_PHDR/AT_ENTRY/
-        // AT_RANDOM etc.; those are left as a follow-up — the current
-        // init_user_app path passes an empty auxv, so this is already a
-        // strict superset.
-        // AT_PAGESZ: the page size. `MMAP_MIN_DEFAULT` is `PageEntry::PAGE_SIZE`
-        // (4096 on aarch64 4k granule), the canonical page size used throughout
-        // the address-space layer.
-        let pagesz = crate::mm::address_space::MMAP_MIN_DEFAULT;
-        // ELF auxiliary vector key constants (canonical glibc/ELF values; the
-        // vendored libc in this tree does not export them).
-        const AT_PHDR: usize = 3;
-        const AT_PHNUM: usize = 4;
-        const AT_PHENT: usize = 5;
-        const AT_PAGESZ: usize = 6;
-        const AT_ENTRY: usize = 9;
-
-        // auxv: AT_PAGESZ is always present; AT_PHDR/AT_PHNUM/AT_PHENT come
-        // from `LoadedImage::program_headers()` and AT_ENTRY from
-        // `LoadedImage::entry()`.  The program-header table lives in the
-        // mapped image, so its `TargetAddress` is already a user VA.
-        let mut auxv: Vec<(usize, usize)> = vec![(AT_PAGESZ, pagesz)];
-        auxv.push((AT_ENTRY, pc));
-        if let Some(phtab) = loaded.program_headers() {
-            auxv.push((AT_PHDR, phtab.address().get() as usize));
-            auxv.push((AT_PHNUM, phtab.count() as usize));
-            auxv.push((AT_PHENT, phtab.entry_size() as usize));
-        }
-
-        let start = match new_aspace.build_user_stack(&argv_refs, &envp_refs, &auxv) {
+        // `build_elf_user_stack` derives the full auxv (AT_PHDR/AT_ENTRY/
+        // AT_BASE for the interpreter/AT_RANDOM) from the loaded image via the
+        // shared encoder, and sets AT_ENTRY to the interpreter entry when a
+        // PT_INTERP is present. Keep arch-neutral code-cache semantics.
+        let start = match build_elf_user_stack(
+            &new_aspace,
+            &loaded,
+            &argv_refs,
+            &envp_refs,
+            path_str.as_bytes(),
+        ) {
             Ok(s) => s,
             Err(_) => {
                 log::warn!("execve: build_user_stack failed");
@@ -1077,13 +1035,11 @@ fn execve_impl(
             proc.fd_manager().irqsave_lock().close_cloexec_fds();
         }
 
-        // Keep the loaded image's backing mapping alive for the life of the
-        // new image (mirrors init_user_app: LoadedImage has no
-        // take-ownership accessor, so forget it to skip the mapping's Drop).
+        // Keep the startup mappings live until address-space ownership is available.
         core::mem::forget(loaded);
 
         // --- 7. Activate the NEW address space for the eret return ---------
-        arch::switch_user_address_space(None, Some(new_aspace_root));
+        arch::switch_user_address_space(Some(old_root), Some(new_aspace_root));
 
         // `old_aspace` drops here (after the irqsave guard releases): its Arc
         // refcount falls, and with no sibling threads holding it the old page
