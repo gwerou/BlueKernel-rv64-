@@ -308,14 +308,21 @@ macro_rules! syscall_table {
     };
 }
 
-#[allow(clippy::macro_metavars_in_unsafe)]
 #[macro_export]
 macro_rules! map_args {
     ($args:expr_2021, $idx:expr_2021) => {};
     ($args:expr_2021, $idx:expr_2021, $arg:ident, $argty:ty $(, $tailarg:ident, $tailargty:ty)*) => {
-        let $arg = unsafe { core::mem::transmute_copy::<usize, $argty>(&$args[$idx]) };
+        let $arg = crate::syscall_handlers::transmute_usize::<$argty>(&$args[$idx]);
         map_args!($args, $idx+1 $(, $tailarg, $tailargty)*);
     };
+}
+
+/// Helper for `map_args!` — reads a `usize` slot as a caller-chosen copy type.
+/// Wraps the `transmute_copy` so the public macro doesn't splice a user
+/// metavariable directly inside an `unsafe` block (clippy::macro_metavars_in_unsafe).
+#[inline]
+pub(crate) fn transmute_usize<T: Copy>(v: &usize) -> T {
+    unsafe { core::mem::transmute_copy::<usize, T>(v) }
 }
 
 // A helper macro to implement syscall handler quickly.
@@ -1191,7 +1198,7 @@ define_syscall_handler!(
     signalaction(signum: c_int, act: *const c_void, oact: *mut c_void) -> c_int {
         use crate::process::{current_process, SignalAction};
 
-        if signum < 1 || signum > 63 {
+        if !(1..=63).contains(&signum) {
             return -(libc::EINVAL as c_int);
         }
         let Some(proc) = current_process() else {
