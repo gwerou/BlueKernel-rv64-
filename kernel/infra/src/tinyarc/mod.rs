@@ -209,7 +209,8 @@ impl<T: Sized> Clone for TinyArc<T> {
         assert!(
             old >= 1,
             "TinyArc::clone on already-dropped value: inner={:p} old_rc={}",
-            self.inner, old
+            self.inner,
+            old
         );
         TinyArc { inner: self.inner }
     }
@@ -224,7 +225,8 @@ impl<T: Sized> Drop for TinyArc<T> {
         assert!(
             old_val >= 1,
             "TinyArc::drop old_val={} < 1 inner={:p} — double drop or UAF",
-            old_val, self.inner
+            old_val,
+            self.inner
         );
         if old_val != 1 {
             return;
