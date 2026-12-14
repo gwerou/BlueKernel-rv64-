@@ -206,7 +206,7 @@ impl<T: Sized> Clone for TinyArc<T> {
         let old = unsafe { self.inner.as_ref() }
             .rc
             .fetch_add(1, Ordering::Relaxed);
-        assert!(old >= 1);
+        assert!(old >= 1, "TinyArc::clone on already-dropped value");
         TinyArc { inner: self.inner }
     }
 }
