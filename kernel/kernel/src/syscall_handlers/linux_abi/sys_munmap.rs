@@ -23,8 +23,7 @@ use crate::syscall_handlers::{map_args, Context};
 
 #[inline]
 pub fn do_munmap(addr: usize, length: usize) -> isize {
-    use crate::error;
-    use crate::scheduler;
+    use crate::{error, scheduler};
 
     let page_size = crate::arch::page::PageEntry::PAGE_SIZE;
     if length == 0 || length & (page_size - 1) != 0 || addr & (page_size - 1) != 0 {
