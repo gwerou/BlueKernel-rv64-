@@ -541,7 +541,7 @@ pub(crate) extern "C" fn restore_context_with_hook(hook: *mut ContextSwitchHookH
 // thread mode or in the first level ISR.
 #[cfg_attr(target_pointer_width = "64", repr(C, align(16)))]
 #[cfg_attr(target_pointer_width = "32", repr(C, align(8)))]
-#[derive(Default, Debug)]
+#[derive(Copy, Clone, Default, Debug)]
 pub(crate) struct Context {
     pub ra: usize,
     pub mepc: usize,

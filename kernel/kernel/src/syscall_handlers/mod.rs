@@ -1151,8 +1151,54 @@ define_syscall_handler!(
     }
 );
 define_syscall_handler!(
-    signalaction(_signum: c_int, _act: *const c_void, _oact: *mut c_void) -> c_int {
-        // TODO: implement signalaction
+    signalaction(signum: c_int, act: *const c_void, oact: *mut c_void) -> c_int {
+        use crate::process::{current_process, SignalAction};
+
+        if !(1..=63).contains(&signum) {
+            return -(libc::EINVAL as c_int);
+        }
+        let Some(proc) = current_process() else {
+            return -(libc::EPERM as c_int);
+        };
+
+        // Linux sigaction layout: { sa_handler: usize, sa_flags: i32, sa_mask: sigset_t (u64), sa_restorer: *const c_void }.
+        // We read the first three fields.
+        let act = act as *const u64;
+        let new_action: Option<SignalAction> = if !act.is_null() {
+            // SAFETY: caller-provided pointer in user memory; we read it
+            // under the current process's address space which is currently
+            // active.  The handler is only meaningful for this process.
+            unsafe {
+                let handler: usize = core::ptr::read_unaligned(act) as usize;
+                let flags: u32 = core::ptr::read_unaligned(act.add(1)) as u32;
+                let mask: u64 = core::ptr::read_unaligned(act.add(2));
+                // SIGKILL (9) and SIGSTOP (19) may not be caught/ignored.
+                if (signum == 9 || signum == 19) && handler != 0 && handler != usize::MAX {
+                    return -(libc::EINVAL as c_int);
+                }
+                Some(SignalAction {
+                    sa_handler: handler,
+                    sa_mask: mask,
+                    sa_flags: flags,
+                })
+            }
+        } else {
+            None
+        };
+
+        let mut sig = proc.signal().irqsave_lock();
+        let old = sig.sigaction[signum as usize];
+        if !oact.is_null() {
+            unsafe {
+                let out = oact as *mut u64;
+                core::ptr::write_unaligned(out, old.sa_handler as u64);
+                core::ptr::write_unaligned(out.add(1), old.sa_flags as u64);
+                core::ptr::write_unaligned(out.add(2), old.sa_mask);
+            }
+        }
+        if let Some(a) = new_action {
+            sig.sigaction[signum as usize] = a;
+        }
         0
     }
 );
@@ -1162,17 +1208,69 @@ define_syscall_handler!(
     }
 );
 define_syscall_handler!(
-    sigpending(_set: *mut libc::sigset_t) -> c_int {
+    sigpending(set: *mut libc::sigset_t) -> c_int {
+        use crate::process::current_process;
+        let Some(proc) = current_process() else { return -(libc::EPERM as c_int) };
+        let sig = proc.signal().irqsave_lock();
+        let pending = sig.sigpending;
+        drop(sig);
+        if !set.is_null() {
+            unsafe { core::ptr::write_unaligned(set as *mut u64, pending) };
+        }
         0
     }
 );
 define_syscall_handler!(
-    sigprocmask(_how: c_int, _set: *const libc::sigset_t, _oldset: *mut libc::sigset_t) -> c_int {
+    sigprocmask(how: c_int, set: *const libc::sigset_t, oldset: *mut libc::sigset_t) -> c_int {
+        use crate::process::current_process;
+
+        // Linux glibc/headers use { SIG_BLOCK = 0, SIG_UNBLOCK = 1, SIG_SETMASK = 2 }.
+        const SIG_BLOCK: c_int = 0;
+        const SIG_UNBLOCK: c_int = 1;
+        const SIG_SETMASK: c_int = 2;
+
+        let Some(proc) = current_process() else {
+            return -(libc::EPERM as c_int);
+        };
+        let set_mask: u64 = if !set.is_null() {
+            // SAFETY: caller-provided `sigset_t`; we read it under the
+            // current address space.  On rv64 libc's sigset_t is a 64-bit mask.
+            unsafe { core::ptr::read_unaligned(set as *const u64) }
+        } else {
+            0
+        };
+
+        let mut sig = proc.signal().irqsave_lock();
+        let old = sig.sigmask;
+        if !oldset.is_null() {
+            unsafe { core::ptr::write_unaligned(oldset as *mut u64, old) };
+        }
+        match how {
+            SIG_BLOCK => sig.sigmask |= set_mask,
+            SIG_UNBLOCK => sig.sigmask &= !set_mask,
+            SIG_SETMASK => sig.sigmask = set_mask,
+            _ => return -(libc::EINVAL as c_int),
+        }
         0
     }
 );
 define_syscall_handler!(
-    sigqueueinfo(_pid: c_int, _sig: c_int, _info: *const c_void) -> c_int {
+    sigqueueinfo(tid: c_int, sig: c_int, _info: *const c_void) -> c_int {
+        use crate::process::current_process;
+        let Some(proc) = current_process() else { return -(libc::EPERM as c_int) };
+        // `sigqueueinfo` is typically invoked as `rt_sigqueueinfo(pid, sig, info)`.
+        // We accept either the thread's own pid/tid or any of the process's tids;
+        // other targets would need a separate task lookup which we defer.
+        let my_pid = proc.pid().0 as c_int;
+        let cur_tid: c_int = crate::thread::Thread::id(crate::scheduler::current_thread_ref()) as c_int;
+        if tid != cur_tid && tid != my_pid {
+            return -(libc::ESRCH as c_int);
+        }
+        if sig <= 0 || sig > 63 {
+            return -(libc::EINVAL as c_int);
+        }
+        let mut s = proc.signal().irqsave_lock();
+        s.sigpending |= 1u64 << sig as usize;
         0
     }
 );
