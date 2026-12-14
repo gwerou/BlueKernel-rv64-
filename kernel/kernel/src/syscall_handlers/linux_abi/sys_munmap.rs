@@ -12,11 +12,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::syscall_handlers::Context;
+//! `munmap` — release a virtual-address range and its backing pages.
+//!
+//! Delegates to `AddressSpace::release_range`, which drops VMA entries,
+//! clears present PTEs and decrements each frame's COW refcount before
+//! returning it to the buddy pool (or skipping free if the frame is still
+//! shared with a sibling address space).
+
+use crate::syscall_handlers::{map_args, Context};
 
 #[inline]
 pub fn do_munmap(addr: usize, length: usize) -> isize {
-    todo!()
+    use crate::error;
+    use crate::scheduler;
+
+    let page_size = crate::arch::page::PageEntry::PAGE_SIZE;
+    if length == 0 || length & (page_size - 1) != 0 || addr & (page_size - 1) != 0 {
+        return error::code::EINVAL as isize;
+    }
+
+    let thread = scheduler::current_thread_ref();
+    let proc = match thread.process() {
+        Some(p) => p,
+        None => return error::code::EINVAL as isize,
+    };
+
+    match proc.address_space().release_range(addr, length) {
+        Ok(()) => 0,
+        Err(e) => e as isize,
+    }
 }
 
 #[inline]
