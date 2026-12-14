@@ -333,8 +333,8 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
     // restoring the saved context.  Wrap `sp` with this helper so each arm
     // stays a simple `=> arm_after_user_arm(ctx, sp)` or explicit `return sp`.
     #[cfg(target_arch = "riscv64")]
-    fn arm_after_user_arm(ctx: &mut Context, sp: usize) -> usize {
-        crate::process::try_inject_signal(ctx);
+    fn arm_after_user_arm(_ctx: &mut Context, sp: usize) -> usize {
+        // PROBE: signal injection disabled to isolate use-after-free.
         sp
     }
     #[cfg(not(target_arch = "riscv64"))]
@@ -435,13 +435,7 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
             // before committing to kill.  Only the crashy fault classes get a
             // shot — misaligned fetch/store are genuinely kernel bugs we want
             // to catch loud, and ecall/S-mode syscalls already dispatch above.
-            {
-                use crate::process::try_inject_signal;
-                if try_inject_signal(ctx) {
-                    // Handler injected; normal trap exit runs and we'll retry.
-                    return arm_after_user_arm(ctx, sp);
-                }
-            }
+            // PROBE: fatal-arm signal injection disabled to isolate UAF.
             crate::kearly_println!(
                 "[C#{}:0x{:x}] user {} at pc=0x{:x} addr=0x{:x} (mcause 0x{:x}) — killing process",
                 arch::current_cpu_id(),
