@@ -19,26 +19,26 @@
 //! returning it to the buddy pool (or skipping free if the frame is still
 //! shared with a sibling address space).
 
-use crate::syscall_handlers::{map_args, Context};
+use crate::syscall_handlers::Context;
 
 #[inline]
 pub fn do_munmap(addr: usize, length: usize) -> isize {
-    use crate::{error, scheduler};
+    use crate::{error, mm::address_space::MMAP_MIN_DEFAULT, scheduler};
 
-    let page_size = crate::arch::page::PageEntry::PAGE_SIZE;
+    let page_size = MMAP_MIN_DEFAULT;
     if length == 0 || length & (page_size - 1) != 0 || addr & (page_size - 1) != 0 {
-        return error::code::EINVAL as isize;
+        return error::code::EINVAL.to_errno() as isize;
     }
 
     let thread = scheduler::current_thread_ref();
     let proc = match thread.process() {
         Some(p) => p,
-        None => return error::code::EINVAL as isize,
+        None => return error::code::EINVAL.to_errno() as isize,
     };
 
     match proc.address_space().release_range(addr, length) {
         Ok(()) => 0,
-        Err(e) => e as isize,
+        Err(e) => e.to_errno() as isize,
     }
 }
 

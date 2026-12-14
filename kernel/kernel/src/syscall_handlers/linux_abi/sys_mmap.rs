@@ -18,7 +18,7 @@
 //! the demand-paging path only allocates zero-filled frames for anonymous
 //! VMAs.  This is the minimal POSIX subset required by the fork+COW path.
 
-use crate::syscall_handlers::{map_args, Context};
+use crate::syscall_handlers::Context;
 
 // --- Linux mmap constants (RV64 ABI). ---
 const PROT_NONE: usize = 0;
@@ -41,22 +41,22 @@ pub fn do_mmap(
     fd: i32,
     _offset: isize,
 ) -> isize {
-    use crate::{error, mm::MemFlags, scheduler};
+    use crate::{error, mm::address_space::MMAP_MIN_DEFAULT, mm::MemFlags, scheduler};
 
     // --- Only anonymous mappings are supported right now. ---
     if fd != -1 || flags & MAP_ANONYMOUS == 0 || flags & MAP_PRIVATE == 0 {
-        return error::code::EINVAL as isize;
+        return error::code::EINVAL.to_errno() as isize;
     }
 
     // --- Length must be page-aligned and non-zero. ---
-    let page_size = crate::arch::page::PageEntry::PAGE_SIZE;
+    let page_size = MMAP_MIN_DEFAULT;
     if length == 0 || length & (page_size - 1) != 0 {
-        return error::code::EINVAL as isize;
+        return error::code::EINVAL.to_errno() as isize;
     }
 
     // --- Translate `prot` into kernel `MemFlags`. ---
     if prot == PROT_NONE {
-        return error::code::EINVAL as isize;
+        return error::code::EINVAL.to_errno() as isize;
     }
     let mut kflags = MemFlags::ANONYMOUS;
     if prot & PROT_READ != 0 {
@@ -72,7 +72,7 @@ pub fn do_mmap(
     let thread = scheduler::current_thread_ref();
     let proc = match thread.process() {
         Some(p) => p,
-        None => return error::code::EINVAL as isize,
+        None => return error::code::EINVAL.to_errno() as isize,
     };
 
     // Pick a VA.  MAP_FIXED forces `addr` (after page-align); otherwise
@@ -82,15 +82,16 @@ pub fn do_mmap(
     let start = if flags & MAP_FIXED != 0 {
         let aligned = addr & !(page_size - 1);
         if aligned != addr {
-            return error::code::EINVAL as isize;
+            return error::code::EINVAL.to_errno() as isize;
         }
         aligned
     } else {
         aspace.mmap_min()
     };
-    let end = start
-        .checked_add(length)
-        .ok_or(error::code::EINVAL as isize)? as usize;
+    let end = match start.checked_add(length) {
+        Some(e) => e,
+        None => return error::code::EINVAL.to_errno() as isize,
+    };
 
     match aspace.reserve(start, end, kflags) {
         Ok(_vma) => start as isize,

@@ -398,32 +398,25 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
             if (cause == 12 || cause == 13) {
                 let fault_va = mtval;
                 let thread = scheduler::current_thread_ref();
-                if let Some(proc) = thread.process() {
-                    if let Some(vma) = proc.address_space().find_containing(fault_va) {
-                        use crate::mm::MemFlags;
-                        if vma.flags().contains(MemFlags::ANONYMOUS) {
-                            if proc.address_space().demand_zero_page(fault_va, vma.flags()) {
-                                // Repaired — `mepc` still points at the
-                                // faulting instruction and the hart retries on
-                                // return.
-                                return arm_after_user_arm(ctx, sp);
-                            } else {
-                                // OOM — fall through and kill.
-                                crate::kearly_println!(
-                                    "[C#{}:0x{:x}] demand paging OOM at pc=0x{:x} va=0x{:x}",
-                                    arch::current_cpu_id(),
-                                    Thread::id(scheduler::current_thread_ref()),
-                                    ctx.mepc,
-                                    fault_va,
-                                );
-                                scheduler::retire_me();
-                            }
-                        } else {
-                            // VMA covers the VA but isn't anonymous — file
-                            // mapping or image text/rodata without a present
-                            // page is genuinely fatal.
-                        }
+                use crate::mm::MemFlags;
+                if let Some(proc) = thread.process()
+                    && let Some(vma) = proc.address_space().find_containing(fault_va)
+                    && vma.flags().contains(MemFlags::ANONYMOUS)
+                {
+                    if proc.address_space().demand_zero_page(fault_va, vma.flags()) {
+                        // Repaired — `mepc` still points at the faulting
+                        // instruction and the hart retries on return.
+                        return arm_after_user_arm(ctx, sp);
                     }
+                    // OOM — fall through and kill.
+                    crate::kearly_println!(
+                        "[C#{}:0x{:x}] demand paging OOM at pc=0x{:x} va=0x{:x}",
+                        arch::current_cpu_id(),
+                        Thread::id(scheduler::current_thread_ref()),
+                        ctx.mepc,
+                        fault_va,
+                    );
+                    scheduler::retire_me();
                 }
             }
             // --- Last-ditch: fatal fault.  Try a registered signal handler

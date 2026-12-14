@@ -308,6 +308,7 @@ macro_rules! syscall_table {
     };
 }
 
+#[macro_export]
 macro_rules! map_args {
     ($args:expr_2021, $idx:expr_2021) => {};
     ($args:expr_2021, $idx:expr_2021, $arg:ident, $argty:ty $(, $tailarg:ident, $tailargty:ty)*) => {
