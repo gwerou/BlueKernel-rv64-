@@ -155,7 +155,7 @@ impl BuddyTranslation {
 /// instead of letting the damage surface somewhere unrelated later.
 const GUARD_WORDS: usize = 1024; // 65536 pages
 static GUARD_BITS: [core::sync::atomic::AtomicU64; GUARD_WORDS] =
-    [core::sync::atomic::AtomicU64::new(0); GUARD_WORDS];
+    [const { core::sync::atomic::AtomicU64::new(0) }; GUARD_WORDS];
 
 fn guard_range(pfn: usize, order: usize) -> core::ops::Range<usize> {
     let pages = 1usize << order;
@@ -266,13 +266,10 @@ impl BuddyHeap {
     }
 
     pub(in crate::allocator) fn alloc_pages_pfn(&self, order: usize) -> Option<usize> {
-        self.allocator
-            .irqsave_lock()
-            .alloc_pages(order)
-            .map(|f| {
-                guard_alloc(f.pfn(), order);
-                f.pfn()
-            })
+        self.allocator.irqsave_lock().alloc_pages(order).map(|f| {
+            guard_alloc(f.pfn(), order);
+            f.pfn()
+        })
     }
 
     #[allow(dead_code)]
