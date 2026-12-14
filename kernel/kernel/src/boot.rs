@@ -301,7 +301,21 @@ fn init_user_app() {
         log::warn!("init_user_app: init_user_stack failed: {}", err);
         return;
     }
-    let start = match aspace.build_user_stack(&[LAUNCHER_ARGV0], &[], &[]) {
+    // The embedded launcher is started with just argv[0] and no auxv; the
+    // arch-neutral `StartupArguments` builder fills AT_NULL (and, when the
+    // image is loaded via `build_elf_user_stack`, the full auxv). This cold
+    // path predates image loading, so supply the minimal argument set here.
+    let argv: [&[u8]; 1] = [LAUNCHER_ARGV0];
+    let envp: [&[u8]; 0] = [];
+    let auxv: [blueos_header::startup::AuxvEntry; 0] = [];
+    let args = blueos_header::startup::StartupArguments {
+        argv: &argv,
+        envp: &envp,
+        auxv: &auxv,
+        execfn: None,
+        random: None,
+    };
+    let start = match aspace.build_user_stack(&args) {
         Ok(start) => start,
         Err(err) => {
             log::warn!("init_user_app: build_user_stack failed: {}", err);
