@@ -148,6 +148,52 @@ impl BuddyTranslation {
 }
 
 /// Kernel synchronization and physical-address wrapper for the raw buddy.
+/// Diagnostic page-allocation bitmap (probe only, not for production).
+///
+/// One bit per physical page, indexed by pfn. Catches a block being handed out
+/// twice or freed while never allocated, and reports the first occurrence
+/// instead of letting the damage surface somewhere unrelated later.
+const GUARD_WORDS: usize = 1024; // 65536 pages
+static GUARD_BITS: [core::sync::atomic::AtomicU64; GUARD_WORDS] =
+    [core::sync::atomic::AtomicU64::new(0); GUARD_WORDS];
+
+fn guard_range(pfn: usize, order: usize) -> core::ops::Range<usize> {
+    let pages = 1usize << order;
+    pfn..pfn.saturating_add(pages)
+}
+
+fn guard_alloc(pfn: usize, order: usize) {
+    use core::sync::atomic::Ordering;
+    for p in guard_range(pfn, order) {
+        let (w, b) = (p / 64, p % 64);
+        if w >= GUARD_WORDS {
+            continue;
+        }
+        let prev = GUARD_BITS[w].fetch_or(1u64 << b, Ordering::Relaxed);
+        if prev & (1u64 << b) != 0 {
+            crate::kearly_println!("[buddy-guard] double-alloc: pfn={} order={}", p, order);
+        }
+    }
+}
+
+fn guard_free(pfn: usize, order: usize) {
+    use core::sync::atomic::Ordering;
+    for p in guard_range(pfn, order) {
+        let (w, b) = (p / 64, p % 64);
+        if w >= GUARD_WORDS {
+            continue;
+        }
+        let prev = GUARD_BITS[w].fetch_and(!(1u64 << b), Ordering::Relaxed);
+        if prev & (1u64 << b) == 0 {
+            crate::kearly_println!(
+                "[buddy-guard] free-of-unallocated: pfn={} order={}",
+                p,
+                order
+            );
+        }
+    }
+}
+
 pub(crate) struct BuddyHeap {
     allocator: SpinLock<BuddyAllocator>,
     translation: UnsafeCell<BuddyTranslation>,
@@ -215,6 +261,7 @@ impl BuddyHeap {
 
     pub(crate) fn alloc_pages_phys_addr(&self, order: usize) -> Option<usize> {
         let frame = self.allocator.irqsave_lock().alloc_pages(order)?;
+        guard_alloc(frame.pfn(), order);
         self.translation().pfn_to_phys(frame.pfn())
     }
 
@@ -222,7 +269,10 @@ impl BuddyHeap {
         self.allocator
             .irqsave_lock()
             .alloc_pages(order)
-            .map(|f| f.pfn())
+            .map(|f| {
+                guard_alloc(f.pfn(), order);
+                f.pfn()
+            })
     }
 
     #[allow(dead_code)]
@@ -245,9 +295,15 @@ impl BuddyHeap {
     /// `phys_addr` must be the address of a live block from this heap, `order`
     /// must match its allocation order, and the block must be released once.
     pub(crate) unsafe fn free_pages_phys_addr(&self, phys_addr: usize, order: usize) {
-        let pfn = self
-            .phys_to_pfn(phys_addr)
-            .expect("invalid physical address passed to buddy free");
+        let Some(pfn) = self.phys_to_pfn(phys_addr) else {
+            crate::kearly_println!(
+                "[buddy-guard] free-out-of-range: phys=0x{:x} order={}",
+                phys_addr,
+                order
+            );
+            panic!("invalid physical address passed to buddy free");
+        };
+        guard_free(pfn, order);
         unsafe { self.allocator.irqsave_lock().free_pages_pfn(pfn, order) };
     }
 
