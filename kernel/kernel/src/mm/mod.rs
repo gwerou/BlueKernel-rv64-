@@ -36,6 +36,9 @@ pub mod memory_bank;
 #[cfg(paging)]
 pub mod paging;
 
+#[cfg(all(paging, target_arch = "riscv64"))]
+pub mod user_access;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(transparent)]
 pub struct PhysicalAddress(usize);

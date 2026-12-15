@@ -1,0 +1,242 @@
+// Copyright (c) 2026 vivo Mobile Communication Co., Ltd.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//       http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Byte transfers between kernel buffers and a user address space.
+//!
+//! RV64 runs the kernel in M-mode with no `satp` of its own, so the kernel's
+//! own loads and stores never resolve a user virtual address. Every transfer
+//! therefore walks the user range one page at a time: translate the VA through
+//! the process root table, then reach the frame through the kernel direct-map
+//! alias.
+//!
+//! A transfer is all-or-nothing: an unmapped page, a leaf without the `U` bit,
+//! or one missing the permission the direction needs fails with `EFAULT`
+//! before the caller's data is returned. Pages that `fork` write-protected for
+//! copy-on-write carry no `W` leaf, so [`copy_to_user`] reports `EFAULT` rather
+//! than modifying a frame that is still shared — driving the COW fault first is
+//! the caller's job.
+
+use crate::{
+    arch::riscv::mmu::{self, Perms},
+    error,
+    mm::{kernel_phys_to_virt, PhysicalAddress},
+};
+use core::cmp;
+
+/// Chunking granularity of the user walk. A larger leaf still translates; the
+/// walk only has to stop at page boundaries so each chunk has one permission
+/// set.
+const PAGE_SIZE: usize = 4096;
+
+/// Root table of the calling thread's process.
+///
+/// # Errors
+/// - [`error::code::EINVAL`] — the calling thread has no process, which means
+///   the caller is not a user-mode syscall and has no user space to name.
+pub fn current_root() -> Result<usize, error::Error> {
+    let thread = crate::scheduler::current_thread_ref();
+    let process = thread.process().ok_or(error::code::EINVAL)?;
+    Ok(process.address_space().root_address().into_raw())
+}
+
+/// Copy `dst.len()` bytes from user address `src` into `dst`.
+///
+/// # Errors
+/// - [`error::code::EFAULT`] — the range is unmapped or not user-readable.
+pub fn copy_from_user(root: usize, dst: &mut [u8], src: usize) -> Result<(), error::Error> {
+    let mut filled = 0;
+    for_each_user_chunk(root, src, dst.len(), false, |kaddr, chunk| {
+        // SAFETY: the leaf covering `kaddr` is user-readable, so the frame is
+        // mapped and readable through the direct map; `filled + chunk` stays
+        // inside `dst` because the walk never covers more than `dst.len()`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(kaddr as *const u8, dst.as_mut_ptr().add(filled), chunk);
+        }
+        filled += chunk;
+    })
+}
+
+/// Copy `src` into user address `dst`.
+///
+/// # Errors
+/// - [`error::code::EFAULT`] — the range is unmapped or not user-writable.
+pub fn copy_to_user(root: usize, dst: usize, src: &[u8]) -> Result<(), error::Error> {
+    let mut copied = 0;
+    for_each_user_chunk(root, dst, src.len(), true, |kaddr, chunk| {
+        // SAFETY: the leaf covering `kaddr` is user-writable, so the frame is
+        // mapped and writable through the direct map; `copied + chunk` stays
+        // inside `src`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr().add(copied), kaddr as *mut u8, chunk);
+        }
+        copied += chunk;
+    })
+}
+
+/// Copy a NUL-terminated user string into `dst`, returning its length without
+/// the terminator.
+///
+/// # Errors
+/// - [`error::code::EFAULT`] — the string leaves user-readable memory before
+///   it terminates.
+/// - [`error::code::ENAMETOOLONG`] — no terminator fits in `dst`.
+pub fn copy_string_from_user(
+    root: usize,
+    dst: &mut [u8],
+    src: usize,
+) -> Result<usize, error::Error> {
+    for (index, slot) in dst.iter_mut().enumerate() {
+        let va = src.checked_add(index).ok_or(error::code::EFAULT)?;
+        let byte = read_user_byte(root, va)?;
+        if byte == 0 {
+            return Ok(index);
+        }
+        *slot = byte;
+    }
+    Err(error::code::ENAMETOOLONG)
+}
+
+/// Read one byte through a user VA.
+fn read_user_byte(root: usize, va: usize) -> Result<u8, error::Error> {
+    // SAFETY: `root` is the live root of an address space owned by the caller's
+    // process; the walk only reads its tables.
+    let (phys, perms) = unsafe { mmu::translate(root, va) }.ok_or(error::code::EFAULT)?;
+    if !perms.contains(Perms::RO_USER) {
+        return Err(error::code::EFAULT);
+    }
+    let kaddr = kernel_phys_to_virt(PhysicalAddress::new(phys)).into_raw() as *const u8;
+    // SAFETY: a user-readable leaf implies a present frame at `phys`, and the
+    // direct map aliases all of physical memory.
+    Ok(unsafe { core::ptr::read(kaddr) })
+}
+
+/// Split `[va, va + len)` at page boundaries and hand each mapped chunk to
+/// `consume` as a direct-map address.
+///
+/// `write` picks the permission set the leaf has to carry: `READ | WRITE |
+/// USER` for a store, `READ | USER` for a load.
+fn for_each_user_chunk(
+    root: usize,
+    va: usize,
+    len: usize,
+    write: bool,
+    mut consume: impl FnMut(usize, usize),
+) -> Result<(), error::Error> {
+    let required = if write {
+        Perms::RW_USER
+    } else {
+        Perms::RO_USER
+    };
+    let mut done = 0;
+    while done < len {
+        let current = va.checked_add(done).ok_or(error::code::EFAULT)?;
+        let offset_in_page = current & (PAGE_SIZE - 1);
+        let chunk = cmp::min(PAGE_SIZE - offset_in_page, len - done);
+        // SAFETY: `root` is a live root table supplied by the caller.
+        let (phys, perms) = unsafe { mmu::translate(root, current) }.ok_or(error::code::EFAULT)?;
+        if !perms.contains(required) {
+            return Err(error::code::EFAULT);
+        }
+        let kaddr = kernel_phys_to_virt(PhysicalAddress::new(phys)).into_raw();
+        consume(kaddr, chunk);
+        done += chunk;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mm::address_space::AddressSpace;
+    use blueos_test_macro::test;
+
+    const PAGE: usize = 4096;
+
+    /// A two-page user stack is the cheapest mapped, user-accessible range the
+    /// unit-test build can produce without a loader.
+    fn stack() -> (AddressSpace, usize, usize) {
+        let aspace = AddressSpace::new().unwrap();
+        let layout = aspace
+            .init_user_stack(2 * PAGE)
+            .expect("stack allocation needs the buddy allocator");
+        let root = aspace.root_address().into_raw();
+        (aspace, root, layout.bottom())
+    }
+
+    #[test]
+    fn copy_round_trips_through_a_user_page() {
+        let (_aspace, root, bottom) = stack();
+        copy_to_user(root, bottom, b"blue kernel").unwrap();
+
+        let mut read_back = [0u8; 11];
+        copy_from_user(root, &mut read_back, bottom).unwrap();
+        assert_eq!(&read_back, b"blue kernel");
+    }
+
+    #[test]
+    fn a_copy_straddling_two_pages_keeps_its_order() {
+        let (_aspace, root, bottom) = stack();
+        // Four bytes short of the page boundary, so the transfer leaves the
+        // first page and continues in the second.
+        let straddle = bottom + PAGE - 4;
+        copy_to_user(root, straddle, b"0123456789").unwrap();
+
+        let mut out = [0u8; 10];
+        copy_from_user(root, &mut out, straddle).unwrap();
+        assert_eq!(&out, b"0123456789");
+    }
+
+    #[test]
+    fn the_stack_guard_page_is_not_user_memory() {
+        let (aspace, root, _bottom) = stack();
+        let mut one = [0u8; 1];
+        let guard = aspace.user_stack().unwrap().guard_start();
+        assert_eq!(
+            copy_from_user(root, &mut one, guard),
+            Err(error::code::EFAULT)
+        );
+        assert_eq!(copy_to_user(root, guard, b"x"), Err(error::code::EFAULT));
+    }
+
+    #[test]
+    fn a_string_is_copied_without_its_terminator() {
+        let (_aspace, root, bottom) = stack();
+        copy_to_user(root, bottom, b"/dev/fb0\0").unwrap();
+
+        let mut path = [0u8; 32];
+        let len = copy_string_from_user(root, &mut path, bottom).unwrap();
+        assert_eq!(len, 8);
+        assert_eq!(&path[..len], b"/dev/fb0");
+    }
+
+    #[test]
+    fn a_string_that_does_not_fit_is_rejected() {
+        let (_aspace, root, bottom) = stack();
+        copy_to_user(root, bottom, b"/dev/fb0\0").unwrap();
+
+        let mut small = [0u8; 4];
+        assert_eq!(
+            copy_string_from_user(root, &mut small, bottom),
+            Err(error::code::ENAMETOOLONG)
+        );
+    }
+
+    #[test]
+    fn empty_transfers_do_not_touch_the_address_space() {
+        let (aspace, root, bottom) = stack();
+        assert!(copy_from_user(root, &mut [][..], bottom).is_ok());
+        assert!(copy_to_user(root, bottom, &[]).is_ok());
+        assert_eq!(aspace.count(), 2);
+    }
+}
