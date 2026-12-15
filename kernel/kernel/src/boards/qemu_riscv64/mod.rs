@@ -253,6 +253,22 @@ crate::define_peripheral! {
      blueos_driver::uart::ns16x50::Ns16x50::dynamic(uart0_base, uart0_layout)),
 }
 
+/// The block device the shared VFS mounts, when a root filesystem or FAT is on.
+///
+/// Nothing here registers it: `virtio::init_virtio` claims whatever
+/// `virtio,mmio` node the device tree describes and registers the block
+/// transport under this name, the same way the aarch64 virt board gets its
+/// `virt-storage`. The runner attaches the image, so `Required` is honest for
+/// this board: a boot without the disk is a broken configuration, not a
+/// shrunken one.
+#[cfg(any(fatfs, rootfs_ext4))]
+pub const BLOCK_STORAGE_DEVICE_NAME: &str = "virt-storage";
+#[cfg(fatfs)]
+pub const BLOCK_STORAGE_MOUNT_POINT: &str = "fat";
+
+pub const BLOCK_STORAGE_POLICY: crate::boards::BlockStoragePolicy =
+    crate::boards::BlockStoragePolicy::Required;
+
 crate::define_pin_states!(None);
 
 /// Where this board's software-interrupt registers are, resolved like the
