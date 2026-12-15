@@ -144,3 +144,47 @@ mod tests {
         assert_eq!(BOARD.dram_range_of(PLIC_BASE), None);
     }
 }
+
+#[cfg(test)]
+mod device_tree_tests {
+    use super::*;
+    use blueos_test_macro::test;
+
+    /// The literals in this module must match what the firmware actually
+    /// describes. A mismatch means `config.rs` and the device tree disagree:
+    /// one of them is wrong, and the boot-time `[board] dtb:` line says which
+    /// fields were parsed.
+    #[test]
+    fn device_tree_agrees_with_the_description() {
+        let Some(parsed) = crate::boards::fdt_source::get() else {
+            panic!("boot did not parse a board description from the device tree");
+        };
+
+        assert_eq!(parsed.dram.len(), BOARD.dram.len(), "dram window count");
+        assert_eq!(parsed.dram[0], BOARD.dram[0], "dram window");
+        assert_eq!(parsed.timebase_hz, BOARD.timebase_hz, "timebase frequency");
+
+        let from_tree = parsed.uart.expect("the tree describes a console");
+        let from_board = BOARD.uart.expect("the board describes a console");
+        assert_eq!(from_tree.base, from_board.base, "console base");
+        assert_eq!(from_tree.irq, from_board.irq, "console interrupt");
+        assert_eq!(from_tree.kind, from_board.kind, "console driver family");
+
+        assert_eq!(parsed.timer, BOARD.timer, "timer registers");
+
+        // A board window may be larger than the tree's (the PLIC is sized for
+        // the full context range), but it must cover every window the tree
+        // names: a window the kernel never maps is a device it cannot use.
+        for window in parsed.mmio.iter() {
+            assert!(
+                BOARD
+                    .mmio
+                    .iter()
+                    .any(|b| b.start <= window.start && window.end <= b.end),
+                "dtb window {:#x}..{:#x} is not covered by the board description",
+                window.start,
+                window.end
+            );
+        }
+    }
+}

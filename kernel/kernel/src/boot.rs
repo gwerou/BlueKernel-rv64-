@@ -104,6 +104,36 @@ extern "C" fn init() {
         Err(err) => panic!("Failed to init console: {}", crate::error::Error::from(err)),
     }
 
+    #[cfg(target_arch = "riscv64")]
+    {
+        // BRS-B: on RISC-V the device tree is the description source. Parse it
+        // while the blob is certainly intact -- the frame allocator knows
+        // nothing about those pages, so a later parse could read freed memory.
+        let dtb = crate::arch::riscv::boot_dtb_addr();
+        if dtb.is_null() {
+            crate::kearly_println!("[board] no DTB in a1; using the static board description");
+        } else {
+            // SAFETY: `a1` came from firmware and stays valid for this parse.
+            match unsafe { flat_device_tree::Fdt::from_ptr(dtb) } {
+                Ok(fdt) => match crate::boards::fdt_source::init(&fdt) {
+                    Some(desc) => crate::kearly_println!(
+                        "[board] dtb: {} hart(s), {} Hz, {} dram / {} mmio window(s)",
+                        desc.harts,
+                        desc.timebase_hz,
+                        desc.dram.len(),
+                        desc.mmio.len()
+                    ),
+                    None => crate::kearly_println!(
+                        "[board] dtb describes no usable dram/cpu; using the static description"
+                    ),
+                },
+                Err(_) => crate::kearly_println!(
+                    "[board] invalid dtb in a1; using the static board description"
+                ),
+            }
+        }
+    }
+
     #[cfg(virtio)]
     {
         use crate::devices::virtio;
