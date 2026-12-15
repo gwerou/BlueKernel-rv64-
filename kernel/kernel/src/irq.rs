@@ -84,13 +84,41 @@ impl IrqTable {
 /// cannot silently install itself over itself on a second probe.
 static IRQ_TABLE: RwLock<IrqTable> = RwLock::new(IrqTable::new());
 
-/// Claim an interrupt line and install `handler`.
+/// Programs the controller so `irq` can reach this hart.
 ///
-/// Call this with the line still disabled at the controller — that is what the
-/// board does today, registering before it writes the PLIC enable bit — so no
-/// interrupt can arrive between the registration and the enable. Nothing in
-/// here disables interrupts itself, because the boot path already has them off
-/// and taking a lock that a handler might hold would be worse than useless.
+/// Claiming a line and arming it are one step for a driver, but what arming
+/// means is board knowledge: a PLIC wants a hart id and a per-line priority, a
+/// GIC wants a distributor target. The board installs this hook once, before
+/// the first `request_irq`, and registration then arms the line it claimed.
+pub type IrqLineEnabler = fn(usize);
+
+/// The board's controller hook, absent on a board that arms lines itself.
+static LINE_ENABLER: RwLock<Option<IrqLineEnabler>> = RwLock::new(None);
+
+/// Install the controller hook. Registrations made afterwards arm themselves.
+///
+/// Call this before the first `request_irq`: a line claimed earlier is not
+/// armed retroactively, because a board that arms its own lines may already
+/// have done so and re-enabling is controller-specific policy.
+pub(crate) fn set_line_enabler(enabler: IrqLineEnabler) {
+    *LINE_ENABLER.write() = Some(enabler);
+}
+
+/// Go back to "the board arms its own lines". Test-only: the boot path installs
+/// the hook once and never takes it back.
+#[cfg(test)]
+pub(crate) fn clear_line_enabler() {
+    *LINE_ENABLER.write() = None;
+}
+
+/// Claim an interrupt line, install `handler`, and arm the line at the
+/// controller when the board provided a hook.
+///
+/// The handler is in the table before the arm: an enable may let an interrupt
+/// through on this hart immediately, and the dispatcher has to find something
+/// to run. Nothing here disables interrupts itself, because the boot path
+/// already has them off and taking a lock a handler might hold would be worse
+/// than useless.
 pub(crate) fn request_irq(
     irq: usize,
     name: &'static str,
@@ -111,7 +139,14 @@ pub(crate) fn request_irq(
         .position(Option::is_none)
         .ok_or(IrqError::TableFull)?;
     table.entries[slot] = Some(IrqEntry { irq, name, handler });
-    Ok(IrqRegistration { irq, name, slot })
+    let registration = IrqRegistration { irq, name, slot };
+    drop(table);
+    // Neither lock is held while the controller is programmed: a PLIC write is
+    // slow, and another hart may be claiming a line at the same time.
+    if let Some(enabler) = *LINE_ENABLER.read() {
+        enabler(irq);
+    }
+    Ok(registration)
 }
 
 /// Drop a registration. The line keeps any other handler it shares.
@@ -353,5 +388,53 @@ mod tests {
         assert_eq!(free_irq(registration), Err(IrqError::NotRegistered));
         assert!(dispatch(122));
         free_irq(replacement).unwrap();
+    }
+
+    /// Serialises the tests that install a controller hook: the hook is
+    /// global, and the other tests run their own registrations against it.
+    static HOOK_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+    static ARMED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Records only the two lines the tests below claim, so a registration from
+    /// a concurrently running test cannot move the counter.
+    fn record_arming(irq: usize) {
+        if irq == 123 || irq == 124 {
+            ARMED.store(irq, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn claiming_a_line_arms_it() {
+        let _guard = HOOK_LOCK.lock();
+        ARMED.store(0, Ordering::Relaxed);
+        set_line_enabler(record_arming);
+        let registration = request_irq(123, "test-armed", counting_handler).unwrap();
+        assert_eq!(
+            ARMED.load(Ordering::Relaxed),
+            123,
+            "the board hook runs for the line that was just claimed"
+        );
+        free_irq(registration).unwrap();
+        clear_line_enabler();
+    }
+
+    #[test]
+    fn a_rejected_registration_arms_nothing() {
+        let _guard = HOOK_LOCK.lock();
+        ARMED.store(0, Ordering::Relaxed);
+        set_line_enabler(record_arming);
+        let registration = request_irq(124, "test-twice", counting_handler).unwrap();
+        assert_eq!(ARMED.load(Ordering::Relaxed), 124);
+        // The second claim fails before the table is touched, so the controller
+        // must not be programmed again: the line already belongs to a driver.
+        ARMED.store(0, Ordering::Relaxed);
+        assert_eq!(
+            request_irq(124, "test-twice", counting_handler),
+            Err(IrqError::AlreadyRegistered)
+        );
+        assert_eq!(ARMED.load(Ordering::Relaxed), 0);
+        free_irq(registration).unwrap();
+        clear_line_enabler();
     }
 }

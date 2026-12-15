@@ -229,17 +229,23 @@ pub(crate) fn init() {
         scheduler::wait_and_then_start_schedule();
         unreachable!("Secondary cores should have jumped to the scheduler");
     }
-    // Enable UART0 in PLIC.
     PLIC.call_once(init_plic);
-    // Register before enabling: once the PLIC lets the line through, an
-    // interrupt with no handler is dropped by the dispatcher.
+    // A claimed line is armed by the irq layer from here on: the PLIC wants a
+    // hart id and a per-line priority, which is board knowledge, so the board
+    // hands over a closure instead of every driver reaching for the controller.
+    // Programming the controller happens after the handler is registered, so a
+    // line never fires into an empty table.
+    irq::set_line_enabler(|line| {
+        let line = line as u32;
+        // Priority before enable: a line acked at priority zero would never be
+        // delivered, and the PLIC keeps the priority across a disable.
+        plic().set_priority(line, 1);
+        plic().enable(arch::current_cpu_id(), line);
+    });
     irq::request_irq(uart0_irq() as usize, "uart0", |_irq| {
         UART0_ISR.service_isr()
     })
     .expect("the console line is registered once, by core 0");
-    plic().enable(arch::current_cpu_id(), uart0_irq());
-    // Set UART0 priority in PLIC.
-    plic().set_priority(uart0_irq(), 1);
 }
 
 crate::define_peripheral! {
