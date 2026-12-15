@@ -15,6 +15,8 @@
 use blueos_macro::current_board_mod;
 current_board_mod!();
 
+pub mod board_desc;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlockStoragePolicy {
     Required,
