@@ -102,9 +102,9 @@ pub fn desc_from_fdt(fdt: &Fdt<'_>) -> Option<BoardDesc> {
     }
     // SAFETY: as above -- these are our own statics, fully written and never
     // mutated after `init` returns.
-    let dram_windows: &'static [MemRange; CAPACITY] =
+    let dram_windows: &'static [MemRange; MAX_WINDOWS] =
         unsafe { &*core::ptr::addr_of!(DRAM_WINDOWS) };
-    let mmio_windows: &'static [MemRange; CAPACITY] =
+    let mmio_windows: &'static [MemRange; MAX_WINDOWS] =
         unsafe { &*core::ptr::addr_of!(MMIO_WINDOWS) };
 
     Some(BoardDesc {
