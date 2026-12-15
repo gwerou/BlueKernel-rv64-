@@ -28,7 +28,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 NDK="${ANDROID_NDK_HOME:-}"
-API=26
+API=28
 QEMU_VERSION=9.2.2
 GLIB_VERSION=2.80.5
 PIXMAN_VERSION=0.44.2
@@ -117,6 +117,8 @@ ln -sf "${TOOLCHAIN}/bin/llvm-nm"      "${WRAP}/aarch64-linux-android-nm"
 ln -sf "${TOOLCHAIN}/bin/llvm-objcopy" "${WRAP}/aarch64-linux-android-objcopy"
 ln -sf "${TOOLCHAIN}/bin/llvm-objdump" "${WRAP}/aarch64-linux-android-objdump"
 ln -sf "${TOOLCHAIN}/bin/llvm-readelf" "${WRAP}/aarch64-linux-android-readelf"
+ln -sf "/usr/bin/pkg-config" "${WRAP}/aarch64-linux-android-pkg-config"
+ln -sf "/usr/bin/pkg-config" "${WRAP}/pkg-config"
 CROSS="${WRAP}/aarch64-linux-android-"
 
 CROSS_FILE="${WORK_DIR}/android-aarch64.ini"
@@ -126,7 +128,7 @@ c = '${CLANG}'
 cpp = '${CLANGXX}'
 ar = '${TOOLCHAIN}/bin/llvm-ar'
 strip = '${TOOLCHAIN}/bin/llvm-strip'
-pkg-config = 'pkg-config'
+pkg-config = ['build_machine', '/usr/bin/pkg-config']
 
 [host_machine]
 system = 'android'
@@ -256,9 +258,12 @@ build_qemu() {
     mkdir -p "${BUILD}/qemu"
     (
         cd "${BUILD}/qemu"
+        BUILD_CC="${BUILD_CC:-$(command -v gcc || command -v cc || echo cc)}"
+        HOST_CC="${CLANG}"
         "${qemu_src}/configure" \
+            --cc="${HOST_CC}" \
             --cross-prefix="${CROSS}" \
-            --host-cc="${CLANG}" \
+            --host-cc="${BUILD_CC}" \
             --target-list="${TARGET_LIST}" \
             --prefix="${PREFIX}" \
             --enable-tcg \
@@ -279,6 +284,14 @@ build_qemu() {
             --disable-nettle \
             --disable-brlapi \
             --disable-seccomp \
+            --disable-vhost-kernel \
+            --disable-vhost-net \
+            --disable-vhost-user \
+            --disable-vhost-user-blk-server \
+            --disable-vhost-vdpa \
+            --disable-vhost-crypto \
+            --disable-vfio-user-server \
+            --disable-virtfs \
             --extra-cflags="-I${PREFIX}/include -O2 -fPIC" \
             --extra-ldflags="-L${PREFIX}/lib -Wl,-z,max-page-size=16384 -lpixman-1 -lpcre2-8 -pthread -lm -ldl"
         ninja -j "${JOBS}" ${NINJA_TARGETS}
