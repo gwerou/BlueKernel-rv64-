@@ -5,6 +5,7 @@
 // ASSERT-FAIL: user .* — killing process
 // COUNT: \[input\] input0: keyboard ".*", [1-9][0-9]* keys, 0 axes, evdev 13/0, polled == 1
 // COUNT: init_user_app: spawned user process == 1
+// SEND-AFTER: init_user_app: spawned user process :: hi\r
 // COUNT: \[exit\] thread .* code 0x4f4b0000 == 1
 //
 // Wait for the retirement line before checking the spawn count: ASSERT-SUCC

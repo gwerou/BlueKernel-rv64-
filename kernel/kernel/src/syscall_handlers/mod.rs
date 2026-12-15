@@ -1556,6 +1556,7 @@ syscall_table! {
     (Munmap, sys_munmap),
     (Openat, sys_openat),
     (Close, sys_close),
+    (Read, sys_read),
 }
 
 #[cfg(not(enable_syscall))]

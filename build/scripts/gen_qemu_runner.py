@@ -42,9 +42,13 @@ CREATE_DEFAULT_BLOCK_IMG = """else
   rm -f -- "$block_img" || exit 1
   dd if=/dev/zero of="$block_img" bs=1M count={block_size} || exit 1"""
 
+# `-nographic` normally puts the monitor on stdio, but the explicit `-serial
+# file:` above takes stdio away from it, which leaves the guest with no way to
+# receive a host keystroke. Name the monitor directly so `sendkey` works; its
+# banner is the only thing it ever prints unless a check types at it.
 TEST = r"""
-exec {qemu} {semihosting} -M {machine} {qemu_args} "${{block_args[@]}}" {net_args} -kernel {image} -nographic -serial \
-       file:{logfile} -d int,cpu_reset,guest_errors,unimp -D {syslog}
+exec {qemu} {semihosting} -M {machine} {qemu_args} "${{block_args[@]}}" {net_args} -kernel {image} -nographic -monitor \
+       stdio -serial file:{logfile} -d int,cpu_reset,guest_errors,unimp -D {syslog}
 """
 
 DBG = r"""

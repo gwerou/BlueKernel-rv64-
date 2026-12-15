@@ -223,6 +223,28 @@ pub fn read(fd: i32, buf: *mut u8, count: usize) -> isize {
     }
 }
 
+/// Read into a kernel buffer the caller owns.
+///
+/// Same descriptor lookup as [`read`], minus the pointer: the Linux ABI entry
+/// stages through its own buffer because a user pointer is only dereferenceable
+/// where the kernel and the user share an address space.
+pub fn read_into(fd: i32, dst: &mut [u8]) -> isize {
+    if dst.is_empty() {
+        return 0;
+    }
+    let file_ops = {
+        current_fd!(fd_manager, err: -libc::EBADF as isize);
+        match fd_manager.get_file_ops(fd) {
+            Some(ops) => ops,
+            None => return -libc::EBADF as isize,
+        }
+    };
+    match file_ops.read(dst) {
+        Ok(n) => n as isize,
+        Err(e) => e.to_errno() as isize,
+    }
+}
+
 /// Write to a file
 pub fn write(fd: i32, buf: *const u8, count: usize) -> isize {
     if buf.is_null() {
