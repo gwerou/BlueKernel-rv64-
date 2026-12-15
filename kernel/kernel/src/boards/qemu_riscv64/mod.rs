@@ -24,7 +24,10 @@ mod config;
 use crate::{
     arch,
     arch::riscv::{local_irq_enabled, trap_entry, Context},
-    boards::{board_desc::IntcDesc, fdt_source},
+    boards::{
+        board_desc::{BoardDesc, IntcDesc},
+        fdt_source,
+    },
     drivers::{ic::plic::Plic, msip::Msip},
     scheduler,
     support::SmpStagedInit,
@@ -34,6 +37,7 @@ use blueos_driver::uart::ns16x50::Ns16x50Isr;
 use blueos_hal::{clock::Clock, isr::IsrDesc};
 pub use board::BOARD;
 pub use config::{MEMORY_BANKS, PHYS_DRAM_BASE, PHYS_DRAM_SIZE};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use spin::Once;
 
 /// The PLIC handle. Its base comes from the device tree when the firmware
@@ -56,6 +60,36 @@ fn init_plic() -> Plic {
         .unwrap_or(config::PLIC_BASE);
     Plic::new(base)
 }
+
+/// The console's register block and interrupt line.
+///
+/// Both start at the board literal so the pre-`board::init` path is unchanged,
+/// and `board::init` overwrites them from the parsed description when the
+/// firmware supplied one. The console device and its interrupt handler read
+/// them on every access instead of caching a value, so a single write here
+/// moves the whole console.
+static UART0_BASE: AtomicUsize = AtomicUsize::new(config::NS16550_UART0_BASE as usize);
+static UART0_IRQ: AtomicU32 = AtomicU32::new(config::NS16550_UART0_IRQNUM.number() as u32);
+
+fn uart0_base() -> usize {
+    UART0_BASE.load(Ordering::Relaxed)
+}
+
+/// The console's PLIC interrupt line, as the PLIC API takes it.
+fn uart0_irq() -> u32 {
+    UART0_IRQ.load(Ordering::Relaxed)
+}
+
+/// Adopt the console the tree names, keeping the board literal for whatever the
+/// tree leaves out.
+fn adopt_uart_from(fdt: Option<&BoardDesc>) {
+    let Some(uart) = fdt.and_then(|desc| desc.uart) else {
+        return;
+    };
+    UART0_BASE.store(uart.base, Ordering::Relaxed);
+    UART0_IRQ.store(uart.irq, Ordering::Relaxed);
+}
+
 pub use crate::devices::clock::riscv_clock::QemuRiscvClock as ClockImpl;
 
 #[inline]
@@ -76,7 +110,7 @@ fn init_vector_table() {
 pub(crate) fn handle_plic_irq(ctx: &Context, mcause: usize, mtval: usize) {
     let cpu_id = arch::current_cpu_id();
     let irq = plic().claim(cpu_id);
-    if irq == 10 {
+    if irq == uart0_irq() {
         UART0_ISR.service_isr();
     }
     plic().complete(cpu_id, irq);
@@ -95,26 +129,18 @@ pub(crate) fn init() {
         scheduler::wait_and_then_start_schedule();
         unreachable!("Secondary cores should have jumped to the scheduler");
     }
+    // The console the firmware described, if it described one.
+    adopt_uart_from(fdt_source::get());
     // Enable UART0 in PLIC.
     PLIC.call_once(init_plic);
-    plic().enable(
-        arch::current_cpu_id(),
-        u32::try_from(usize::from(config::NS16550_UART0_IRQNUM))
-            .expect("usize(64 bits) converts to u32 failed"),
-    );
+    plic().enable(arch::current_cpu_id(), uart0_irq());
     // Set UART0 priority in PLIC.
-    plic().set_priority(
-        u32::try_from(usize::from(config::NS16550_UART0_IRQNUM))
-            .expect("usize(64 bits) converts to u32 failed"),
-        1,
-    );
+    plic().set_priority(uart0_irq(), 1);
 }
 
 crate::define_peripheral! {
     (console_uart, blueos_driver::uart::ns16x50::Ns16x50,
-     blueos_driver::uart::ns16x50::Ns16x50::new(
-        config::NS16550_UART0_BASE as _,
-    )),
+     blueos_driver::uart::ns16x50::Ns16x50::dynamic(uart0_base)),
 }
 
 crate::define_pin_states!(None);
@@ -131,10 +157,8 @@ pub(crate) fn clear_ipi(hart: usize) {
     MyMsip::clear_ipi(hart)
 }
 
-static UART0_ISR: Ns16x50Isr<
-    { config::NS16550_UART0_BASE as usize },
-    crate::drivers::serial::Serial,
-> = Ns16x50Isr::new(
+static UART0_ISR: Ns16x50Isr<crate::drivers::serial::Serial> = Ns16x50Isr::dynamic(
+    uart0_base,
     &crate::drivers::serial::TTY_SERIAL,
     Some(crate::drivers::serial::Serial::xmitchars),
     Some(crate::drivers::serial::Serial::recvchars),

@@ -88,13 +88,12 @@ pub(crate) fn init() {
     );
     let _ = arch::irq::register_handler(
         config::CONSOLE_UART_IRQNUM,
-        Box::new(
-            Ns16x50Isr::<{ config::CONSOLE_UART_BASE as usize }, _>::new(
-                &crate::drivers::serial::TTY_SERIAL,
-                Some(crate::drivers::serial::Serial::xmitchars),
-                Some(crate::drivers::serial::Serial::recvchars),
-            ),
-        ),
+        Box::new(Ns16x50Isr::new(
+            config::CONSOLE_UART_BASE as usize,
+            &crate::drivers::serial::TTY_SERIAL,
+            Some(crate::drivers::serial::Serial::xmitchars),
+            Some(crate::drivers::serial::Serial::recvchars),
+        )),
     );
     let _ = arch::irq::register_handler(config::GENERIC_TIMER_IRQNUM, Box::new(TimerIrq {}));
 }

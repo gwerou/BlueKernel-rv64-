@@ -107,10 +107,8 @@ pub(crate) fn clear_ipi(hart: usize) {
     MyMsip::clear_ipi(hart)
 }
 
-static UART0_ISR: Ns16x50Isr<
-    { config::NS16550_UART0_BASE as usize },
-    crate::drivers::serial::Serial,
-> = Ns16x50Isr::new(
+static UART0_ISR: Ns16x50Isr<crate::drivers::serial::Serial> = Ns16x50Isr::new(
+    config::NS16550_UART0_BASE as usize,
     &crate::drivers::serial::TTY_SERIAL,
     Some(crate::drivers::serial::Serial::xmitchars),
     Some(crate::drivers::serial::Serial::recvchars),
