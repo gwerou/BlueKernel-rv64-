@@ -12,17 +12,5 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(target_arch = "arm")]
-pub mod arm;
-#[cfg(target_arch = "arm")]
-pub use arm::*;
-
-#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 pub mod riscv;
-#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 pub use riscv::*;
-
-#[cfg(target_arch = "aarch64")]
-pub mod aarch64;
-#[cfg(target_arch = "aarch64")]
-pub use aarch64::*;

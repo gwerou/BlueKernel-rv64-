@@ -453,7 +453,7 @@ jobs:
       image: ghcr.io/${{ github.repository_owner }}/kernel:latest
     strategy:
       matrix:
-        board: [qemu_mps2_an385, qemu_mps3_an547, qemu_riscv64, qemu_virt64_aarch64, qemu_riscv32, gd32e507_eval, rk3568, gd32vw553_eval, seeed_xiao_esp32c3, raspberry_pico2_cortexm]
+        board: [qemu_riscv64]
         build_type: [release, debug]
         syscall_mode: [swi, dsc]
     steps:

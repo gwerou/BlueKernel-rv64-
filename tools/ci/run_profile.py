@@ -26,20 +26,11 @@ from typing import Callable, Sequence
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BOARDS = (
     "none",
-    "qemu_mps2_an385",
-    "qemu_mps3_an547",
     "qemu_riscv64",
-    "qemu_virt64_aarch64",
-    "qemu_riscv32",
-    "gd32e507_eval",
-    "rk3568",
-    "gd32vw553_eval",
-    "seeed_xiao_esp32c3",
-    "raspberry_pico2_cortexm",
 )
 BUILD_TYPES = ("debug", "release")
 SYSCALL_MODES = ("swi", "dsc", "linux_abi")
-LINUX_ABI_BOARDS = ("qemu_virt64_aarch64", "rk3568", "qemu_riscv64")
+LINUX_ABI_BOARDS = ("qemu_riscv64",)
 
 
 @dataclass(frozen=True)

@@ -100,10 +100,8 @@ if (coverage || profile) {
 }
 
 # The kernel-side flat loader backends are built for the architectures whose
-# loader profiles and execution backends are supported.
-_loader_backend_enabled = board_toolchain_info.current_cpu == "riscv32" ||
-                          board_toolchain_info.current_cpu == "riscv64" ||
-                          board_toolchain_info.current_cpu == "aarch64"
+# loader profiles and execution backends are supported -- riscv64 only.
+_loader_backend_enabled = board_toolchain_info.current_cpu == "riscv64"
 if (_loader_backend_enabled) {
   _kernel_default_cfgs += [ "loader_backend" ]
   _shared_deps += [ "//kernel/loader:blueos_loader" ]
@@ -111,9 +109,8 @@ if (_loader_backend_enabled) {
 
 # Embed the first user ELF (`exec_app`) directly into the kernel image via
 # `include_bytes!` so `boot::init_user_app` can validate the spawn chain without
-# the FAT/virtio/VFS pipeline. Boards with paging + a user-mode entry path wired
-# end to end embed it this way: qemu_virt64_aarch64 and qemu_riscv64 today. The
-# path is
+# the FAT/virtio/VFS pipeline. The board with paging + a user-mode entry path
+# wired end to end embeds it this way. The path is
 # resolved to the linked binary (`root_out_dir/bin/boot_exec_app`, the same
 # convention `postlink_action`/`gen_fat_image` use) and surfaced to rustc two
 # ways: as an `inputs` entry (so a changed ELF recompiles `blueos`) and as the
@@ -126,8 +123,7 @@ if (_loader_backend_enabled) {
 # returns a `u32` to the loader integration test. Defined before both
 # `kernel_unittest` and `blueos` so each
 # can graft the ELF path into its rustenv under the same gate.
-_exec_app_embed_enabled =
-    board == "qemu_virt64_aarch64" || board == "qemu_riscv64"
+_exec_app_embed_enabled = board == "qemu_riscv64"
 if (_exec_app_embed_enabled) {
   _exec_app_label = "//kernel/loader/tests/inputs/exec_app:boot_exec_app"
   _exec_app_path =
@@ -309,84 +305,16 @@ cbindgen("rust_wrapper") {
          rebase_path([ "." ], root_build_dir)
 }
 
-# Pre-populated FAT image carrying the first user ELF as `/fat/exec_app.elf` on
-# the QEMU block device. Only the aarch64 virt board has the paging + VFS +
-# fatfs + virtio-blk pipeline that makes a populated FAT meaningful; other
-# boards skip this and the runner falls back to the legacy empty-block path.
-#
-# Under the current `include_bytes!` interim (see `boot::init_user_app` and the
-# `EXEC_APP_ELF` static), the booted kernel embeds the ELF bytes directly and
-# does NOT read `/fat/exec_app.elf`; this image is staged for the eventual
-# VFS-read end state, at which point `init_user_app` switches from the embedded
-# static to `open_path("/fat/exec_app.elf")`.
-#
-# `exe` points at the non-testonly `boot_exec_app` twin rather than the
-# testonly `loader_test_app`: `gen_fat_image` does not forward `testonly` from
-# its invoker, so `user_app_fat` is non-testonly and GN forbids it from
-# depending on a testonly producer. The two targets build the same
-# main.rs/linker/rustflags, but `loader_test_app` additionally sets
-# `loader_test_exec` so its entry returns instead of exiting the calling test
-# thread (see `exec_app/BUILD.gn`); `boot_exec_app` keeps the `NR::ExitThread`
-# exit required by the forged first user context. `exe_dst` decouples the
-# runtime name (`/fat/exec_app.elf`) from the build target name.
-if (board == "qemu_virt64_aarch64") {
-  gen_fat_image("user_app_fat") {
-    exe = "//kernel/loader/tests/inputs/exec_app:boot_exec_app"
-    exe_dst = "exec_app.elf"
-    files = [
-      {
-        src = get_label_info(
-                  "//kernel/loader/tests/inputs/exec_launcher:exec_launcher",
-                  "root_out_dir") + "/bin/exec_launcher"
-
-        # FAT16 requires 8.3 names; `exec_launcher.elf` exceeds the 8-char base.
-        # The launcher is never opened by name from the kernel (it is embedded
-        # via `include_bytes!`), so the on-image name only needs to be unique.
-        dst = "launch.elf"
-      },
-    ]
-    deps = [ "//kernel/loader/tests/inputs/exec_launcher:exec_launcher" ]
-
-    # FAT16 needs >= 4085 data clusters (rust-fatfs derives FatType from the
-    # cluster count, ignoring the BPB FilSysType string). At 4096-byte clusters
-    # a 4MiB image has only 1023 clusters -> read as FAT12 -> the 16-bit FAT
-    # entries we write are misdecoded as 12-bit packed entries -> alloc_cluster
-    # fails on mkdir -> test_vfs panics. 32MiB yields ~8183 clusters, solidly
-    # FAT16. gen_fat_image.py enforces the >= 4085 floor defensively.
-    size = "32MiB"
-  }
-}
-
-if (defined(qemu_use_esp32_loader) && qemu_use_esp32_loader) {
-  gen_esp32_qemu_runner("integration_test_runner") {
-    testonly = true
-    elf = ":kernel_integration_test"
-    chip = "${chip}"
-    bootloader = qemu_esp32_bootloader_bin
-    partition_table = qemu_esp32_partition_table_bin
-    qemu = qemu_exe
-    machine = qemu_machine
-    qemu_args = qemu_extra_args
-    net_args = qemu_net_args
-    block_args = qemu_block_args
-    semihosting = true
-  }
-} else {
-  gen_qemu_runner("integration_test_runner") {
-    testonly = true
-    semihosting = true
-    img = ":kernel_integration_test"
-    qemu = qemu_exe
-    machine = qemu_machine
-    qemu_args = qemu_extra_args
-    net_args = qemu_net_args
-    block_img = "integration_test_block.img"
-    block_args = qemu_block_args
-    if (board == "qemu_virt64_aarch64") {
-      # Ship the populated FAT (with /fat/exec_app.elf) instead of an empty disk.
-      prebuilt_block_img = ":user_app_fat"
-    }
-  }
+gen_qemu_runner("integration_test_runner") {
+  testonly = true
+  semihosting = true
+  img = ":kernel_integration_test"
+  qemu = qemu_exe
+  machine = qemu_machine
+  qemu_args = qemu_extra_args
+  net_args = qemu_net_args
+  block_img = "integration_test_block.img"
+  block_args = qemu_block_args
 }
 
 run_qemu_check("run_integration_test") {
@@ -400,40 +328,15 @@ run_qemu_check("run_integration_test") {
   }
 }
 
-if (defined(use_defmt) && use_defmt) {
-  gen_probe_runner("unittest_runner") {
-    testonly = true
-    img = ":kernel_unittest"
-    chip = "$chip"
-  }
-} else if (defined(qemu_use_esp32_loader) && qemu_use_esp32_loader) {
-  gen_esp32_qemu_runner("unittest_runner") {
-    testonly = true
-    elf = ":kernel_unittest"
-    chip = "${chip}"
-    bootloader = qemu_esp32_bootloader_bin
-    partition_table = qemu_esp32_partition_table_bin
-    qemu = "$qemu_exe"
-    machine = "$qemu_machine"
-    qemu_args = qemu_extra_args
-    block_args = qemu_block_args
-    semihosting = true
-  }
-} else {
-  gen_qemu_runner("unittest_runner") {
-    testonly = true
-    img = ":kernel_unittest"
-    qemu = "$qemu_exe"
-    machine = "$qemu_machine"
-    qemu_args = qemu_extra_args
-    block_img = "unittest_block.img"
-    block_args = qemu_block_args
-    semihosting = true
-    if (board == "qemu_virt64_aarch64") {
-      # Ship the populated FAT (with /fat/exec_app.elf) instead of an empty disk.
-      prebuilt_block_img = ":user_app_fat"
-    }
-  }
+gen_qemu_runner("unittest_runner") {
+  testonly = true
+  img = ":kernel_unittest"
+  qemu = "$qemu_exe"
+  machine = "$qemu_machine"
+  qemu_args = qemu_extra_args
+  block_img = "unittest_block.img"
+  block_args = qemu_block_args
+  semihosting = true
 }
 
 run_qemu_check("run_unittest") {

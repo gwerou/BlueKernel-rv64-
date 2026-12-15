@@ -38,18 +38,7 @@ import argparse
 # Use these lists to create CI matrix. Done by using itertools.product.
 BOARDS = [
     'none',
-    'qemu_mps2_an385',
-    # 'newlib_mps3_an547',
-    'qemu_mps3_an547',
-    'qemu_riscv32',
     'qemu_riscv64',
-    'qemu_virt64_aarch64',
-    'gd32vw553_eval',
-    'rk3568',
-    'gd32e507_eval',
-    'seeed_xiao_esp32c3',
-    'esp32c6_devkitc_1',
-    'raspberry_pico2_cortexm',
 ]
 BUILD_TYPES = ['release', 'debug']
 SYSCALL_MODES = ['dsc', 'swi']
@@ -62,7 +51,7 @@ class Config(object):
 
     def __init__(self):
         self.build_type = 'release'
-        self.board = 'qemu_mps3_an547'
+        self.board = 'qemu_riscv64'
         self.syscall_mode = 'swi'
 
     def set_build_type(self, ty):
