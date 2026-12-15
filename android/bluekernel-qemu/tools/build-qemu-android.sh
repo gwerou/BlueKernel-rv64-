@@ -84,7 +84,22 @@ PREFIX="${WORK_DIR}/prefix"
 SRC="${WORK_DIR}/src"
 BUILD="${WORK_DIR}/build"
 WRAP="${WORK_DIR}/toolchain"
-mkdir -p "${PREFIX}" "${SRC}" "${BUILD}" "${WRAP}" "${OUT_DIR}"
+STUBS="${WORK_DIR}/pc-stubs"
+mkdir -p "${PREFIX}" "${SRC}" "${BUILD}" "${WRAP}" "${STUBS}" "${OUT_DIR}"
+
+# Provide stub pkg-config files for libs that live in bionic libc but don't ship
+# their own .pc in the NDK sysroot.
+cat > "${STUBS}/iconv.pc" <<'EOF'
+prefix=/android
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+Name: iconv
+Description: iconv (provided by bionic libc)
+Version: 0
+Libs: -lc
+Cflags:
+EOF
 
 # QEMU's configure derives every binutil from --cross-prefix. The NDK only ships
 # clang wrappers with an API suffix plus the unsuffixed LLVM binutils, so build a
@@ -123,10 +138,10 @@ endian = 'little'
 needs_exe_wrapper = true
 
 [built-in options]
-c_args = ['-fPIC', '-O2', '-DANDROID', '-D__ANDROID_API__=${API}']
-cpp_args = ['-fPIC', '-O2', '-DANDROID', '-D__ANDROID_API__=${API}']
-c_link_args = ['-Wl,-z,max-page-size=16384']
-cpp_link_args = ['-Wl,-z,max-page-size=16384']
+c_args = ['-fPIC', '-O2', '-DANDROID', '-U__ANDROID_API__', '-D__ANDROID_API__=${API}', '-Wno-error=macro-redefined', '-Wno-error=unknown-warning-option', '-Wno-error=unused-command-line-argument', '-Wno-error=ignored-optimization-argument']
+cpp_args = ['-fPIC', '-O2', '-DANDROID', '-U__ANDROID_API__', '-D__ANDROID_API__=${API}', '-Wno-error=macro-redefined', '-Wno-error=unknown-warning-option', '-Wno-error=unused-command-line-argument', '-Wno-error=ignored-optimization-argument']
+c_link_args = ['-Wl,-z,max-page-size=16384', '-pie']
+cpp_link_args = ['-Wl,-z,max-page-size=16384', '-pie']
 EOF
 
 download() {
@@ -138,8 +153,23 @@ download() {
     fi
 }
 
-export PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig"
-export PKG_CONFIG_LIBDIR="${PREFIX}/lib/pkgconfig"
+# Android NDK lacks a standalone libiconv/iconv.h; bionic only exposes
+# iconv_* via <android/iconv.h> from API 28 and the symbols are available
+# through libc. GLib has no meson option to skip iconv, so patch out the
+# unconditional dependency('iconv') call.
+patch_glib_for_android() {
+    local glib_src="${SRC}/glib-${GLIB_VERSION}"
+    local patched="${WORK_DIR}/.glib.android_patched"
+    if [[ ! -f "${patched}" ]]; then
+        echo "==> patching glib for Android iconv stub"
+        sed -i "s|^  libiconv = dependency('iconv')|  libiconv = []  # patched for Android|g" \
+            "${glib_src}/meson.build"
+        touch "${patched}"
+    fi
+}
+
+export PKG_CONFIG_PATH="${STUBS}:${PREFIX}/lib/pkgconfig"
+export PKG_CONFIG_LIBDIR="${STUBS}:${PREFIX}/lib/pkgconfig"
 export CC="${CLANG}"
 export CXX="${CLANGXX}"
 export AR="${TOOLCHAIN}/bin/llvm-ar"
@@ -154,6 +184,7 @@ build_glib() {
     glib_src="${SRC}/glib-${GLIB_VERSION}"
     download "https://download.gnome.org/sources/glib/${GLIB_VERSION%.*}/glib-${GLIB_VERSION}.tar.xz" "${tarball}"
     [[ -d "${glib_src}" ]] || tar -C "${SRC}" -xf "${tarball}"
+    patch_glib_for_android
 
     echo "==> building glib ${GLIB_VERSION}"
     meson setup "${BUILD}/glib" "${glib_src}" \
