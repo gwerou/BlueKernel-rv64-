@@ -30,6 +30,7 @@ pub mod code {
     pub const EIO: super::Error = super::Error(-libc::EIO);
     pub const EINTR: super::Error = super::Error(-libc::EINTR);
     pub const EINVAL: super::Error = super::Error(-libc::EINVAL);
+    pub const EFAULT: super::Error = super::Error(-libc::EFAULT);
     pub const ENOENT: super::Error = super::Error(-libc::ENOENT);
     pub const ENODEV: super::Error = super::Error(-libc::ENODEV);
     pub const EPERM: super::Error = super::Error(-libc::EPERM);
@@ -63,6 +64,7 @@ const EBUSY_STR: &CStr = c"Device or resource busy  ";
 const EIO_STR: &CStr = c"Input/output error  ";
 const EINTR_STR: &CStr = c"Interrupted system call  ";
 const EINVAL_STR: &CStr = c"Invalid argument  ";
+const EFAULT_STR: &CStr = c"Bad address  ";
 const ENOENT_STR: &CStr = c"No such file or directory  ";
 const EPERM_STR: &CStr = c"Operation not permitted  ";
 const ENODEV_STR: &CStr = c"No Such Device  ";
@@ -108,6 +110,7 @@ impl Error {
             code::EOK => EOK_STR,
             code::EINTR => EINTR_STR,
             code::EINVAL => EINVAL_STR,
+            code::EFAULT => EFAULT_STR,
             code::ENOENT => ENOENT_STR,
             code::EPERM => EPERM_STR,
             code::EAGAIN => EAGAIN_STR,
