@@ -68,6 +68,10 @@ pub const BOARD: BoardDesc = BoardDesc {
 mod tests {
     use super::*;
     use crate::mm::{memory_bank::MemoryBank, PhysicalAddress};
+    // The kernel test image runs its own harness, so `#[test]` has to be this
+    // attribute: the builtin one pulls libtest and std into a `#![no_std]`
+    // crate and collides with its `panic_handler`.
+    use blueos_test_macro::test;
 
     fn raw(address: &PhysicalAddress) -> usize {
         address.into_raw()
