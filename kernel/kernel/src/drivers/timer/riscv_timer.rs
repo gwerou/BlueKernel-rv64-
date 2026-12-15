@@ -19,15 +19,21 @@
 // modulation (PWM) or interval measurement by comparing mtime with a
 // mtimecompare register.
 pub trait RiscvTimer {
-    const MTIME_PTR: usize;
-    const MTIMECMP_BASE_PTR: usize;
+    /// Address of `mtime`. A method rather than a constant, because a board
+    /// that learns its layout from firmware description only knows the address
+    /// once that description has been parsed.
+    fn mtime_ptr() -> usize;
+
+    /// Address of hart 0's `mtimecmp`; the registers of the other harts follow
+    /// it at 8-byte strides.
+    fn mtimecmp_base_ptr() -> usize;
 
     fn get_mtime() -> u64 {
-        unsafe { core::ptr::read_volatile(Self::MTIME_PTR as *const u64) }
+        unsafe { core::ptr::read_volatile(Self::mtime_ptr() as *const u64) }
     }
 
     fn set_mtimecmp(hart: usize, deadline: u64) {
-        let ptr = (Self::MTIMECMP_BASE_PTR + hart * 8) as *mut u64;
+        let ptr = (Self::mtimecmp_base_ptr() + hart * 8) as *mut u64;
         unsafe { ptr.write_volatile(deadline) };
     }
 
