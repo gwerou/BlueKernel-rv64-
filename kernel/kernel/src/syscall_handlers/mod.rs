@@ -1557,6 +1557,8 @@ syscall_table! {
     (Openat, sys_openat),
     (Close, sys_close),
     (Read, sys_read),
+    (Write, sys_write),
+    (Ioctl, sys_ioctl),
 }
 
 #[cfg(not(enable_syscall))]

@@ -23,6 +23,42 @@ use core::ptr::{addr_of, addr_of_mut};
 
 const INITIAL_VALUE: u32 = 0x1357_2468;
 const WRITTEN_VALUE: u32 = 0x89ab_cdef;
+/// `memset` for a freestanding link.
+///
+/// The payload links against `core` and `compiler_builtins` only, and the
+/// `mem` feature that would provide this is off — so the first zeroed array
+/// large enough to be worth a loop (the termios buffer the console step
+/// stages) turns into an unresolved `memset`.
+///
+/// # Safety
+/// `dst` must be valid for writes of `n` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+    let byte = c as u8;
+    let mut i = 0;
+    while i < n {
+        unsafe { core::ptr::write_volatile(dst.add(i), byte) };
+        i += 1;
+    }
+    dst
+}
+
+/// `memcpy` for the same freestanding link. Copying the termios struct in and
+/// out of a local is what asks for it.
+///
+/// # Safety
+/// `dst` must be valid for writes and `src` for reads of `n` bytes, and the two
+/// must not overlap.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    let mut i = 0;
+    while i < n {
+        unsafe { core::ptr::write_volatile(dst.add(i), core::ptr::read_volatile(src.add(i))) };
+        i += 1;
+    }
+    dst
+}
+
 #[used]
 static mut INITIALIZED: u32 = INITIAL_VALUE;
 
@@ -138,6 +174,10 @@ fn openat_smoke() -> u32 {
     if typed != 0 {
         return 0x434f_0000 | typed;
     }
+    let raw = console_raw_smoke();
+    if raw != 0 {
+        return 0x4352_0000 | raw;
+    }
 
     let fb = openat(b"/dev/fb0\0");
     if fb >= 0 {
@@ -162,12 +202,21 @@ fn openat_smoke() -> u32 {
 /// `openat(2)` with `AT_FDCWD`, returning the descriptor or a negative errno.
 #[cfg(all(target_arch = "riscv64", linux_abi_payload))]
 fn openat(path: &[u8]) -> isize {
+    openat_with(path, 0)
+}
+
+/// Open `path` with the access mode `flags`.
+///
+/// A read-only descriptor is what most of these tests want; the console wants
+/// `O_RDWR`, because it both types at the terminal and reads the answer back.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn openat_with(path: &[u8], flags: usize) -> isize {
     /// `openat(2)` on the RISC-V / asm-generic table.
     const OPENAT: usize = 56;
     /// Resolve a relative path against the working directory.
     const AT_FDCWD: isize = -100;
 
-    bk_syscall!(OPENAT, AT_FDCWD, path.as_ptr(), 0usize, 0usize) as isize
+    bk_syscall!(OPENAT, AT_FDCWD, path.as_ptr(), flags, 0usize) as isize
 }
 
 /// Read one line typed at the console.
@@ -213,6 +262,101 @@ fn console_input_smoke() -> u32 {
     }
     if line[0] != b'h' || line[1] != b'i' {
         return 4;
+    }
+    0
+}
+
+/// Turn the console raw and check that one byte comes back with no terminator.
+///
+/// The step before it proves a line arrives in canonical mode. This one proves
+/// the other half of a shell's terminal handling: with `ICANON` and `ECHO`
+/// cleared, a single keystroke has to reach the reader on its own, without a
+/// carriage return to commit it and without being echoed back.
+///
+/// The marker line is what tells the checker to type: it writes `RAW` before
+/// switching, the checker answers with one byte, and a raw `read` of length one
+/// has to return it. A canonical console would keep that byte buffered forever,
+/// so this cannot pass without the line discipline actually branching.
+///
+/// Returns 0 when the raw byte arrived, or a step number for the exit code.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn console_raw_smoke() -> u32 {
+    /// `read(2)` on the RISC-V / asm-generic table.
+    const READ: usize = 63;
+    /// `write(2)` on the same table.
+    const WRITE: usize = 64;
+    /// `ioctl(2)` on the same table.
+    const IOCTL: usize = 29;
+    /// Get the terminal settings.
+    const TCGETS: usize = 0x5401;
+    /// Set the terminal settings.
+    const TCSETS: usize = 0x5402;
+    /// Canonical input: a reader gets a line.
+    const ICANON: u32 = 0x02;
+    /// Echo input back to the terminal.
+    const ECHO: u32 = 0x08;
+    /// `lflag` sits after the first three flag words.
+    const LFLAG: usize = 3;
+
+    /// Read and write: this smoke types at the console and reads the answer.
+    const O_RDWR: usize = 2;
+
+    let fd = openat_with(b"/dev/ttyS0\0", O_RDWR);
+    if fd == -2 {
+        // No console on this runner.
+        return 0;
+    }
+    if fd < 0 {
+        return 1;
+    }
+    let mut cooked = [0u32; 9];
+    let got = bk_syscall!(IOCTL, fd as usize, TCGETS, cooked.as_mut_ptr() as usize) as isize;
+    if got != 0 {
+        return 2 | (((-got) as u32 & 0xff) << 8);
+    }
+    let lflag = cooked[LFLAG];
+    if lflag & ICANON == 0 || lflag & ECHO == 0 {
+        return 3;
+    }
+
+    // Tell the checker this is the point to type, then go raw. The write is
+    // enough on its own: the console is the only output this payload has.
+    let marker = b"RAW\r\n";
+    let wrote = bk_syscall!(WRITE, fd as usize, marker.as_ptr() as usize, marker.len()) as isize;
+    if wrote <= 0 {
+        return 4 | (((-wrote) as u32 & 0xff) << 8);
+    }
+    let mut raw = cooked;
+    raw[LFLAG] = lflag & !(ICANON | ECHO);
+    let set = bk_syscall!(IOCTL, fd as usize, TCSETS, raw.as_ptr() as usize) as isize;
+    if set != 0 {
+        return 5 | (((-set) as u32 & 0xff) << 8);
+    }
+    let mut applied = [0u32; 9];
+    let reread = bk_syscall!(IOCTL, fd as usize, TCGETS, applied.as_mut_ptr() as usize) as isize;
+    if reread != 0 {
+        return 6 | (((-reread) as u32 & 0xff) << 8);
+    }
+    if applied[LFLAG] & (ICANON | ECHO) != 0 {
+        return 7;
+    }
+
+    // One byte, no terminator: only a raw reader returns here.
+    let mut byte = [0u8; 1];
+    let read = bk_syscall!(READ, fd as usize, byte.as_mut_ptr() as usize, 1) as isize;
+
+    // Put the console back before anything else looks at it.
+    let _ = bk_syscall!(IOCTL, fd as usize, TCSETS, cooked.as_ptr() as usize);
+    let _ = bk_syscall!(CLOSE, fd as usize);
+
+    if read < 0 {
+        return 8 | (((-read) as u32 & 0xff) << 8);
+    }
+    if read != 1 {
+        return 9;
+    }
+    if byte[0] != b'k' {
+        return 10;
     }
     0
 }

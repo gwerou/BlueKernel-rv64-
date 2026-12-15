@@ -286,6 +286,28 @@ pub fn ioctl(fd: c_int, request: c_ulong, arg: *mut c_void) -> c_int {
     }
 }
 
+/// Write a kernel buffer the caller owns.
+///
+/// Same descriptor lookup as [`write`], minus the pointer: the Linux ABI entry
+/// stages through its own buffer because a user pointer is only dereferenceable
+/// where the kernel and the user share an address space.
+pub fn write_into(fd: i32, src: &[u8]) -> isize {
+    if src.is_empty() {
+        return 0;
+    }
+    let file_ops = {
+        current_fd!(fd_manager, err: -libc::EBADF as isize);
+        match fd_manager.get_file_ops(fd) {
+            Some(ops) => ops,
+            None => return -libc::EBADF as isize,
+        }
+    };
+    match file_ops.write(src) {
+        Ok(n) => n as isize,
+        Err(e) => e.to_errno() as isize,
+    }
+}
+
 /// Seek in a file
 pub fn lseek(fd: i32, offset: i64, whence: i32) -> i64 {
     let seek_from = match whence {
