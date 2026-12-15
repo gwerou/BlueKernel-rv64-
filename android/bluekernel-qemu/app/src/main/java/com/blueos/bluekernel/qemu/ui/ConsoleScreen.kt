@@ -191,17 +191,11 @@ fun ConsoleScreen(viewModel: HomeViewModel = viewModel()) {
                     ui = ui,
                     engine = engine,
                     onInstallTermux = viewModel::openTermuxInstallIntent,
-                    onExport = {
-                        viewModel.exportToPublic { msg ->
-                            snackbar.showSnackbar(msg)
-                        }
-                    },
+                    onExport = viewModel::exportToPublic,
                     onCopyCommand = {
-                        viewModel.exportToPublic { _ ->
-                            val cmd = viewModel.termuxLaunchCommand()
-                            copyToClipboard(context, cmd)
-                            snackbar.showSnackbar("已导出并复制 Termux 启动命令")
-                        }
+                        viewModel.exportToPublic()
+                        val cmd = viewModel.termuxLaunchCommand()
+                        copyToClipboard(context, cmd)
                     },
                 )
             }
