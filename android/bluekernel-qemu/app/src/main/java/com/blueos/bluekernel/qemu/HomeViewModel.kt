@@ -33,6 +33,8 @@ import java.io.File
 data class UiState(
     val kernelName: String? = null,
     val machine: Machine? = null,
+    val imageDetail: String? = null,
+    val cores: Int = 8,
     val diskBytes: Long = 0L,
     val diskSeeded: Boolean = false,
     val qemuReady: Boolean = false,
@@ -56,12 +58,15 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         val kernel = DiskStore.kernelFile(app)
         if (!kernel.isFile) return
 
-        val machine = Machine.detect(kernel)
+        val info = ImageInspector.inspect(kernel)
+        val machine = info?.machine
         val disk = DiskStore.diskFile(app)
         _ui.update {
             it.copy(
                 kernelName = "kernel.elf",
                 machine = machine,
+                imageDetail = info?.let(::describe),
+                cores = machine?.defaultCores ?: it.cores,
                 diskBytes = if (disk.isFile) disk.length() else 0L,
                 diskSeeded = DiskStore.isSeeded(app),
                 qemuReady = machine != null && QemuBinary.resolve(app, machine) != null,
@@ -79,17 +84,20 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     DiskStore.importKernel(app, input)
                 } ?: throw IllegalStateException("无法读取所选文件")
 
-                val machine = Machine.detect(kernel)
+                val info = ImageInspector.inspect(kernel)
+                val machine = info?.machine
                 DiskStore.ensureBlank(app)
                 _ui.update {
                     it.copy(
                         kernelName = name,
                         machine = machine,
+                        imageDetail = info?.let(::describe),
+                        cores = machine?.defaultCores ?: it.cores,
                         diskBytes = DiskStore.DISK_BYTES,
                         qemuReady = machine != null && QemuBinary.resolve(app, machine) != null,
                         busy = false,
                         message = if (machine == null) {
-                            "不是 AArch64 / RISC-V 64 的 ELF 镜像"
+                            "不是 AArch64 / RISC-V 64 的 ELF 或 arm64 Image"
                         } else {
                             null
                         },
@@ -146,9 +154,11 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val disk = withContext(Dispatchers.IO) { DiskStore.ensureBlank(app) }
             _ui.update { it.copy(diskBytes = DiskStore.DISK_BYTES) }
-            QemuService.start(app, kernel.absolutePath, disk.absolutePath)
+            QemuService.start(app, kernel.absolutePath, disk.absolutePath, _ui.value.cores)
         }
     }
+
+    fun setCores(cores: Int) = _ui.update { it.copy(cores = cores) }
 
     fun stop() = QemuEngine.stop()
 
@@ -180,6 +190,11 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearMessage() = _ui.update { it.copy(message = null) }
+
+    private fun describe(info: ImageInfo): String {
+        val entry = info.entry?.let { " · entry 0x" + it.toString(16) }.orEmpty()
+        return "${info.kind} · ${info.machine.label}$entry"
+    }
 
     private suspend fun displayName(uri: Uri): String? = withContext(Dispatchers.IO) {
         getApplication<Application>().contentResolver

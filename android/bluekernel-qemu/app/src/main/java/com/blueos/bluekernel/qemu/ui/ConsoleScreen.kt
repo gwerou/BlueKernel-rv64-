@@ -43,6 +43,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -125,7 +126,7 @@ fun ConsoleScreen(viewModel: HomeViewModel = viewModel()) {
                 .imePadding()
                 .padding(horizontal = 16.dp),
         ) {
-            SpecStrip(engine = engine, machine = ui.machine)
+            SpecStrip(engine = engine, cores = ui.cores)
             Spacer(Modifier.height(12.dp))
 
             Card(
@@ -136,8 +137,8 @@ fun ConsoleScreen(viewModel: HomeViewModel = viewModel()) {
                     ResourceRow(
                         title = "内核镜像",
                         value = ui.kernelName ?: "未选择",
-                        detail = ui.machine?.let { "${it.label} · ${it.cores} 个 vCPU" }
-                            ?: "请选择 BlueKernel 构建出的 ELF（如 bin/shell）",
+                        detail = ui.imageDetail
+                            ?: "选择构建出的 ELF（bin/shell 或 kernel_image）",
                     ) {
                         OutlinedButton(
                             onClick = { pickKernel.launch(arrayOf("*/*")) },
@@ -150,10 +151,13 @@ fun ConsoleScreen(viewModel: HomeViewModel = viewModel()) {
                     ResourceRow(
                         title = "磁盘镜像",
                         value = "8 GiB",
-                        detail = if (ui.diskSeeded) {
-                            "已写入 FAT 基础镜像，扩展到 8 GiB"
-                        } else {
-                            "空白稀疏盘；AArch64 请先写入 user_app_fat.img"
+                        detail = when {
+                            ui.diskSeeded -> "已写入 FAT 基础镜像，扩展到 8 GiB"
+                            ui.machine == Machine.AARCH64 ->
+                                "AArch64 必须写入 user_app_fat.img，否则 /fat 挂载失败"
+                            ui.machine == Machine.RISCV64 ->
+                                "空白稀疏盘；RV64 不挂载 /fat，可直接启动"
+                            else -> "空白稀疏盘；AArch64 需要 FAT 基础镜像"
                         },
                     ) {
                         OutlinedButton(
@@ -162,6 +166,15 @@ fun ConsoleScreen(viewModel: HomeViewModel = viewModel()) {
                         ) { Text("写入 FAT") }
                     }
                 }
+            }
+
+            if (ui.machine != null) {
+                Spacer(Modifier.height(10.dp))
+                CoresRow(
+                    selected = ui.cores,
+                    enabled = !engine.running,
+                    onSelect = viewModel::setCores,
+                )
             }
 
             if (ui.machine != null && !ui.qemuReady) {
@@ -206,12 +219,40 @@ fun ConsoleScreen(viewModel: HomeViewModel = viewModel()) {
 }
 
 @Composable
-private fun SpecStrip(engine: QemuState, machine: Machine?) {
+private fun SpecStrip(engine: QemuState, cores: Int) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Spec("vCPU", "${machine?.cores ?: 8}", Modifier.weight(1f))
+        Spec("vCPU", "$cores", Modifier.weight(1f))
         Spec("内存", "$GUEST_MEMORY_MB MB", Modifier.weight(1f))
         Spec("磁盘", "8 GiB", Modifier.weight(1f))
         Spec("状态", if (engine.running) "运行中" else "已停止", Modifier.weight(1f))
+    }
+}
+
+@Composable
+private fun CoresRow(selected: Int, enabled: Boolean, onSelect: (Int) -> Unit) {
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "vCPU",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(10.dp))
+            listOf(4, 8, 16, 32).forEach { count ->
+                FilterChip(
+                    selected = selected == count,
+                    onClick = { onSelect(count) },
+                    enabled = enabled,
+                    label = { Text("$count") },
+                    modifier = Modifier.padding(end = 6.dp),
+                )
+            }
+        }
+        Text(
+            "不能超过内核 CONFIG_NUM_CORES（RV64 默认 32，AArch64 默认 8）",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

@@ -194,13 +194,21 @@ build_pixman() {
 }
 
 TARGET_LIST=""
+NINJA_TARGETS=""
 case ",${TARGETS}," in
-    *,aarch64,*) TARGET_LIST="${TARGET_LIST} aarch64-softmmu" ;;
+    *,aarch64,*)
+        TARGET_LIST="${TARGET_LIST} aarch64-softmmu"
+        NINJA_TARGETS="${NINJA_TARGETS} qemu-system-aarch64"
+        ;;
 esac
 case ",${TARGETS}," in
-    *,riscv64,*) TARGET_LIST="${TARGET_LIST} riscv64-softmmu" ;;
+    *,riscv64,*)
+        TARGET_LIST="${TARGET_LIST} riscv64-softmmu"
+        NINJA_TARGETS="${NINJA_TARGETS} qemu-system-riscv64"
+        ;;
 esac
 TARGET_LIST="${TARGET_LIST# }"
+NINJA_TARGETS="${NINJA_TARGETS# }"
 if [[ -z "${TARGET_LIST}" ]]; then
     echo "error: --targets must contain aarch64 and/or riscv64" >&2
     exit 1
@@ -242,7 +250,7 @@ build_qemu() {
             --disable-seccomp \
             --extra-cflags="-I${PREFIX}/include -O2 -fPIC" \
             --extra-ldflags="-L${PREFIX}/lib -Wl,-z,max-page-size=16384 -lpixman-1 -lpcre2-8 -pthread -lm -ldl"
-        ninja -j "${JOBS}" ${TARGET_LIST//-softmmu/}
+        ninja -j "${JOBS}" ${NINJA_TARGETS}
     )
 }
 

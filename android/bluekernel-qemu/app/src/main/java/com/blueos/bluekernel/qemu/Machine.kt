@@ -17,25 +17,24 @@
 package com.blueos.bluekernel.qemu
 
 import java.io.File
-import java.io.IOException
 
 /**
  * Guest architecture of a BlueKernel image and the matching QEMU front-end.
  *
- * [cores] mirrors the board defconfig that produces the image
- * (`CONFIG_NUM_CORES`): qemu_virt64_aarch64 ships 8, qemu_riscv64 ships 32.
- * QEMU's `-smp` has to match, otherwise the secondary harts the kernel starts
- * through PSCI/SBI never come online.
+ * [defaultCores] is the vCPU count the board is normally built for. It is only
+ * a default: BlueKernel sizes its per-core tables with `CONFIG_NUM_CORES` and
+ * tolerates fewer online harts (CI boots a 32-core RV64 kernel with `-smp 4`),
+ * so the value can be lowered in the UI.
  */
 enum class Machine(
     val eMachine: Int,
     val label: String,
     val executableName: String,
     val libraryName: String,
-    val cores: Int,
+    val defaultCores: Int,
 ) {
     AARCH64(183, "AArch64", "qemu-system-aarch64", "libqemu-system-aarch64.so", 8),
-    RISCV64(243, "RISC-V 64", "qemu-system-riscv64", "libqemu-system-riscv64.so", 32);
+    RISCV64(243, "RISC-V 64", "qemu-system-riscv64", "libqemu-system-riscv64.so", 8);
 
     /**
      * QEMU arguments for booting [image] with an attached raw block device.
@@ -44,7 +43,7 @@ enum class Machine(
      * (`build/boards/qemu_virt64_aarch64.gni`, `build/boards/qemu_riscv64.gni`)
      * with the serial console routed through stdio instead of a log file.
      */
-    fun qemuArgs(image: File, disk: File, memoryMb: Int): List<String> = when (this) {
+    fun qemuArgs(image: File, disk: File, memoryMb: Int, cores: Int): List<String> = when (this) {
         AARCH64 -> listOf(
             "-M", "virt,virtualization=on,gic-version=3",
             "-cpu", "cortex-a53",
@@ -61,6 +60,9 @@ enum class Machine(
             "-kernel", image.absolutePath,
         )
 
+        // RV64 boots the kernel straight out of `-bios none` + `-kernel`; there
+        // is no FAT mount on this board, so the block device is optional and a
+        // blank 8 GiB image is enough.
         RISCV64 -> listOf(
             "-M", "virt",
             "-bios", "none",
@@ -71,42 +73,5 @@ enum class Machine(
             "-device", "virtio-blk-device,drive=hd",
             "-kernel", image.absolutePath,
         )
-    }
-
-    companion object {
-        private const val EI_NIDENT = 16
-        private const val ELFCLASS64 = 2
-        private const val E_MACHINE_OFFSET = 18
-
-        /** Sniffs the ELF header of [file] and maps `e_machine` to a [Machine]. */
-        fun detect(file: File): Machine? {
-            if (!file.isFile || file.length() < EI_NIDENT + 2) return null
-            val header = ByteArray(EI_NIDENT + 2)
-            val read = try {
-                file.inputStream().use { input ->
-                    var total = 0
-                    while (total < header.size) {
-                        val n = input.read(header, total, header.size - total)
-                        if (n < 0) break
-                        total += n
-                    }
-                    total
-                }
-            } catch (_: IOException) {
-                return null
-            }
-            if (read < header.size) return null
-            if (header[0] != 0x7F.toByte() ||
-                header[1] != 'E'.code.toByte() ||
-                header[2] != 'L'.code.toByte() ||
-                header[3] != 'F'.code.toByte()
-            ) {
-                return null
-            }
-            if (header[4].toInt() != ELFCLASS64) return null
-            val machine = (header[E_MACHINE_OFFSET].toInt() and 0xFF) or
-                ((header[E_MACHINE_OFFSET + 1].toInt() and 0xFF) shl 8)
-            return entries.firstOrNull { it.eMachine == machine }
-        }
     }
 }

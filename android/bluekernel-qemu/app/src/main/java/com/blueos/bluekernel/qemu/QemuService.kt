@@ -51,12 +51,14 @@ class QemuService : Service() {
         private const val ACTION_START = "com.blueos.bluekernel.qemu.action.START"
         private const val EXTRA_IMAGE = "image"
         private const val EXTRA_DISK = "disk"
+        private const val EXTRA_CORES = "cores"
 
-        fun start(context: Context, imagePath: String, diskPath: String) {
+        fun start(context: Context, imagePath: String, diskPath: String, cores: Int) {
             val intent = Intent(context, QemuService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_IMAGE, imagePath)
                 putExtra(EXTRA_DISK, diskPath)
+                putExtra(EXTRA_CORES, cores)
             }
             androidx.core.content.ContextCompat.startForegroundService(context, intent)
         }
@@ -89,11 +91,12 @@ class QemuService : Service() {
 
         val image = intent.getStringExtra(EXTRA_IMAGE)
         val disk = intent.getStringExtra(EXTRA_DISK)
+        val cores = intent.getIntExtra(EXTRA_CORES, Machine.AARCH64.defaultCores)
         if (image == null || disk == null) {
             stopSelf()
             return START_NOT_STICKY
         }
-        QemuEngine.start(this, image, disk)
+        QemuEngine.start(this, image, disk, cores)
 
         scope.launch {
             QemuEngine.state.collectLatest { state ->

@@ -82,7 +82,7 @@ object QemuEngine {
         }
     }
 
-    fun start(context: Context, imagePath: String, diskPath: String) {
+    fun start(context: Context, imagePath: String, diskPath: String, cores: Int) {
         if (_state.value.running) return
         clearConsole()
         _state.update { it.copy(error = null, exitCode = null) }
@@ -91,8 +91,9 @@ object QemuEngine {
         scope.launch {
             try {
                 val image = File(imagePath)
-                val machine = Machine.detect(image)
-                    ?: throw IllegalStateException("无法识别镜像架构，需要一个 AArch64 或 RISC-V 64 ELF")
+                val info = ImageInspector.inspect(image)
+                    ?: throw IllegalStateException("无法识别镜像格式，需要一个 AArch64 / RISC-V 64 的 ELF（或 arm64 Image）")
+                val machine = info.machine
                 val binary = QemuBinary.resolve(app, machine)
                     ?: throw IllegalStateException(
                         "缺少 ${machine.executableName}：请先用 tools/build-qemu-android.sh 生成并打包到 jniLibs"
@@ -101,7 +102,7 @@ object QemuEngine {
 
                 val command = buildList {
                     add(binary.absolutePath)
-                    addAll(machine.qemuArgs(image, disk, GUEST_MEMORY_MB))
+                    addAll(machine.qemuArgs(image, disk, GUEST_MEMORY_MB, cores))
                 }
 
                 val child = ProcessBuilder(command)
