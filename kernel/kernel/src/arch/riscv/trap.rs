@@ -401,11 +401,14 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
         // signal handler before the process is retired.
         #[cfg(target_arch = "riscv64")]
         _ if mcause & INTERRUPT_MASK == 0 && arch::previous_privilege() == super::MSTATUS_MPP_U => {
-            // --- Demand paging: absent-page fault inside an anonymous VMA.
-            // mcause 12 = load page fault (absent), 13 = store page fault
-            // (absent).  Both arrive here with mtval = faulting VA.
-            // Only anonymous VMAs (no backing file) are reparable this way;
-            // file-backed mappings continue to fall through to the fatal arm.
+            // --- Demand paging: absent-page fault inside a VMA the kernel can
+            // repair. mcause 12 = load page fault (absent), 13 = store page
+            // fault (absent).  Both arrive here with mtval = faulting VA.
+            // Two kinds qualify: an anonymous VMA, whose frame is allocated and
+            // zeroed here, and a device VMA, whose leaf is installed over the
+            // physical page the device already owns.  Anything else (a guard
+            // page, a mapping with no backing yet) falls through to the fatal
+            // arm.
             let cause = mcause & 0x3f;
             if cause == 12 || cause == 13 {
                 let fault_va = mtval;
@@ -413,9 +416,9 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                 use crate::mm::MemFlags;
                 if let Some(proc) = thread.process()
                     && let Some(vma) = proc.address_space().find_containing(fault_va)
-                    && vma.flags().contains(MemFlags::ANONYMOUS)
+                    && (vma.flags().contains(MemFlags::ANONYMOUS) || vma.backing().is_device())
                 {
-                    if proc.address_space().demand_zero_page(fault_va, vma.flags()) {
+                    if proc.address_space().demand_page(fault_va, vma) {
                         // Repaired — `mepc` still points at the faulting
                         // instruction and the hart retries on return.
                         return sp;
