@@ -1543,6 +1543,8 @@ syscall_table! {
     (Mmap, sys_mmap),
     (Brk, sys_brk),
     (Munmap, sys_munmap),
+    (Openat, sys_openat),
+    (Close, sys_close),
 }
 
 #[cfg(not(enable_syscall))]
