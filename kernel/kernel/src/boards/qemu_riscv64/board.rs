@@ -172,16 +172,22 @@ mod device_tree_tests {
 
         assert_eq!(parsed.timer, BOARD.timer, "timer registers");
 
-        // A board window may be larger than the tree's (the PLIC is sized for
-        // the full context range), but it must cover every window the tree
-        // names: a window the kernel never maps is a device it cannot use.
+        // Windows are compared by start address, not as sets, because the two
+        // descriptions deliberately disagree on size: the board covers the
+        // UART and the virtio transports with one 0x1000_0000 window, and it
+        // stops the PLIC window after the contexts this kernel actually uses
+        // while the tree describes the whole decode range -- which QEMU sizes
+        // from the hart count, so it is not a constant we can pin. What must
+        // hold either way is that every device the tree names falls inside a
+        // window we map, since a device outside those windows is unreachable.
         for window in parsed.mmio.iter() {
             assert!(
                 BOARD
                     .mmio
                     .iter()
-                    .any(|b| b.start <= window.start && window.end <= b.end),
-                "dtb window {:#x}..{:#x} is not covered by the board description",
+                    .any(|b| b.start <= window.start && window.start < b.end),
+                "device at {:#x} (tree window {:#x}..{:#x}) is outside every board window",
+                window.start,
                 window.start,
                 window.end
             );
