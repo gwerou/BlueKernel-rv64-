@@ -39,6 +39,9 @@ pub struct MemRange {
 }
 
 impl MemRange {
+    /// A placeholder used to size fixed arrays before they are filled in.
+    pub const EMPTY: Self = Self { start: 0, end: 0 };
+
     pub const fn new(start: usize, end: usize) -> Self {
         Self { start, end }
     }

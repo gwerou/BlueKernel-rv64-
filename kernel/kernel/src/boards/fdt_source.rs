@@ -1,0 +1,199 @@
+// Copyright (c) 2026 vivo Mobile Communication Co., Ltd.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//       http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Board description taken from the device tree.
+//!
+//! On RISC-V the boot protocol hands the DTB address over in `a1`, and the
+//! BRS-B recipe allows the device tree (rather than ACPI) to describe the
+//! hardware. This module turns that blob into a [`BoardDesc`] so the rest of
+//! the kernel never has to repeat a board's addresses by hand.
+//!
+//! Parsing happens once, during single-threaded boot, while the blob is still
+//! intact: the frame allocator knows nothing about the DTB pages, so a later
+//! parse could read memory that has already been handed out.
+
+use crate::boards::board_desc::{BoardDesc, IntcDesc, MemRange, TimerDesc, UartDesc, UartKind};
+use flat_device_tree::{node::FdtNode, standard_nodes::MemoryRegion, Fdt};
+use spin::Once;
+
+/// Upper bound on the windows kept from the tree. QEMU `virt` needs one DRAM
+/// window and three device windows (CLINT, PLIC, console); embedded boards with
+/// fragmented memory stay well inside this.
+const MAX_WINDOWS: usize = 8;
+
+/// Offsets of the MTIMER registers inside a CLINT (`riscv,clint0`).
+const CLINT_MTIMECMP_OFFSET: usize = 0x4000;
+const CLINT_MTIME_OFFSET: usize = 0xbff8;
+/// The ACLINT MTIMER puts the same registers at different offsets.
+const ACLINT_MTIMECMP_OFFSET: usize = 0x0000;
+const ACLINT_MTIME_OFFSET: usize = 0x7ff8;
+
+// Written exactly once by `init` before the scheduler exists, then read-only.
+static mut DRAM_WINDOWS: [MemRange; MAX_WINDOWS] = [MemRange::EMPTY; MAX_WINDOWS];
+static mut MMIO_WINDOWS: [MemRange; MAX_WINDOWS] = [MemRange::EMPTY; MAX_WINDOWS];
+static BOARD_FROM_DT: Once<BoardDesc> = Once::new();
+
+/// The description parsed at boot, if a device tree was supplied.
+pub fn get() -> Option<&'static BoardDesc> {
+    BOARD_FROM_DT.get()
+}
+
+/// Parse `fdt` and remember the result for later consumers.
+///
+/// Only the first call has an effect; the returned description lives in static
+/// storage so it can be handed out as `&'static`.
+pub fn init(fdt: &Fdt<'_>) -> Option<&'static BoardDesc> {
+    let desc = desc_from_fdt(fdt)?;
+    Some(BOARD_FROM_DT.call_once(|| desc))
+}
+
+/// Turn a device tree into a [`BoardDesc`].
+///
+/// Returns `None` when the blob does not describe usable DRAM or a CPU node:
+/// a description without those cannot boot anything, and a caller is better
+/// off falling back to its compile-time constants.
+pub fn desc_from_fdt(fdt: &Fdt<'_>) -> Option<BoardDesc> {
+    let mut dram = [MemRange::EMPTY; MAX_WINDOWS];
+    let mut dram_len = 0;
+    if let Ok(memory) = fdt.memory() {
+        for region in memory.regions() {
+            if dram_len == MAX_WINDOWS {
+                break;
+            }
+            let Some(range) = range_of(region) else {
+                continue;
+            };
+            dram[dram_len] = range;
+            dram_len += 1;
+        }
+    }
+    if dram_len == 0 {
+        return None;
+    }
+
+    let mut mmio = [MemRange::EMPTY; MAX_WINDOWS];
+    let mut mmio_len = 0;
+
+    let timer = timer_of(fdt, &mut mmio, &mut mmio_len);
+    let intc = intc_of(fdt, &mut mmio, &mut mmio_len);
+    let uart = uart_of(fdt, &mut mmio, &mut mmio_len);
+
+    let mut cpus = fdt.cpus();
+    let first = cpus.next()?;
+    let timebase_hz = first.timebase_frequency().ok()? as u64;
+    let harts = 1 + cpus.count();
+
+    // SAFETY: `init` runs once, single-threaded, before any thread exists; the
+    // slices below are only ever read afterwards.
+    unsafe {
+        DRAM_WINDOWS = dram;
+        MMIO_WINDOWS = mmio;
+    }
+    let dram_slice: &'static [MemRange] =
+        unsafe { &(*core::ptr::addr_of!(DRAM_WINDOWS))[..dram_len] };
+    let mmio_slice: &'static [MemRange] =
+        unsafe { &(*core::ptr::addr_of!(MMIO_WINDOWS))[..mmio_len] };
+
+    Some(BoardDesc {
+        dram: dram_slice,
+        mmio: mmio_slice,
+        uart,
+        intc,
+        timer,
+        harts,
+        timebase_hz,
+    })
+}
+
+fn range_of(region: MemoryRegion) -> Option<MemRange> {
+    let size = region.size?;
+    if size == 0 {
+        return None;
+    }
+    let start = region.starting_address as usize;
+    Some(MemRange::new(start, start + size))
+}
+
+fn push(mmio: &mut [MemRange; MAX_WINDOWS], len: &mut usize, range: MemRange) {
+    if *len < MAX_WINDOWS {
+        mmio[*len] = range;
+        *len += 1;
+    }
+}
+
+/// CLINT or ACLINT MTIMER, whichever the tree describes.
+fn timer_of(fdt: &Fdt<'_>, mmio: &mut [MemRange; MAX_WINDOWS], len: &mut usize) -> TimerDesc {
+    if let Some(node) = fdt.find_compatible(&["riscv,clint0"]) {
+        return timer_from(node, mmio, len, CLINT_MTIME_OFFSET, CLINT_MTIMECMP_OFFSET);
+    }
+    if let Some(node) = fdt.find_compatible(&["riscv,aclint-mtimer"]) {
+        return timer_from(node, mmio, len, ACLINT_MTIME_OFFSET, ACLINT_MTIMECMP_OFFSET);
+    }
+    TimerDesc::None
+}
+
+fn timer_from(
+    node: FdtNode<'_, '_>,
+    mmio: &mut [MemRange; MAX_WINDOWS],
+    len: &mut usize,
+    mtime_offset: usize,
+    mtimecmp_offset: usize,
+) -> TimerDesc {
+    let Some(window) = node.reg().next().and_then(range_of) else {
+        return TimerDesc::None;
+    };
+    push(mmio, len, window);
+    TimerDesc::Clint {
+        mtime: window.start + mtime_offset,
+        mtimecmp: window.start + mtimecmp_offset,
+    }
+}
+
+fn intc_of(fdt: &Fdt<'_>, mmio: &mut [MemRange; MAX_WINDOWS], len: &mut usize) -> IntcDesc {
+    let Some(node) = fdt.find_compatible(&["riscv,plic0"]) else {
+        return IntcDesc::None;
+    };
+    let Some(window) = node.reg().next().and_then(range_of) else {
+        return IntcDesc::None;
+    };
+    push(mmio, len, window);
+    IntcDesc::Plic { base: window.start }
+}
+
+/// The console, located through `/chosen/stdout-path`.
+///
+/// A window whose driver family is not known here is still recorded in `mmio`
+/// but reported as no console: the address is useful, the driver is not.
+fn uart_of(fdt: &Fdt<'_>, mmio: &mut [MemRange; MAX_WINDOWS], len: &mut usize) -> Option<UartDesc> {
+    let chosen = fdt.chosen().ok()?;
+    let stdout = chosen.stdout()?;
+    let node = stdout.node();
+    let window = node.reg().next().and_then(range_of)?;
+    push(mmio, len, window);
+    let kind = uart_kind(node)?;
+    let irq = node.interrupts().next().unwrap_or(0) as u32;
+    Some(UartDesc {
+        base: window.start,
+        irq,
+        kind,
+    })
+}
+
+fn uart_kind(node: FdtNode<'_, '_>) -> Option<UartKind> {
+    let compatible = node.compatible()?;
+    compatible
+        .all()
+        .any(|name| name.starts_with("ns16550"))
+        .then_some(UartKind::Ns16550)
+}
