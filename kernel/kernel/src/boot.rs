@@ -360,21 +360,51 @@ pub(crate) fn run_init_array() {
 
 /// The first user ELF image, embedded into the kernel image at compile time.
 ///
-/// AArch64 boots `exec_launcher`, which `execve`s `/fat/exec_app.elf` off the
-/// populated FAT image and therefore also exercises the VFS + execve path.
-/// RV64 boots `exec_app` directly: its default runner attaches no block device,
-/// and `exec_app` needs no filesystem at all — it ends through the
-/// `ExitThread` syscall, which is the shortest observable proof that user mode
-/// is live (the syscall must arrive as `ECALL_FROM_U`, cause 8).
+/// Every board with a filesystem boots `exec_launcher`, which `execve`s
+/// `/fat/exec_app.elf` off the populated FAT image and therefore also exercises
+/// the VFS + execve path: the program that does the work arrives as a file, not
+/// as bytes welded into the kernel.
+///
+/// The one exception is RV64 under `linux_abi`, whose syscall table routes
+/// Linux numbers only. The launcher issues the BlueOS `Execve` number, so there
+/// it would take `ENOSYS` and spin; those runs boot `exec_app` directly. Its
+/// runner also needs no block device in that mode, and `exec_app` needs no
+/// filesystem at all — it ends through the `ExitThread` syscall, which is the
+/// shortest observable proof that user mode is live (the syscall must arrive as
+/// `ECALL_FROM_U`, cause 8).
 #[cfg(all(user_mode, not(test), target_arch = "aarch64"))]
 static LAUNCHER_ELF: &[u8] = include_bytes!(env!("LAUNCHER_ELF_PATH"));
-#[cfg(all(user_mode, not(test), target_arch = "riscv64"))]
+#[cfg(all(
+    user_mode,
+    not(test),
+    target_arch = "riscv64",
+    not(syscall_mode = "linux_abi")
+))]
+static LAUNCHER_ELF: &[u8] = include_bytes!(env!("LAUNCHER_ELF_PATH"));
+#[cfg(all(
+    user_mode,
+    not(test),
+    target_arch = "riscv64",
+    syscall_mode = "linux_abi"
+))]
 static LAUNCHER_ELF: &[u8] = include_bytes!(env!("EXEC_APP_ELF_PATH"));
 
 /// argv[0] of the embedded image, matching the static above.
 #[cfg(all(user_mode, not(test), target_arch = "aarch64"))]
 const LAUNCHER_ARGV0: &[u8] = b"exec_launcher";
-#[cfg(all(user_mode, not(test), target_arch = "riscv64"))]
+#[cfg(all(
+    user_mode,
+    not(test),
+    target_arch = "riscv64",
+    not(syscall_mode = "linux_abi")
+))]
+const LAUNCHER_ARGV0: &[u8] = b"exec_launcher";
+#[cfg(all(
+    user_mode,
+    not(test),
+    target_arch = "riscv64",
+    syscall_mode = "linux_abi"
+))]
 const LAUNCHER_ARGV0: &[u8] = b"exec_app";
 
 /// Spawn the first user-mode process end to end.
