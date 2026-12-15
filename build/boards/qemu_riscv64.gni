@@ -46,7 +46,15 @@ qemu_extra_args = [
   "${qemu_vcpus}",
 ]
 qemu_net_args = []
-qemu_block_args = []
+
+# The virtio block transport the FAT mount lives on. `drive=hd` names the image
+# the runner script attaches; bus 3 keeps it clear of the transport the GPU
+# runner's `virtio-gpu-device` takes by default. The aarch64 virt board picks
+# the same number for the same reason.
+qemu_block_args = [
+  "-device",
+  "virtio-blk-device,bus=virtio-mmio-bus.3,drive=hd",
+]
 board_deps = [
   "//external/rust:flat_device_tree",
   "//external/rust:semihosting",

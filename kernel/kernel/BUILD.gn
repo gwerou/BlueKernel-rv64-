@@ -276,8 +276,15 @@ if (defined(qemu_exe) && qemu_exe != "") {
     qemu = qemu_exe
     machine = qemu_machine
     qemu_args = qemu_extra_args
-    block_img = "kernel_block.img"
     block_args = qemu_block_args
+    if (board == "qemu_riscv64") {
+      # The FAT mount is `Required` on this board, so the disk has to be a
+      # filesystem and not the empty image the runner would `dd`. The image is
+      # attached with `snapshot=on`, so the tests write into a throwaway copy.
+      prebuilt_block_img = "//kernel/kernel:user_app_fat"
+    } else {
+      block_img = "kernel_block.img"
+    }
   }
 }
 
@@ -291,8 +298,11 @@ if (defined(qemu_exe) && qemu_exe != "" && board == "qemu_riscv64") {
     qemu = qemu_exe
     machine = qemu_machine
     qemu_args = qemu_extra_args + [ "-device virtio-gpu-device" ]
-    block_img = "kernel_block.img"
     block_args = qemu_block_args
+
+    # Same populated image as the plain runner: the FAT mount is `Required`,
+    # and this target boots the same kernel.
+    prebuilt_block_img = "//kernel/kernel:user_app_fat"
   }
 
   run_qemu_check("run_framebuffer_check") {
@@ -349,7 +359,7 @@ cbindgen("rust_wrapper") {
 # thread (see `exec_app/BUILD.gn`); `boot_exec_app` keeps the `NR::ExitThread`
 # exit required by the forged first user context. `exe_dst` decouples the
 # runtime name (`/fat/exec_app.elf`) from the build target name.
-if (board == "qemu_virt64_aarch64") {
+if (board == "qemu_virt64_aarch64" || board == "qemu_riscv64") {
   gen_fat_image("user_app_fat") {
     exe = "//kernel/loader/tests/inputs/exec_app:boot_exec_app"
     exe_dst = "exec_app.elf"
@@ -402,7 +412,7 @@ if (defined(qemu_use_esp32_loader) && qemu_use_esp32_loader) {
     net_args = qemu_net_args
     block_img = "integration_test_block.img"
     block_args = qemu_block_args
-    if (board == "qemu_virt64_aarch64") {
+    if (board == "qemu_virt64_aarch64" || board == "qemu_riscv64") {
       # Ship the populated FAT (with /fat/exec_app.elf) instead of an empty disk.
       prebuilt_block_img = ":user_app_fat"
     }
@@ -449,7 +459,7 @@ if (defined(use_defmt) && use_defmt) {
     block_img = "unittest_block.img"
     block_args = qemu_block_args
     semihosting = true
-    if (board == "qemu_virt64_aarch64") {
+    if (board == "qemu_virt64_aarch64" || board == "qemu_riscv64") {
       # Ship the populated FAT (with /fat/exec_app.elf) instead of an empty disk.
       prebuilt_block_img = ":user_app_fat"
     }
