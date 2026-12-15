@@ -29,7 +29,7 @@ use crate::{
         fdt_source,
     },
     drivers::{ic::plic::Plic, msip::Msip, timer::RiscvTimer},
-    scheduler,
+    irq, scheduler,
     support::SmpStagedInit,
     time,
 };
@@ -199,8 +199,15 @@ fn init_vector_table() {
 pub(crate) fn handle_plic_irq(ctx: &Context, mcause: usize, mtval: usize) {
     let cpu_id = arch::current_cpu_id();
     let irq = plic().claim(cpu_id);
-    if irq == uart0_irq() {
-        UART0_ISR.service_isr();
+    if irq == 0 {
+        // The PLIC reports "nothing pending" as line zero, and every real line
+        // starts at one; completing zero would be a no-op at best.
+        return;
+    }
+    if !irq::dispatch(irq as usize) {
+        // A line the board enabled without a driver behind it: say so once per
+        // interrupt instead of letting it look like a device that went quiet.
+        log::warn!("no handler for PLIC line {irq}");
     }
     plic().complete(cpu_id, irq);
 }
@@ -224,6 +231,12 @@ pub(crate) fn init() {
     }
     // Enable UART0 in PLIC.
     PLIC.call_once(init_plic);
+    // Register before enabling: once the PLIC lets the line through, an
+    // interrupt with no handler is dropped by the dispatcher.
+    irq::request_irq(uart0_irq() as usize, "uart0", |_irq| {
+        UART0_ISR.service_isr()
+    })
+    .expect("the console line is registered once, by core 0");
     plic().enable(arch::current_cpu_id(), uart0_irq());
     // Set UART0 priority in PLIC.
     plic().set_priority(uart0_irq(), 1);
