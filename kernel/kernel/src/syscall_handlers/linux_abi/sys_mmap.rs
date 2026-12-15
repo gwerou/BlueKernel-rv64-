@@ -90,37 +90,93 @@ pub fn do_mmap(
         None => return error::code::EINVAL.to_errno() as isize,
     };
 
-    // Pick a VA.  MAP_FIXED forces `addr` (after page-align); otherwise
-    // `reserve(start, end, flags)` already auto-allows any page-aligned start
-    // ≥ mmap_min, so we use `mmap_min` here.
     let aspace = proc.address_space();
-    let start = if flags & MAP_FIXED != 0 {
+    place(
+        aspace,
+        addr,
+        length,
+        flags,
+        page_size,
+        "anonymous",
+        |start, end| aspace.reserve(start, end, kflags).map(|_| ()),
+    )
+}
+
+/// How many times a placement retries after losing its hole to a sibling.
+const PLACE_ATTEMPTS: usize = 8;
+
+/// Reserve a `length`-byte range, choosing the address unless `MAP_FIXED` pins
+/// it.
+///
+/// `mmap_min` is a floor, not a cursor: using it as the start of every mapping
+/// meant the second call in a process collided with the first and came back
+/// `EEXIST`. [`AddressSpace::find_free_range`] scans upward for the lowest hole
+/// instead, which is what a program that maps twice actually expects.
+///
+/// Choosing and reserving take the state lock separately, so a sibling thread
+/// can take the hole in between. `EEXIST` therefore means "look again" rather
+/// than "failed" — but only for a placement; a pinned range that overlaps is a
+/// real error and is reported as such. A handful of rounds is enough: each one
+/// either succeeds or consumes one more hole, and a process this contended
+/// should see the failure rather than spin.
+fn place(
+    aspace: &crate::mm::address_space::AddressSpace,
+    addr: usize,
+    length: usize,
+    flags: usize,
+    page_size: usize,
+    kind: &'static str,
+    mut reserve: impl FnMut(usize, usize) -> Result<(), crate::error::Error>,
+) -> isize {
+    let pinned = if flags & MAP_FIXED != 0 {
         let aligned = addr & !(page_size - 1);
         if aligned != addr {
-            return error::code::EINVAL.to_errno() as isize;
+            return crate::error::code::EINVAL.to_errno() as isize;
         }
-        aligned
+        Some(aligned)
     } else {
-        aspace.mmap_min()
-    };
-    let end = match start.checked_add(length) {
-        Some(e) => e,
-        None => return error::code::EINVAL.to_errno() as isize,
+        None
     };
 
-    match aspace.reserve(start, end, kflags) {
-        Ok(_vma) => start as isize,
-        Err(e) => {
-            crate::kearly_println!(
-                "sys_mmap: reserve failed (start=0x{:x}, len=0x{:x}, flags={:x}): {:?}",
-                start,
-                length,
-                kflags.bits(),
-                e,
-            );
-            MAP_FAILED
+    for _ in 0..PLACE_ATTEMPTS {
+        let start = match pinned {
+            Some(start) => start,
+            None => match aspace.find_free_range(length, page_size) {
+                Some(hole) => hole,
+                None => {
+                    crate::kearly_println!(
+                        "sys_mmap: no free range of 0x{:x} bytes for {}",
+                        length,
+                        kind,
+                    );
+                    return crate::error::code::ENOMEM.to_errno() as isize;
+                }
+            },
+        };
+        let Some(end) = start.checked_add(length) else {
+            return crate::error::code::EINVAL.to_errno() as isize;
+        };
+        match reserve(start, end) {
+            Ok(()) => return start as isize,
+            Err(e) if e == crate::error::code::EEXIST && pinned.is_none() => continue,
+            Err(e) => {
+                crate::kearly_println!(
+                    "sys_mmap: {} reservation failed (start=0x{:x}, len=0x{:x}): {:?}",
+                    kind,
+                    start,
+                    length,
+                    e,
+                );
+                return MAP_FAILED;
+            }
         }
     }
+    crate::kearly_println!(
+        "sys_mmap: {} placement lost {} holes in a row",
+        kind,
+        PLACE_ATTEMPTS,
+    );
+    MAP_FAILED
 }
 
 /// Map a framebuffer's physical memory into the calling process.
@@ -201,32 +257,15 @@ fn map_framebuffer(
     }
 
     let aspace = proc.address_space();
-    let start = if flags & MAP_FIXED != 0 {
-        let aligned = addr & !(page_size - 1);
-        if aligned != addr {
-            return error::code::EINVAL.to_errno() as isize;
-        }
-        aligned
-    } else {
-        aspace.mmap_min()
-    };
-    let Some(end) = start.checked_add(length) else {
-        return error::code::EINVAL.to_errno() as isize;
-    };
-
-    match aspace.reserve_device(start, end, kflags, phys) {
-        Ok(_) => start as isize,
-        Err(e) => {
-            crate::kearly_println!(
-                "sys_mmap: device reservation failed (start=0x{:x}, len=0x{:x}, phys=0x{:x}): {:?}",
-                start,
-                length,
-                phys,
-                e,
-            );
-            MAP_FAILED
-        }
-    }
+    place(
+        aspace,
+        addr,
+        length,
+        flags,
+        page_size,
+        "framebuffer",
+        |start, end| aspace.reserve_device(start, end, kflags, phys).map(|_| ()),
+    )
 }
 
 #[inline]

@@ -130,6 +130,10 @@ const CLOSE: usize = 57;
 /// matched), or a failure code carrying the errno that came back.
 #[cfg(all(target_arch = "riscv64", linux_abi_payload))]
 fn openat_smoke() -> u32 {
+    let placed = anon_place_smoke();
+    if placed != 0 {
+        return 0x504c_0000 | placed;
+    }
     let fb = openat(b"/dev/fb0\0");
     if fb >= 0 {
         return fb_mmap_smoke(fb);
@@ -159,6 +163,60 @@ fn openat(path: &[u8]) -> isize {
     const AT_FDCWD: isize = -100;
 
     bk_syscall!(OPENAT, AT_FDCWD, path.as_ptr(), 0usize, 0usize) as isize
+}
+
+/// Map two anonymous pages without `MAP_FIXED` and store into both.
+///
+/// Two claims are under test. Placement: the kernel used to start every
+/// mapping at `mmap_min`, so the second call collided with the first and came
+/// back `EEXIST`; it now scans for a free hole, so the two addresses must
+/// differ. And the store: a freshly placed page has no PTE yet, so a store is
+/// a cause-15 page fault the kernel has to repair by allocating a zero frame.
+///
+/// Returns 0 when both pages took the value written to them, or the failing
+/// step number for the exit code to carry out.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn anon_place_smoke() -> u32 {
+    /// `mmap(2)` on the RISC-V / asm-generic table.
+    const MMAP: usize = 222;
+    const PROT_READ: usize = 1;
+    const PROT_WRITE: usize = 2;
+    const MAP_PRIVATE: usize = 2;
+    const MAP_ANONYMOUS: usize = 0x20;
+    /// No descriptor: `-1` in the syscall's own width.
+    const NO_FD: usize = usize::MAX;
+
+    let mut pages = [0usize; 2];
+    for (step, slot) in pages.iter_mut().enumerate() {
+        let at = bk_syscall!(
+            MMAP,
+            0usize,
+            4096usize,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            NO_FD,
+            0usize
+        ) as isize;
+        if at <= 0 {
+            return 1 + step as u32;
+        }
+        *slot = at as usize;
+    }
+    if pages[0] == pages[1] {
+        return 3;
+    }
+    for (step, page) in pages.iter().enumerate() {
+        let word = *page as *mut u32;
+        // SAFETY: each page is a writable mapping the kernel just placed, and
+        // one word is inside it.
+        unsafe { word.write_volatile(0x414e_0000 | step as u32) };
+        // SAFETY: same page, just written.
+        let read_back = unsafe { word.read_volatile() };
+        if read_back != 0x414e_0000 | step as u32 {
+            return 4 + step as u32;
+        }
+    }
+    0
 }
 
 /// Map one framebuffer page and round-trip a pixel through it.
