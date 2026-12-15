@@ -31,6 +31,9 @@ group("check_kernel") {
   }
   if (board == "qemu_riscv64") {
     deps += [ ":run_user_boot_check" ]
+    if (syscall_mode == "linux_abi") {
+      deps += [ ":run_user_fb_check" ]
+    }
   }
 }
 
@@ -308,6 +311,15 @@ if (defined(qemu_exe) && qemu_exe != "" && board == "qemu_riscv64") {
   run_qemu_check("run_framebuffer_check") {
     runner = ":kernel_runner_gpu"
     checker = "tests/framebuffer_boot.checker"
+  }
+
+  # Under `linux_abi` the boot payload can reach the framebuffer through the
+  # descriptor interface, so the GPU runner gets its own status assertion.
+  if (syscall_mode == "linux_abi") {
+    run_qemu_check("run_user_fb_check") {
+      runner = ":kernel_runner_gpu"
+      checker = "tests/user_fb.checker"
+    }
   }
 }
 

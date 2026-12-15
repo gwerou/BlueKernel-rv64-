@@ -402,15 +402,16 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
         #[cfg(target_arch = "riscv64")]
         _ if mcause & INTERRUPT_MASK == 0 && arch::previous_privilege() == super::MSTATUS_MPP_U => {
             // --- Demand paging: absent-page fault inside a VMA the kernel can
-            // repair. mcause 12 = load page fault (absent), 13 = store page
-            // fault (absent).  Both arrive here with mtval = faulting VA.
+            // repair. mcause 12 = instruction page fault, 13 = load page
+            // fault, 15 = store/AMO page fault (14 is reserved, so a store is
+            // not 13).  All arrive here with mtval = faulting VA.
             // Two kinds qualify: an anonymous VMA, whose frame is allocated and
             // zeroed here, and a device VMA, whose leaf is installed over the
             // physical page the device already owns.  Anything else (a guard
             // page, a mapping with no backing yet) falls through to the fatal
             // arm.
             let cause = mcause & 0x3f;
-            if cause == 12 || cause == 13 {
+            if cause == 12 || cause == 13 || cause == 15 {
                 let fault_va = mtval;
                 let thread = scheduler::current_thread_ref();
                 use crate::mm::MemFlags;

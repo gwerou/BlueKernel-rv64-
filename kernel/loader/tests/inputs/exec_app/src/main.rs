@@ -109,29 +109,37 @@ fn fork_smoke() {
     exit_thread(0x46_5041); // "FPA"
 }
 
-/// `openat`/`close` proof for the Linux ABI payload.
+/// `close(2)` on the RISC-V / asm-generic table.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+const CLOSE: usize = 57;
+
+/// `openat`/`mmap`/`close` proof for the Linux ABI payload.
 ///
 /// The `linux_abi` table routes Linux numbers only, so the BlueOS numbering is
-/// not available here: `openat` (56) is issued directly and `close` (57)
-/// releases the descriptor. `/proc/meminfo` is used because procfs is mounted
-/// on every board that enables this table, while `/dev` contents vary.
+/// not available here: `openat` (56), `mmap` (222) and `close` (57) are issued
+/// directly.
+///
+/// A runner with a GPU gets the whole path: open `/dev/fb0`, map one page of
+/// it, write a pixel and read it back — the first store faults, so a correct
+/// status means the kernel mapped the device frame rather than allocating one.
+/// A runner without a display answers `ENOENT` and the payload falls back to
+/// opening `/proc/meminfo`, which every board with this table mounts.
 ///
 /// The status travels out through the exit code the kernel prints:
-/// `0x4f4b0000` ("OK"), `0x4f4500nn` when `openat` failed with errno `nn`, or
-/// `0x434500nn` when `close` failed.
+/// `0x4f4b0000` ("OK", descriptor path only), `0x46420001` ("FB" + readback
+/// matched), or a failure code carrying the errno that came back.
 #[cfg(all(target_arch = "riscv64", linux_abi_payload))]
 fn openat_smoke() -> u32 {
-    /// `openat(2)` on the RISC-V / asm-generic table.
-    const OPENAT: usize = 56;
-    /// `close(2)`.
-    const CLOSE: usize = 57;
-    /// Resolve a relative path against the working directory.
-    const AT_FDCWD: isize = -100;
-
-    static PATH: [u8; 14] = *b"/proc/meminfo\0";
-
-    let path = addr_of!(PATH) as *const u8;
-    let fd = bk_syscall!(OPENAT, AT_FDCWD, path, 0usize, 0usize) as isize;
+    let fb = openat(b"/dev/fb0\0");
+    if fb >= 0 {
+        return fb_mmap_smoke(fb);
+    }
+    // ENOENT (-2): this runner has no display, so exercise the descriptor path
+    // on a file that is always there instead of failing.
+    if fb != -2 {
+        return 0x4f45_0000 | (fb as u32 & 0xff);
+    }
+    let fd = openat(b"/proc/meminfo\0");
     if fd < 0 {
         return 0x4f45_0000 | (fd as u32 & 0xff);
     }
@@ -140,6 +148,54 @@ fn openat_smoke() -> u32 {
         return 0x4345_0000 | (closed as u32 & 0xff);
     }
     0x4f4b_0000
+}
+
+/// `openat(2)` with `AT_FDCWD`, returning the descriptor or a negative errno.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn openat(path: &[u8]) -> isize {
+    /// `openat(2)` on the RISC-V / asm-generic table.
+    const OPENAT: usize = 56;
+    /// Resolve a relative path against the working directory.
+    const AT_FDCWD: isize = -100;
+
+    bk_syscall!(OPENAT, AT_FDCWD, path.as_ptr(), 0usize, 0usize) as isize
+}
+
+/// Map one framebuffer page and round-trip a pixel through it.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn fb_mmap_smoke(fd: isize) -> u32 {
+    /// `mmap(2)` on the RISC-V / asm-generic table.
+    const MMAP: usize = 222;
+    const PROT_READ: usize = 1;
+    const PROT_WRITE: usize = 2;
+    const MAP_SHARED: usize = 1;
+    const MAP_FIXED: usize = 0x10;
+    /// Where the test maps the framebuffer: clear of the image and the stack.
+    const AT: usize = 0x2000_0000;
+
+    let mapped = bk_syscall!(
+        MMAP,
+        AT,
+        4096usize,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_FIXED,
+        fd as usize,
+        0usize
+    ) as isize;
+    if mapped != AT as isize {
+        return 0x464d_0000 | (mapped as u32 & 0xff);
+    }
+
+    // No page table entry exists yet, so this store faults and the kernel has to
+    // answer it with the device frame behind the mapping.
+    let pixel = AT as *mut u32;
+    // SAFETY: the kernel returned exactly this address for a mapped page, and
+    // the mapping was requested writable.
+    unsafe { pixel.write_volatile(0x00ff_00ff) };
+    // SAFETY: same page, just written.
+    let read_back = unsafe { pixel.read_volatile() };
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    0x4642_0000 | (read_back == 0x00ff_00ff) as u32
 }
 
 /// Terminate the thread with the `NR::ExitThread` syscall, issued from EL0
