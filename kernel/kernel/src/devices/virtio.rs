@@ -103,6 +103,10 @@ fn find_virtio_mmio_devices(fdt: &Fdt) {
     }
 }
 
+/// How many virtio-input devices have been published, and therefore the minor
+/// number of the next `/dev/inputN`.
+static INPUT_DEVICES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 fn init_virtio_device(transport: SomeTransport<'static>) {
     match transport.device_type() {
         DeviceType::Network => {
@@ -116,6 +120,15 @@ fn init_virtio_device(transport: SomeTransport<'static>) {
         DeviceType::GPU => {
             if let Err(e) = crate::devices::gpu::init_virtio_gpu(transport) {
                 error!("Failed to init virtio-gpu, {:?}", e);
+            }
+        }
+        DeviceType::Input => {
+            // Each device is its own node, so the index only has to stay
+            // distinct — the host decides how many it attaches and in what
+            // order the tree lists them.
+            let index = INPUT_DEVICES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if let Err(e) = crate::devices::input::init_virtio_input(transport, index) {
+                error!("Failed to init virtio-input, {:?}", e);
             }
         }
         #[cfg(user_mode)]
