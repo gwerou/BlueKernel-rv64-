@@ -86,7 +86,104 @@ fn init_pin_states<P: blueos_hal::pinctrl::AlterFuncPin>(pin_states: &[&P]) {
     }
 }
 
+/// What became of the device tree the firmware handed over in `a1`.
+#[cfg(target_arch = "riscv64")]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DtbState {
+    /// `a1` was null: the firmware supplied no tree.
+    Missing,
+    /// `a1` pointed at something that is not a valid FDT.
+    Invalid,
+    /// A tree was parsed but described no usable DRAM or CPU.
+    Unusable,
+    /// The tree is the board description.
+    Parsed,
+}
+
+#[cfg(target_arch = "riscv64")]
+impl DtbState {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Missing => 0,
+            Self::Invalid => 1,
+            Self::Unusable => 2,
+            Self::Parsed => 3,
+        }
+    }
+
+    fn from_tag(tag: u8) -> Self {
+        match tag {
+            1 => Self::Invalid,
+            2 => Self::Unusable,
+            3 => Self::Parsed,
+            _ => Self::Missing,
+        }
+    }
+}
+
+/// Kept in `.data` so it survives the BSS clear that precedes `init`.
+#[cfg(target_arch = "riscv64")]
+#[unsafe(link_section = ".data")]
+static DTB_STATE: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(DtbState::Missing.tag());
+
+/// Take the board description from the device tree handed over in `a1`.
+///
+/// This must run before `boards::init()`: the first device it sets up (the
+/// PLIC) asks `fdt_source::get()` for its address, and that answer is `None`
+/// until the tree is parsed. Parsing this early is also the safest point --
+/// the frame allocator knows nothing about the blob's pages, so a later parse
+/// could read memory that has already been handed out. Nothing is printed
+/// here, because the console is not up yet; `report_boot_dtb` says so later.
+#[cfg(target_arch = "riscv64")]
+fn parse_boot_dtb() {
+    let dtb = crate::arch::riscv::boot_dtb_addr();
+    if dtb.is_null() {
+        return;
+    }
+    // SAFETY: `a1` came from firmware and stays valid for this parse.
+    let state = match unsafe { flat_device_tree::Fdt::from_ptr(dtb) } {
+        Ok(fdt) => match crate::boards::fdt_source::init(&fdt) {
+            Some(_) => DtbState::Parsed,
+            None => DtbState::Unusable,
+        },
+        Err(_) => DtbState::Invalid,
+    };
+    DTB_STATE.store(state.tag(), Ordering::Relaxed);
+}
+
+/// Say where the board description came from, now that the console works.
+#[cfg(target_arch = "riscv64")]
+fn report_boot_dtb() {
+    match DtbState::from_tag(DTB_STATE.load(Ordering::Relaxed)) {
+        DtbState::Missing => {
+            crate::kearly_println!("[board] no DTB in a1; using the static board description")
+        }
+        DtbState::Invalid => {
+            crate::kearly_println!("[board] invalid dtb in a1; using the static board description")
+        }
+        DtbState::Unusable => crate::kearly_println!(
+            "[board] dtb describes no usable dram/cpu; using the static description"
+        ),
+        DtbState::Parsed => {
+            if let Some(desc) = crate::boards::fdt_source::get() {
+                crate::kearly_println!(
+                    "[board] dtb: {} hart(s), {} Hz, {} dram / {} mmio window(s)",
+                    desc.harts,
+                    desc.timebase_hz,
+                    desc.dram.len(),
+                    desc.mmio.len()
+                );
+            }
+        }
+    }
+}
+
 extern "C" fn init() {
+    // The tree is the description source on RISC-V, and the board's device
+    // setup below reads that description, so it has to be parsed first.
+    #[cfg(target_arch = "riscv64")]
+    parse_boot_dtb();
     boards::init();
     #[cfg(not(paging))]
     init_heap();
@@ -105,34 +202,7 @@ extern "C" fn init() {
     }
 
     #[cfg(target_arch = "riscv64")]
-    {
-        // BRS-B: on RISC-V the device tree is the description source. Parse it
-        // while the blob is certainly intact -- the frame allocator knows
-        // nothing about those pages, so a later parse could read freed memory.
-        let dtb = crate::arch::riscv::boot_dtb_addr();
-        if dtb.is_null() {
-            crate::kearly_println!("[board] no DTB in a1; using the static board description");
-        } else {
-            // SAFETY: `a1` came from firmware and stays valid for this parse.
-            match unsafe { flat_device_tree::Fdt::from_ptr(dtb) } {
-                Ok(fdt) => match crate::boards::fdt_source::init(&fdt) {
-                    Some(desc) => crate::kearly_println!(
-                        "[board] dtb: {} hart(s), {} Hz, {} dram / {} mmio window(s)",
-                        desc.harts,
-                        desc.timebase_hz,
-                        desc.dram.len(),
-                        desc.mmio.len()
-                    ),
-                    None => crate::kearly_println!(
-                        "[board] dtb describes no usable dram/cpu; using the static description"
-                    ),
-                },
-                Err(_) => crate::kearly_println!(
-                    "[board] invalid dtb in a1; using the static board description"
-                ),
-            }
-        }
-    }
+    report_boot_dtb();
 
     #[cfg(virtio)]
     {
