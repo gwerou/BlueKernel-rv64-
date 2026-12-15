@@ -113,6 +113,11 @@ fn init_virtio_device(transport: SomeTransport<'static>) {
                 error!("Failed to init virtio blk, {:?}", e);
             }
         }
+        DeviceType::GPU => {
+            if let Err(e) = crate::devices::gpu::init_virtio_gpu(transport) {
+                error!("Failed to init virtio-gpu, {:?}", e);
+            }
+        }
         #[cfg(user_mode)]
         DeviceType::EntropySource => {
             if let Err(error) = ENTROPY_SOURCE.try_call_once(|| {

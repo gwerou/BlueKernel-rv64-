@@ -35,6 +35,8 @@ pub mod console;
 mod error;
 pub mod framebuffer;
 pub mod gpio;
+#[cfg(virtio)]
+pub mod gpu;
 pub mod i2c_core;
 #[cfg(enable_net)]
 pub(crate) mod net;
