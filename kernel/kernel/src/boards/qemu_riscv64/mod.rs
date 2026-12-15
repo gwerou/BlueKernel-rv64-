@@ -24,6 +24,7 @@ mod config;
 use crate::{
     arch,
     arch::riscv::{local_irq_enabled, trap_entry, Context},
+    boards::{board_desc::IntcDesc, fdt_source},
     drivers::{ic::plic::Plic, msip::Msip},
     scheduler,
     support::SmpStagedInit,
@@ -33,8 +34,28 @@ use blueos_driver::uart::ns16x50::Ns16x50Isr;
 use blueos_hal::{clock::Clock, isr::IsrDesc};
 pub use board::BOARD;
 pub use config::{MEMORY_BANKS, PHYS_DRAM_BASE, PHYS_DRAM_SIZE};
-use core::sync::atomic::Ordering;
-pub(crate) static PLIC: Plic = Plic::new(config::PLIC_BASE);
+use spin::Once;
+
+/// The PLIC handle. Its base comes from the device tree when the firmware
+/// handed one over; the compile-time `config::PLIC_BASE` is the fallback for
+/// the boot path that runs without a DTB.
+static PLIC: Once<Plic> = Once::new();
+
+fn plic() -> &'static Plic {
+    PLIC.get().expect("the PLIC is initialized by board::init")
+}
+
+/// Build the PLIC from the parsed description, or fall back to the board
+/// literal when the tree names no interrupt controller.
+fn init_plic() -> Plic {
+    let base = fdt_source::get()
+        .and_then(|desc| match desc.intc {
+            IntcDesc::Plic { base } => Some(base),
+            IntcDesc::None => None,
+        })
+        .unwrap_or(config::PLIC_BASE);
+    Plic::new(base)
+}
 pub use crate::devices::clock::riscv_clock::QemuRiscvClock as ClockImpl;
 
 #[inline]
@@ -54,11 +75,11 @@ fn init_vector_table() {
 /// we finish the handle_irq function.
 pub(crate) fn handle_plic_irq(ctx: &Context, mcause: usize, mtval: usize) {
     let cpu_id = arch::current_cpu_id();
-    let irq = PLIC.claim(cpu_id);
+    let irq = plic().claim(cpu_id);
     if irq == 10 {
         UART0_ISR.service_isr();
     }
-    PLIC.complete(cpu_id, irq);
+    plic().complete(cpu_id, irq);
 }
 
 static STAGING: SmpStagedInit = SmpStagedInit::new();
@@ -75,13 +96,14 @@ pub(crate) fn init() {
         unreachable!("Secondary cores should have jumped to the scheduler");
     }
     // Enable UART0 in PLIC.
-    PLIC.enable(
+    PLIC.call_once(init_plic);
+    plic().enable(
         arch::current_cpu_id(),
         u32::try_from(usize::from(config::NS16550_UART0_IRQNUM))
             .expect("usize(64 bits) converts to u32 failed"),
     );
     // Set UART0 priority in PLIC.
-    PLIC.set_priority(
+    plic().set_priority(
         u32::try_from(usize::from(config::NS16550_UART0_IRQNUM))
             .expect("usize(64 bits) converts to u32 failed"),
         1,
