@@ -60,9 +60,15 @@ impl MemRange {
 }
 
 /// Which UART driver family a console window needs.
+///
+/// Both are the same register file; the variant exists because the stride
+/// between registers differs, and one image has to hold both.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UartKind {
+    /// 16550-compatible: one byte between registers.
     Ns16550,
+    /// DesignWare APB UART: four bytes between registers.
+    DwApb,
 }
 
 /// A serial console the kernel can use for its early log.

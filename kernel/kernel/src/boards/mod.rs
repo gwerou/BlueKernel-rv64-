@@ -12,11 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use blueos_driver::uart::ns16x50::RegLayout;
 use blueos_macro::current_board_mod;
 current_board_mod!();
 
 pub mod board_desc;
 pub mod fdt_source;
+
+/// The register layout a console kind needs.
+///
+/// The descriptor names the part family; the driver needs the stride, which is
+/// a property of that family and not of any one board.
+pub const fn uart_layout(kind: board_desc::UartKind) -> RegLayout {
+    match kind {
+        board_desc::UartKind::Ns16550 => RegLayout::Byte,
+        board_desc::UartKind::DwApb => RegLayout::Word,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlockStoragePolicy {

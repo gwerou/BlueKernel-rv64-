@@ -205,8 +205,13 @@ fn uart_of(fdt: &Fdt<'_>, mmio: &mut [MemRange; MAX_WINDOWS], len: &mut usize) -
 
 fn uart_kind(node: FdtNode<'_, '_>) -> Option<UartKind> {
     let compatible = node.compatible()?;
-    compatible
-        .all()
-        .any(|name| name.starts_with("ns16550"))
-        .then_some(UartKind::Ns16550)
+    for name in compatible.all() {
+        if name.starts_with("ns16550") {
+            return Some(UartKind::Ns16550);
+        }
+        if name == "snps,dw-apb-uart" {
+            return Some(UartKind::DwApb);
+        }
+    }
+    None
 }

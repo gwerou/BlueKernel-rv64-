@@ -12,59 +12,113 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::static_ref::StaticRef;
 use blueos_hal::{
     err::{HalError, Result},
     isr::IsrDesc,
     uart::Uart,
     Configuration, Has8bitDataReg, HasFifo, HasInterruptReg, HasLineStatusReg, PlatPeri,
 };
-use tock_registers::{
-    interfaces::{ReadWriteable, Readable, Writeable},
-    register_bitfields, register_structs,
-    registers::{ReadOnly, ReadWrite},
-};
+use tock_registers::register_bitfields;
 
-#[cfg(not(target_board = "rk3568"))]
-// qemu virt platform uses NS16550 UART
-// NS16550 uses 8-bit registers, and the register offset is 1 byte.
-register_structs! {
-    UartRegisters {
-        /// Get or Put Register.
-        (0x00 => rbr: ReadWrite<u8>),
-        (0x01 => ier: ReadWrite<u8, IER::Register>),
-        (0x02 => fcr: ReadWrite<u8>),
-        (0x03 => lcr: ReadWrite<u8>),
-        (0x04 => mcr: ReadWrite<u8>),
-        (0x05 => lsr: ReadOnly<u8, LSR::Register>),
-        (0x06 => msr: ReadOnly<u8>),
-        (0x07 => @END),
+/// How far apart a UART's registers sit.
+///
+/// A 16550-compatible block keeps them one byte apart in 8-bit registers. The
+/// DesignWare APB UART that most modern RISC-V SoCs build in keeps the same
+/// register file four bytes apart in 32-bit registers. Only the stride and the
+/// access width differ, so one driver covers both and the layout becomes a
+/// run-time fact, like the base address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegLayout {
+    /// One byte per register: `ns16550a` and compatible parts.
+    Byte,
+    /// Four bytes per register: `snps,dw-apb-uart` and compatible parts.
+    Word,
+}
+
+impl RegLayout {
+    #[inline]
+    const fn stride(self) -> usize {
+        match self {
+            Self::Byte => 1,
+            Self::Word => 4,
+        }
     }
 }
 
-#[cfg(target_board = "rk3568")]
-// rk3568 uses NS16650 UART
-// NS16650 uses 32-bit registers, and the register offset is 4 bytes.
-register_structs! {
-    UartRegisters {
-        /// Get or Put Register.
-        (0x00 => rbr: ReadWrite<u32>),
-        (0x04 => ier: ReadWrite<u32, IER::Register>),
-        (0x08 => fcr: ReadWrite<u32>),
-        (0x0c => lcr: ReadWrite<u32>),
-        (0x10 => mcr: ReadWrite<u32>),
-        (0x14 => lsr: ReadOnly<u32, LSR::Register>),
-        (0x18 => msr: ReadOnly<u32>),
-        (0x1c => scr: ReadWrite<u32>),
-        (0x20 => lpdll: ReadWrite<u32>),
-        (0x24 => _reserved0),
-        /// Uart Status Register.
-        (0x7c => usr: ReadOnly<u32>),
-        (0x80 => _reserved1),
-        (0x88 => srr: ReadWrite<u32>),
-        (0x8c => _reserved2),
-        (0xc0 => dlf: ReadWrite<u32>),
-        (0xc4 => @END),
+/// A register layout that may only be known once firmware has been read.
+pub enum UartLayout {
+    Fixed(RegLayout),
+    Dynamic(fn() -> RegLayout),
+}
+
+impl UartLayout {
+    #[inline]
+    fn get(&self) -> RegLayout {
+        match self {
+            Self::Fixed(layout) => *layout,
+            Self::Dynamic(layout) => layout(),
+        }
+    }
+}
+
+/// Register numbers, in the order the 16550 defines them.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum Reg {
+    Rbr = 0,
+    Ier = 1,
+    Fcr = 2,
+    Lcr = 3,
+    Mcr = 4,
+    Lsr = 5,
+    Msr = 6,
+}
+
+/// One UART's register file, resolved to an address and a layout.
+#[derive(Clone, Copy)]
+struct Registers {
+    base: usize,
+    layout: RegLayout,
+}
+
+impl Registers {
+    #[inline]
+    fn address(&self, reg: Reg) -> *mut u32 {
+        (self.base + reg as usize * self.layout.stride()) as *mut u32
+    }
+
+    /// Read one register, widened to 32 bits so callers need not care which
+    /// layout the part uses.
+    #[inline]
+    fn read(&self, reg: Reg) -> u32 {
+        let address = self.address(reg);
+        // SAFETY: `Registers` is only built from a base the caller promised is
+        // mapped for the kernel's lifetime, and the access width matches the
+        // part.
+        match self.layout {
+            RegLayout::Byte => unsafe { core::ptr::read_volatile(address as *const u8) as u32 },
+            RegLayout::Word => unsafe { core::ptr::read_volatile(address) },
+        }
+    }
+
+    #[inline]
+    fn write(&self, reg: Reg, value: u32) {
+        let address = self.address(reg);
+        // SAFETY: as in `read`; narrowing to the part's width is what keeps a
+        // write from spilling into the neighbouring registers.
+        match self.layout {
+            RegLayout::Byte => unsafe {
+                core::ptr::write_volatile(address as *mut u8, value as u8)
+            },
+            RegLayout::Word => unsafe { core::ptr::write_volatile(address, value) },
+        }
+    }
+
+    /// Set or clear `bits`, leaving the rest of the register alone.
+    #[inline]
+    fn assign_bits(&self, reg: Reg, bits: u32, on: bool) {
+        let current = self.read(reg);
+        self.write(reg, if on { current | bits } else { current & !bits });
     }
 }
 
@@ -122,10 +176,8 @@ const IIR_ID_RX_LINE_STATUS: u32 = 0b011;
 const IIR_ID_RX_TIMEOUT: u32 = 0b110;
 const MAX_PENDING_INTERRUPTS_TO_CLEAR: usize = 16;
 
-#[cfg(not(target_board = "rk3568"))]
-define_ns16x50_registers!(u8);
-
-#[cfg(target_board = "rk3568")]
+// The bit fields describe the register file, not the access width: every field
+// sits in the low 8 bits of a register in both layouts.
 define_ns16x50_registers!(u32);
 
 /// Where a UART's register block lives.
@@ -151,100 +203,70 @@ impl UartBase {
 
 pub struct Ns16x50 {
     base: UartBase,
+    layout: UartLayout,
 }
 
 impl Ns16x50 {
-    pub const fn new(base: usize) -> Self {
+    pub const fn new(base: usize, layout: RegLayout) -> Self {
         Self {
             base: UartBase::Fixed(base),
+            layout: UartLayout::Fixed(layout),
         }
     }
 
     /// Build a console whose address is only known at run time. `base` is
     /// consulted on every access, so it must read from a value that is set
     /// before the first use and stable afterwards.
-    pub const fn dynamic(base: fn() -> usize) -> Self {
+    pub const fn dynamic(base: fn() -> usize, layout: fn() -> RegLayout) -> Self {
         Self {
             base: UartBase::Dynamic(base),
+            layout: UartLayout::Dynamic(layout),
         }
     }
 
     #[inline]
-    fn registers(&self) -> StaticRef<UartRegisters> {
-        // SAFETY: `new`/`dynamic` received the address of the UART's register
-        // block, which lives for as long as the kernel does.
-        unsafe { StaticRef::new(self.base.get() as *const UartRegisters) }
+    fn registers(&self) -> Registers {
+        Registers {
+            base: self.base.get(),
+            layout: self.layout.get(),
+        }
     }
 
-    #[cfg(not(target_board = "rk3568"))]
+    #[inline]
     fn set_fcr(&self, value: u32) {
-        self.registers().fcr.set(value as u8);
+        self.registers().write(Reg::Fcr, value);
     }
 
-    #[cfg(target_board = "rk3568")]
-    fn set_fcr(&self, value: u32) {
-        self.registers().fcr.set(value);
-    }
-
-    #[cfg(not(target_board = "rk3568"))]
+    #[inline]
     fn iir(&self) -> u32 {
-        self.registers().fcr.get() as u32
+        // IIR is the read side of FCR's address.
+        self.registers().read(Reg::Fcr)
     }
 
-    #[cfg(target_board = "rk3568")]
-    fn iir(&self) -> u32 {
-        self.registers().fcr.get()
-    }
-
-    #[cfg(not(target_board = "rk3568"))]
+    #[inline]
     fn lcr(&self) -> u32 {
-        self.registers().lcr.get() as u32
+        self.registers().read(Reg::Lcr)
     }
 
-    #[cfg(target_board = "rk3568")]
-    fn lcr(&self) -> u32 {
-        self.registers().lcr.get()
-    }
-
-    #[cfg(not(target_board = "rk3568"))]
+    #[inline]
     fn set_lcr(&self, value: u32) {
-        self.registers().lcr.set(value as u8);
+        self.registers().write(Reg::Lcr, value);
     }
 
-    #[cfg(target_board = "rk3568")]
-    fn set_lcr(&self, value: u32) {
-        self.registers().lcr.set(value);
-    }
-
-    #[cfg(not(target_board = "rk3568"))]
+    #[inline]
     fn set_mcr(&self, value: u32) {
-        self.registers().mcr.set(value as u8);
-    }
-
-    #[cfg(target_board = "rk3568")]
-    fn set_mcr(&self, value: u32) {
-        self.registers().mcr.set(value);
+        self.registers().write(Reg::Mcr, value);
     }
 
     fn set_interrupt_enable(&self, intr: super::InterruptType, enable: bool) {
+        let registers = self.registers();
         match intr {
             super::InterruptType::Rx => {
-                if enable {
-                    self.registers()
-                        .ier
-                        .modify(IER::RECV_DATA_AVAILABLE::SET + IER::RECV_LINE_STATUS::SET);
-                } else {
-                    self.registers()
-                        .ier
-                        .modify(IER::RECV_DATA_AVAILABLE::CLEAR + IER::RECV_LINE_STATUS::CLEAR);
-                }
+                let bits = IER::RECV_DATA_AVAILABLE::SET.value | IER::RECV_LINE_STATUS::SET.value;
+                registers.assign_bits(Reg::Ier, bits, enable);
             }
             super::InterruptType::Tx => {
-                if enable {
-                    self.registers().ier.modify(IER::TRANS_HOLD_EMPTY::SET);
-                } else {
-                    self.registers().ier.modify(IER::TRANS_HOLD_EMPTY::CLEAR);
-                }
+                registers.assign_bits(Reg::Ier, IER::TRANS_HOLD_EMPTY::SET.value, enable);
             }
             super::InterruptType::All => {
                 self.set_interrupt_enable(super::InterruptType::Rx, enable);
@@ -257,18 +279,18 @@ impl Ns16x50 {
     fn clear_pending_interrupt(&self, iir: u32) -> bool {
         match (iir >> 1) & 0b111 {
             IIR_ID_RX_LINE_STATUS => {
-                let _ = self.registers().lsr.get();
+                let _ = self.registers().read(Reg::Lsr);
                 true
             }
             IIR_ID_RX_AVAILABLE | IIR_ID_RX_TIMEOUT => {
                 while !self.is_rx_fifo_empty() {
-                    let _ = self.registers().rbr.get();
+                    let _ = self.registers().read(Reg::Rbr);
                 }
                 true
             }
             IIR_ID_TX_EMPTY => false,
             IIR_ID_MODEM_STATUS => {
-                let _ = self.registers().msr.get();
+                let _ = self.registers().read(Reg::Msr);
                 true
             }
             _ => true,
@@ -332,33 +354,30 @@ impl Has8bitDataReg for Ns16x50 {
             return Err(HalError::NotReady);
         }
 
-        let er_bits = self.registers().lsr.get();
-        if LSR::FRAMING_ERROR.is_set(er_bits)
-            || LSR::OVERRUN_ERROR.is_set(er_bits)
-            || LSR::PARITY_ERROR.is_set(er_bits)
-            || LSR::RECV_FIFO_ERROR.is_set(er_bits)
+        let status = self.registers().read(Reg::Lsr);
+        if LSR::FRAMING_ERROR.is_set(status)
+            || LSR::OVERRUN_ERROR.is_set(status)
+            || LSR::PARITY_ERROR.is_set(status)
+            || LSR::RECV_FIFO_ERROR.is_set(status)
         {
             Err(blueos_hal::err::HalError::IoError)
         } else {
-            Ok(self.registers().rbr.get() as u8)
+            Ok(self.registers().read(Reg::Rbr) as u8)
         }
     }
 
     fn write_data8(&self, data: u8) {
-        #[cfg(not(target_board = "rk3568"))]
-        self.registers().rbr.set(data as u8);
-        #[cfg(target_board = "rk3568")]
-        self.registers().rbr.set(data as u32);
+        self.registers().write(Reg::Rbr, data as u32);
     }
 
     fn is_data_ready(&self) -> bool {
-        self.registers().lsr.is_set(LSR::DATA_READY)
+        LSR::DATA_READY.is_set(self.registers().read(Reg::Lsr))
     }
 }
 
 impl HasLineStatusReg for Ns16x50 {
     fn is_bus_busy(&self) -> bool {
-        !self.registers().lsr.is_set(LSR::TRANS_EMPTY)
+        !LSR::TRANS_EMPTY.is_set(self.registers().read(Reg::Lsr))
     }
 }
 
@@ -377,11 +396,11 @@ impl HasFifo for Ns16x50 {
     }
 
     fn is_tx_fifo_full(&self) -> bool {
-        !self.registers().lsr.is_set(LSR::TRANS_HOLD_REG_EMPTY)
+        !LSR::TRANS_HOLD_REG_EMPTY.is_set(self.registers().read(Reg::Lsr))
     }
 
     fn is_rx_fifo_empty(&self) -> bool {
-        !self.registers().lsr.is_set(LSR::DATA_READY)
+        !LSR::DATA_READY.is_set(self.registers().read(Reg::Lsr))
     }
 }
 
@@ -399,7 +418,7 @@ impl HasInterruptReg for Ns16x50 {
                         self.clear_pending_interrupt(iir);
                     }
                     _ => {
-                        let _ = self.registers().lsr.get();
+                        let _ = self.registers().read(Reg::Lsr);
                     }
                 }
             }
@@ -419,10 +438,10 @@ impl HasInterruptReg for Ns16x50 {
                         break;
                     }
                 }
-                if self.registers().lsr.is_set(LSR::DATA_READY)
-                    || self.registers().lsr.is_set(LSR::RECV_FIFO_ERROR)
+                if LSR::DATA_READY.is_set(self.registers().read(Reg::Lsr))
+                    || LSR::RECV_FIFO_ERROR.is_set(self.registers().read(Reg::Lsr))
                 {
-                    let _ = self.registers().lsr.get();
+                    let _ = self.registers().read(Reg::Lsr);
                 }
             }
             _ => {}
@@ -470,6 +489,7 @@ impl PlatPeri for Ns16x50 {
 
 pub struct Ns16x50Isr<T: Sync + 'static> {
     base: UartBase,
+    layout: UartLayout,
     pub data: &'static T,
     pub tx_isr: Option<fn(&T)>,
     pub rx_isr: Option<fn(&T)>,
@@ -478,12 +498,14 @@ pub struct Ns16x50Isr<T: Sync + 'static> {
 impl<T: Sync + 'static> Ns16x50Isr<T> {
     pub const fn new(
         base: usize,
+        layout: RegLayout,
         data: &'static T,
         tx_isr: Option<fn(&T)>,
         rx_isr: Option<fn(&T)>,
     ) -> Self {
         Self {
             base: UartBase::Fixed(base),
+            layout: UartLayout::Fixed(layout),
             data,
             tx_isr,
             rx_isr,
@@ -493,12 +515,14 @@ impl<T: Sync + 'static> Ns16x50Isr<T> {
     /// Handle interrupts for a UART whose address is only known at run time.
     pub const fn dynamic(
         base: fn() -> usize,
+        layout: fn() -> RegLayout,
         data: &'static T,
         tx_isr: Option<fn(&T)>,
         rx_isr: Option<fn(&T)>,
     ) -> Self {
         Self {
             base: UartBase::Dynamic(base),
+            layout: UartLayout::Dynamic(layout),
             data,
             tx_isr,
             rx_isr,
@@ -508,20 +532,23 @@ impl<T: Sync + 'static> Ns16x50Isr<T> {
 
 impl<T: Sync> IsrDesc for Ns16x50Isr<T> {
     fn service_isr(&self) {
-        // SAFETY: the base was supplied by whoever built this handler and
-        // points at the UART's register block for the kernel's lifetime.
-        let register: StaticRef<UartRegisters> =
-            unsafe { StaticRef::new(self.base.get() as *const UartRegisters) };
+        // The base was supplied by whoever built this handler and points at
+        // the UART's register block for the kernel's lifetime; `Registers`
+        // only dereferences it in the accesses below.
+        let registers = Registers {
+            base: self.base.get(),
+            layout: self.layout.get(),
+        };
 
         for _ in 0..MAX_PENDING_INTERRUPTS_TO_CLEAR {
-            let iir = register.fcr.get() as u32;
+            let iir = registers.read(Reg::Fcr);
             if iir & 1 != 0 {
                 break;
             }
 
             match (iir >> 1) & 0b111 {
                 IIR_ID_RX_LINE_STATUS => {
-                    let _ = register.lsr.get();
+                    let _ = registers.read(Reg::Lsr);
                     if let Some(rx_isr) = self.rx_isr {
                         rx_isr(self.data);
                     }
@@ -537,7 +564,7 @@ impl<T: Sync> IsrDesc for Ns16x50Isr<T> {
                     }
                 }
                 IIR_ID_MODEM_STATUS => {
-                    let _ = register.msr.get();
+                    let _ = registers.read(Reg::Msr);
                 }
                 _ => break,
             }
