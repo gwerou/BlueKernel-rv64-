@@ -13,6 +13,9 @@
 // limitations under the License.
 
 pub(crate) mod irq;
+// What the hart implements, read from `misa`. Compiles on RV32 too: `misa`
+// exists there and the width prefix follows the hart, not the target.
+pub(crate) mod isa;
 // Sv39 page tables need 64-bit registers. The 32-bit RISC-V boards compile
 // this module too, so the paging half is gated on the target architecture
 // rather than a Kconfig option. `mmu.rs` itself depends only on `core` and is

@@ -23,7 +23,7 @@
 //! `boot::boot_dtb_addr`, ...) resolves exactly as before.
 
 use super::{
-    bootstrap_csr_setup, mmu, pmp, Context, MSTATUS_MPIE, MSTATUS_MPP_MASK, MSTATUS_MPP_U,
+    bootstrap_csr_setup, isa, mmu, pmp, Context, MSTATUS_MPIE, MSTATUS_MPP_MASK, MSTATUS_MPP_U,
 };
 use crate::mm::PhysicalAddress;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -184,6 +184,12 @@ pub(crate) extern "C" fn bootstrap(_hart_id: usize, dtb: usize) {
     //
     // SAFETY: early boot, before any thread can enter U-mode.
     unsafe { pmp::open_user_window() };
+
+    // Zicntr: let U-mode read `time`/`cycle`/`instret` instead of trapping on
+    // every timestamp. Same per-hart, pre-U-mode window as the PMP write.
+    //
+    // SAFETY: early boot on this hart; no thread can be in U-mode yet.
+    unsafe { isa::delegate_counters_to_user() };
 
     bootstrap_csr_setup();
 }
