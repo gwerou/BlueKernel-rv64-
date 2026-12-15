@@ -454,6 +454,16 @@ impl InodeOps for TmpInode {
         Ok(())
     }
 
+    /// `fsync` on a device node is the "make what I wrote visible" request: a
+    /// framebuffer stages writes and needs this to reach the scanout.
+    fn fsync(&self) -> Result<(), Error> {
+        let inner = self.inner.read();
+        if let Some(device) = inner.as_device() {
+            device.sync()?;
+        }
+        Ok(())
+    }
+
     fn read_at(&self, offset: usize, buf: &mut [u8], nonblock: bool) -> Result<usize, Error> {
         // Device I/O can block (a console read waits for input) and must not
         // hold the inode lock: a concurrent writer to the same device would

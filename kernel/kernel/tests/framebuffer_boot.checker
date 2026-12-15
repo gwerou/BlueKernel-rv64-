@@ -1,11 +1,18 @@
 // TOTAL-TIMEOUT: 300
 // NEWLINE-TIMEOUT: 120
-// ASSERT-SUCC: \[fb\] fb0: virtio-gpu [1-9][0-9]*x[1-9][0-9]*, [0-9]+ bytes at 0x[0-9a-f]+, scanout attached
+// SUCCEED-ON-COUNTS
 // ASSERT-FAIL: Oops:
 // ASSERT-FAIL: Failed to init virtio-gpu
+// COUNT: \[fb\] fb0: virtio-gpu [1-9][0-9]*x[1-9][0-9]*, [0-9]+ bytes at 0x[0-9a-f]+, scanout attached == 1
+// COUNT: \[fb\] fb0: write/sync path ok == 1
 //
-// The image is booted with `-device virtio-gpu-device`. Success is the driver
-// reporting a scanout whose backing size matches the resolution it asked the
-// host for; a protocol or DMA mistake fails the resource handshake instead and
-// the failure line above catches it, because ASSERT-SUCC stops reading as soon
-// as it matches.
+// The image boots with `-device virtio-gpu-device`. Both lines are required:
+// the first is the driver reporting a scanout whose backing size matches the
+// resolution it asked the host for, the second is the boot self-test having
+// staged a pixel through `Device::write` and pushed it with `Device::sync`.
+// A protocol or DMA mistake fails the resource handshake instead, and the
+// failure lines above catch that.
+//
+// Prose goes last on purpose: the directive parser stops at the first line it
+// does not recognise, so anything below a comment line would silently never be
+// parsed.

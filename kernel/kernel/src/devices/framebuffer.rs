@@ -192,6 +192,16 @@ pub trait FramebufferOps {
 
     /// Return the framebuffer byte length.
     fn byte_len(&self) -> Result<u64, ErrorKind>;
+
+    /// Push staged pixels to the display.
+    ///
+    /// Memory-backed panels already hold the pixels they were given, so the
+    /// default is a no-op. Devices that must copy the buffer somewhere else
+    /// (virtio-gpu transfers to the host) override this and stage writes
+    /// instead of paying a round trip per `write_bytes`.
+    fn flush(&mut self) -> Result<(), ErrorKind> {
+        Ok(())
+    }
 }
 
 /// Character-device wrapper for a framebuffer implementation.
@@ -335,5 +345,15 @@ impl<T: FramebufferOps + 'static> Device for FramebufferDevice<T> {
 
     fn capacity(&self) -> Result<u64, ErrorKind> {
         self.ops.read().byte_len()
+    }
+
+    fn sync(&self) -> Result<(), ErrorKind> {
+        self.ops.write().flush()
+    }
+
+    /// A caller that drew and exited without an explicit `sync` still expects
+    /// its pixels on the glass, so closing the last descriptor pushes them.
+    fn close(&self) -> Result<(), ErrorKind> {
+        self.ops.write().flush()
     }
 }
