@@ -42,6 +42,16 @@ pub extern "C" fn _start() -> u32 {
             addr_of_mut!(ZEROED).write_volatile(WRITTEN_VALUE);
             initialized ^ addr_of!(ZEROED).read_volatile()
         };
+        // Under `linux_abi` the payload also drives the descriptor path: a
+        // clean image opens and closes a real file, so a status of "OK" proves
+        // user-pointer reading, VFS lookup and fd allocation all worked. A
+        // damaged image keeps its own status instead of masking the failure.
+        #[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+        let result = if result == (INITIAL_VALUE ^ WRITTEN_VALUE) {
+            openat_smoke()
+        } else {
+            0x4441_0000 // "DA" — initialized data did not survive the load
+        };
         // Two link-time flavours of this fixture exit differently:
         //
         // * `boot_exec_app` is the first user process embedded in the kernel.
@@ -97,6 +107,39 @@ fn fork_smoke() {
         exit_thread(0x57_0000u32.wrapping_add(((-waited) as u32) & 0xFFFF));
     }
     exit_thread(0x46_5041); // "FPA"
+}
+
+/// `openat`/`close` proof for the Linux ABI payload.
+///
+/// The `linux_abi` table routes Linux numbers only, so the BlueOS numbering is
+/// not available here: `openat` (56) is issued directly and `close` (57)
+/// releases the descriptor. `/proc/meminfo` is used because procfs is mounted
+/// on every board that enables this table, while `/dev` contents vary.
+///
+/// The status travels out through the exit code the kernel prints:
+/// `0x4f4b0000` ("OK"), `0x4f4500nn` when `openat` failed with errno `nn`, or
+/// `0x434500nn` when `close` failed.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn openat_smoke() -> u32 {
+    /// `openat(2)` on the RISC-V / asm-generic table.
+    const OPENAT: usize = 56;
+    /// `close(2)`.
+    const CLOSE: usize = 57;
+    /// Resolve a relative path against the working directory.
+    const AT_FDCWD: isize = -100;
+
+    static PATH: [u8; 14] = *b"/proc/meminfo\0";
+
+    let path = addr_of!(PATH) as *const u8;
+    let fd = bk_syscall!(OPENAT, AT_FDCWD, path, 0usize, 0usize) as isize;
+    if fd < 0 {
+        return 0x4f45_0000 | (fd as u32 & 0xff);
+    }
+    let closed = bk_syscall!(CLOSE, fd as usize) as isize;
+    if closed != 0 {
+        return 0x4345_0000 | (closed as u32 & 0xff);
+    }
+    0x4f4b_0000
 }
 
 /// Terminate the thread with the `NR::ExitThread` syscall, issued from EL0

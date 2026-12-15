@@ -24,7 +24,15 @@ use crate::syscall_handlers::Context;
 
 #[inline]
 pub fn do_exit(code: i32) -> ! {
-    let _ = code;
+    // The status has no observer yet (no `wait4` on this table), so print it:
+    // it is the only channel a boot payload has for reporting a result, and the
+    // boot check asserts on it.
+    let thread = crate::scheduler::current_thread_ref();
+    crate::kearly_println!(
+        "[exit] thread 0x{:x} code 0x{:x}",
+        crate::thread::Thread::id(thread),
+        code as u32
+    );
     crate::scheduler::retire_me();
     unreachable!("retire_me() must not return to the exiting thread")
 }
