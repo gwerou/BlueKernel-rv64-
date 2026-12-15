@@ -147,9 +147,17 @@ fn adopt_from_description(desc: Option<&BoardDesc>) {
         UART0_BASE.store(uart.base, Ordering::Relaxed);
         UART0_IRQ.store(uart.irq, Ordering::Relaxed);
     }
-    if let TimerDesc::Clint { mtime, mtimecmp } = desc.timer {
+    if let TimerDesc::Clint {
+        mtime,
+        mtimecmp,
+        msip,
+    } = desc.timer
+    {
         MTIME.store(mtime, Ordering::Relaxed);
         MTIMECMP.store(mtimecmp, Ordering::Relaxed);
+        if let Some(base) = msip {
+            MSIP_BASE.store(base, Ordering::Relaxed);
+        }
     }
     if desc.timebase_hz != 0 {
         TIMEBASE.store(desc.timebase_hz, Ordering::Relaxed);
@@ -213,16 +221,23 @@ crate::define_peripheral! {
 
 crate::define_pin_states!(None);
 
-type MyMsip = Msip<0x0200_0000>;
+/// Where this board's software-interrupt registers are, resolved like the
+/// rest of the CLINT: the literal until the description says otherwise.
+static MSIP_BASE: AtomicUsize = AtomicUsize::new(board::CLINT_BASE);
+static MSIP: Msip = Msip::dynamic(msip_base);
+
+fn msip_base() -> usize {
+    MSIP_BASE.load(Ordering::Relaxed)
+}
 
 #[inline(always)]
 pub(crate) fn send_ipi(hart: usize) {
-    MyMsip::send_ipi(hart)
+    MSIP.send_ipi(hart)
 }
 
 #[inline(always)]
 pub(crate) fn clear_ipi(hart: usize) {
-    MyMsip::clear_ipi(hart)
+    MSIP.clear_ipi(hart)
 }
 
 static UART0_ISR: Ns16x50Isr<crate::drivers::serial::Serial> = Ns16x50Isr::dynamic(

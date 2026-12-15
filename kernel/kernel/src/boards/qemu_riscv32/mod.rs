@@ -95,16 +95,16 @@ crate::define_peripheral! {
 
 crate::define_pin_states!(None);
 
-type MyMsip = Msip<0x0200_0000>;
+static MSIP: Msip = Msip::new(0x0200_0000);
 
 #[inline(always)]
 pub(crate) fn send_ipi(hart: usize) {
-    MyMsip::send_ipi(hart)
+    MSIP.send_ipi(hart)
 }
 
 #[inline(always)]
 pub(crate) fn clear_ipi(hart: usize) {
-    MyMsip::clear_ipi(hart)
+    MSIP.clear_ipi(hart)
 }
 
 static UART0_ISR: Ns16x50Isr<crate::drivers::serial::Serial> = Ns16x50Isr::new(

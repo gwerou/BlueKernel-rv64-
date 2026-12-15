@@ -59,6 +59,7 @@ pub const BOARD: BoardDesc = BoardDesc {
     timer: TimerDesc::Clint {
         mtime: CLINT_MTIME,
         mtimecmp: CLINT_MTIMECMP,
+        msip: Some(CLINT_BASE),
     },
     harts: blueos_kconfig::CONFIG_NUM_CORES as usize,
     timebase_hz: TIMEBASE_HZ,
@@ -128,7 +129,12 @@ mod tests {
         };
         assert!(BOARD.is_mmio(base), "PLIC base {base:#x} is not mapped");
 
-        let TimerDesc::Clint { mtime, mtimecmp } = BOARD.timer else {
+        let TimerDesc::Clint {
+            mtime,
+            mtimecmp,
+            msip,
+        } = BOARD.timer
+        else {
             panic!("virt exposes a CLINT");
         };
         assert!(BOARD.is_mmio(mtime), "mtime {mtime:#x} is not mapped");
@@ -136,6 +142,10 @@ mod tests {
             BOARD.is_mmio(mtimecmp),
             "mtimecmp {mtimecmp:#x} is not mapped"
         );
+        // The IPI registers are part of the same CLINT window, so a kernel that
+        // maps the timer can also reach `msip`.
+        let msip = msip.expect("virt exposes software-interrupt registers");
+        assert!(BOARD.is_mmio(msip), "msip {msip:#x} is not mapped");
     }
 
     #[test]
