@@ -19,6 +19,7 @@
 // Copyright (c) 2024 - present Microsoft Corporation
 // SPDX-License-Identifier: MIT
 
+mod board;
 mod config;
 use crate::{
     arch,
@@ -30,6 +31,7 @@ use crate::{
 };
 use blueos_driver::uart::ns16x50::Ns16x50Isr;
 use blueos_hal::{clock::Clock, isr::IsrDesc};
+pub use board::BOARD;
 pub use config::{MEMORY_BANKS, PHYS_DRAM_BASE, PHYS_DRAM_SIZE};
 use core::sync::atomic::Ordering;
 pub(crate) static PLIC: Plic = Plic::new(config::PLIC_BASE);
