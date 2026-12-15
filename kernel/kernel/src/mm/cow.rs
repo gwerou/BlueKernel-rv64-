@@ -169,7 +169,8 @@ pub fn try_handle_user_store_fault(va: usize) -> bool {
     let root = satp_root(satp);
 
     // Translate to confirm this was a present-page fault.  An absent page is
-    // a genuine demand-paging miss — we retire for now.
+    // a genuine demand-paging miss, which the demand-paging arm in the trap
+    // handler repairs; there is nothing to copy here.
     let Some((phys, perms)) = (unsafe { translate(root, va) }) else {
         return false;
     };
