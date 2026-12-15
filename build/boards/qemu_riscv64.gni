@@ -39,11 +39,20 @@ declare_args() {
 qemu_exe = "qemu-system-riscv64"
 qemu_machine = "virt"
 
+# `virtio-keyboard-device` and `virtio-mouse-device` are separate devices
+# because a virtio-input instance is one device: a keyboard reports keys, a
+# mouse reports buttons and relative motion, and the guest gets one event node
+# per instance just like on real hardware. Neither pins a bus, so they take the
+# transports they are given; the block device pins the last one on purpose.
 qemu_extra_args = [
   "-bios",
   "none",
   "-smp",
   "${qemu_vcpus}",
+  "-device",
+  "virtio-keyboard-device",
+  "-device",
+  "virtio-mouse-device",
 ]
 qemu_net_args = []
 
@@ -55,6 +64,7 @@ qemu_block_args = [
   "-device",
   "virtio-blk-device,bus=virtio-mmio-bus.3,drive=hd",
 ]
+
 board_deps = [
   "//external/rust:flat_device_tree",
   "//external/rust:semihosting",

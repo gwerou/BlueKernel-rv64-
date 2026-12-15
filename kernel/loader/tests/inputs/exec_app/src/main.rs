@@ -134,6 +134,15 @@ fn openat_smoke() -> u32 {
     if placed != 0 {
         return 0x504c_0000 | placed;
     }
+    // The event node has to be there even on a runner nobody types into: a
+    // device that failed to probe leaves no node, and an OS that cannot open
+    // its own keyboard is not one a program can wait for input on.
+    let input = openat(b"/dev/input0\0");
+    if input < 0 {
+        return 0x494e_0000 | (input as u32 & 0xff);
+    }
+    let _ = bk_syscall!(CLOSE, input as usize);
+
     let fb = openat(b"/dev/fb0\0");
     if fb >= 0 {
         return fb_mmap_smoke(fb);

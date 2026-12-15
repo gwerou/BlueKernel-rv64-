@@ -4,6 +4,7 @@
 // ASSERT-FAIL: Oops:
 // ASSERT-FAIL: user .* — killing process
 // ASSERT-FAIL: user thread exiting with status 0x460000
+// COUNT: \[input\] input0: keyboard ".*", [1-9][0-9]* keys, 0 axes, evdev 13/0, polled == 1
 // COUNT: init_user_app: spawned user process == 1
 // COUNT: execve: replacing image with /fat/exec_app.elf == 1
 // COUNT: user thread exiting with status 0x464f52 == 1
