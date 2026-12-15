@@ -56,12 +56,47 @@ pub const MMAP_MIN_DEFAULT: usize = PageEntry::PAGE_SIZE;
 #[cfg(not(paging))]
 pub const MMAP_MIN_DEFAULT: usize = 4096;
 
+/// What backs a VMA's pages.
+///
+/// The distinction only shows up on the fault path and on teardown: anonymous
+/// pages are allocated per fault and owned by the address space, while device
+/// pages already exist somewhere in physical memory and must never be freed
+/// here.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Backing {
+    /// Frames are allocated and zeroed on first touch, then owned by this
+    /// address space.
+    Anonymous,
+    /// Frames belong to a device. `phys` is the physical address of the VMA's
+    /// first byte; a fault maps the page that covers the faulting VA. The
+    /// address space only ever removes the mapping, never the frames.
+    Device { phys: usize },
+}
+
+impl Backing {
+    /// The backing of a sub-range that begins `delta` bytes after this one.
+    fn shifted(self, delta: usize) -> Self {
+        match self {
+            Self::Anonymous => Self::Anonymous,
+            Self::Device { phys } => Self::Device {
+                phys: phys.saturating_add(delta),
+            },
+        }
+    }
+
+    /// `true` when the pages belong to a device rather than to this space.
+    pub fn is_device(self) -> bool {
+        matches!(self, Self::Device { .. })
+    }
+}
+
 /// A contiguous virtual-address range `[start, end)`
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Vma {
     start: usize,
     end: usize,
     flags: MemFlags,
+    backing: Backing,
 }
 
 impl Vma {
@@ -71,7 +106,47 @@ impl Vma {
         if start >= end {
             return Err(error::code::EINVAL);
         }
-        Ok(Self { start, end, flags })
+        Ok(Self {
+            start,
+            end,
+            flags,
+            backing: Backing::Anonymous,
+        })
+    }
+
+    /// A range whose pages are the device memory at `phys`.
+    ///
+    /// Both ends and `phys` must be page aligned: a device page is mapped whole,
+    /// so a byte-granular range could never be faulted in correctly.
+    ///
+    /// # Errors
+    /// - [`error::code::EINVAL`] — empty or inverted range, or any of `start`,
+    ///   `end`, `phys` not a page multiple.
+    pub fn new_device(
+        start: usize,
+        end: usize,
+        flags: MemFlags,
+        phys: usize,
+    ) -> Result<Self, error::Error> {
+        const PAGE: usize = 4096;
+        if start >= end
+            || !start.is_multiple_of(PAGE)
+            || !end.is_multiple_of(PAGE)
+            || !phys.is_multiple_of(PAGE)
+        {
+            return Err(error::code::EINVAL);
+        }
+        Ok(Self {
+            start,
+            end,
+            flags,
+            backing: Backing::Device { phys },
+        })
+    }
+
+    /// What backs these pages.
+    pub fn backing(&self) -> Backing {
+        self.backing
     }
 
     pub fn start(&self) -> usize {
@@ -398,6 +473,28 @@ impl AddressSpace {
         Ok(vma)
     }
 
+    /// Reserve a `[start, end)` VA range that maps the device memory at `phys`.
+    ///
+    /// The frames are not allocated here and never become this address space's
+    /// property: the first touch of each page installs a leaf pointing at
+    /// `phys + offset`, and teardown only removes mappings.
+    ///
+    /// # Errors
+    /// - [`error::code::EINVAL`] — empty or inverted range, or a non-page-aligned
+    ///   end/`phys`.
+    /// - [`error::code::EEXIST`] — the range overlaps an existing VMA.
+    pub fn reserve_device(
+        &self,
+        start: usize,
+        end: usize,
+        flags: MemFlags,
+        phys: usize,
+    ) -> Result<Vma, error::Error> {
+        let vma = Vma::new_device(start, end, flags, phys)?;
+        self.insert(vma)?;
+        Ok(vma)
+    }
+
     /// Remove and return a snapshot of the VMA whose start address equals
     /// `start`, if any. A managed user-stack or guard VMA remains reserved and
     /// returns `None`.
@@ -425,6 +522,11 @@ impl AddressSpace {
         let current = state.vmas.get(&start).copied().ok_or(error::code::ENOENT)?;
         if state.manages_vma(start) {
             return Err(error::code::EBUSY);
+        }
+        // A device range covers exactly the physical bytes it was created for;
+        // growing it would claim addresses no device is known to back.
+        if current.backing().is_device() {
+            return Err(error::code::EINVAL);
         }
         self.validate_range(current.start(), new_end)?;
         let vmas = &mut state.vmas;
@@ -472,6 +574,14 @@ impl AddressSpace {
         if right.flags() != left_flags {
             return Err(error::code::EINVAL);
         }
+        // Backing has to line up too: two device ranges only merge when the
+        // second one starts where the first one's physical memory ends.
+        match (left.backing(), right.backing()) {
+            (Backing::Anonymous, Backing::Anonymous) => {}
+            (Backing::Device { phys: left_phys }, Backing::Device { phys: right_phys })
+                if right_phys == left_phys.saturating_add(left.len()) => {}
+            _ => return Err(error::code::EINVAL),
+        }
 
         let vmas = &mut state.vmas;
         let new_end = vmas.remove(&right_start).unwrap().end();
@@ -498,7 +608,9 @@ impl AddressSpace {
             return Err(error::code::EINVAL);
         }
         vmas.get_mut(&start).unwrap().set_end(addr)?;
-        let right = Vma::new(addr, old_end, flags)?;
+        // The right fragment keeps the backing, shifted to its own first byte.
+        let mut right = Vma::new(addr, old_end, flags)?;
+        right.backing = current.backing().shifted(addr - start);
         vmas.insert(addr, right);
         Ok(())
     }
@@ -578,6 +690,62 @@ impl AddressSpace {
         true
     }
 
+    /// Install the leaf a user fault needs, according to what backs the range.
+    ///
+    /// Returns `true` when the fault is repaired and the instruction can be
+    /// retried, `false` when the range cannot be repaired (allocation failure,
+    /// or a page table that refused the leaf) and the fault handler should fall
+    /// through to the fatal arm.
+    #[cfg(all(paging, target_arch = "riscv64"))]
+    pub(crate) fn demand_page(&self, fault_va: usize, vma: Vma) -> bool {
+        match vma.backing() {
+            Backing::Anonymous => self.demand_zero_page(fault_va, vma.flags()),
+            Backing::Device { .. } => self.map_device_page(fault_va, vma),
+        }
+    }
+
+    /// Map the device page covering `fault_va` without allocating a frame.
+    ///
+    /// RISC-V takes cache attributes from the platform memory attributes rather
+    /// than the PTE, so the leaf is built like any other user page; the frame's
+    /// address is what makes it device memory.
+    #[cfg(all(paging, target_arch = "riscv64"))]
+    fn map_device_page(&self, fault_va: usize, vma: Vma) -> bool {
+        let Backing::Device { phys } = vma.backing() else {
+            return false;
+        };
+        let page_va = fault_va & !(PageEntry::PAGE_SIZE - 1);
+        let frame = phys.saturating_add(page_va - vma.start());
+
+        // A device range is already reachable, so there is no zero fill, no COW
+        // registration and no frame to hand back on failure.
+        let attrs = MemAttribute {
+            flags: (vma.flags() | MemFlags::USER) & !MemFlags::ANONYMOUS,
+            memory_type: MemType::Normal(CachePolicy::WriteBack),
+        };
+
+        let result = {
+            let mut state = self.state.irqsave_lock();
+            // SAFETY: the VMA already covers this page, the address space is
+            // inactive from other CPUs' point of view, and the frame belongs to
+            // the device rather than to any allocator.
+            unsafe {
+                state.mapper.map_range(
+                    VirtualAddress::new(page_va),
+                    PhysicalAddress::new(frame),
+                    PageEntry::PAGE_SIZE,
+                    attrs,
+                )
+            }
+        };
+
+        if result.is_err() {
+            return false;
+        }
+        flush_tlb();
+        true
+    }
+
     /// Release every present page in `[start, start+len)`, including its VMA.
     ///
     /// Walks the PTEs under the range and drops each frame's COW refcount
@@ -594,6 +762,18 @@ impl AddressSpace {
         }
         let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
         let mut state = self.state.irqsave_lock();
+
+        // The release path below returns every present frame to the buddy pool.
+        // A device VMA does not own its frames, so unmapping one has to split
+        // the walk per VMA; until that exists, refuse rather than free memory
+        // the kernel still needs.
+        if state
+            .vmas
+            .range(..end)
+            .any(|(_, vma)| vma.end() > start && vma.backing().is_device())
+        {
+            return Err(error::code::EBUSY);
+        }
 
         // Clip every VMA that intersects `[start, end)`.  A VMA that begins
         // inside the range gets split off as a right fragment; one that ends
@@ -711,13 +891,35 @@ impl AddressSpace {
                 // PTE; VMA flags are only the reservation's initial value.
                 // SAFETY: this space is inactive and exclusively owned by the
                 // caller; the destination range was just reserved and is empty.
-                let mapped = unsafe {
-                    state.mapper.duplicate_owned_range(
-                        parent_mapper,
-                        VirtualAddress::new(start),
-                        len,
-                        || {},
-                    )
+                let mapped = match vma.backing() {
+                    // A device range is shared, not copied: the child maps the
+                    // same frames with the same permissions, so there is no
+                    // frame to refcount and nothing to copy-on-write.
+                    Backing::Device { phys } => {
+                        let attrs = MemAttribute {
+                            flags: (vma.flags() | MemFlags::USER) & !MemFlags::ANONYMOUS,
+                            memory_type: MemType::Normal(CachePolicy::WriteBack),
+                        };
+                        // SAFETY: the destination range was just reserved and
+                        // is empty; the source frames are device memory that
+                        // outlives both address spaces.
+                        unsafe {
+                            state.mapper.map_range(
+                                VirtualAddress::new(start),
+                                PhysicalAddress::new(phys),
+                                len,
+                                attrs,
+                            )
+                        }
+                    }
+                    Backing::Anonymous => unsafe {
+                        state.mapper.duplicate_owned_range(
+                            parent_mapper,
+                            VirtualAddress::new(start),
+                            len,
+                            || {},
+                        )
+                    },
                 };
                 if mapped.is_err() {
                     state.vmas.remove(&start);
@@ -746,6 +948,11 @@ impl AddressSpace {
                 let end = vma.end();
                 let len = end - start;
                 if (start | len) & (PageEntry::PAGE_SIZE - 1) != 0 || len == 0 {
+                    continue;
+                }
+                // Device pages are shared rather than copied, so clearing `W`
+                // would only deny the parent its own framebuffer writes.
+                if vma.backing().is_device() {
                     continue;
                 }
                 for va in (start..end).step_by(PageEntry::PAGE_SIZE) {
@@ -851,6 +1058,73 @@ mod tests {
         assert_eq!(aspace.user_end(), usize::MAX);
         assert!(aspace.find_containing(0).is_none());
         assert!(aspace.find_containing(0x1000).is_none());
+    }
+
+    #[cfg(all(paging, target_arch = "riscv64"))]
+    #[test]
+    fn a_device_range_maps_the_frames_it_borrows() {
+        const BASE: usize = 0x2000_0000;
+        const PAGE: usize = 4096;
+        let frame = BUDDY_ALLOC.alloc_pages_phys_addr(0).expect("frame");
+        let direct = crate::mm::kernel_phys_to_virt(PhysicalAddress::new(frame)).into_raw();
+
+        let aspace = AddressSpace::new().unwrap();
+        let vma = aspace
+            .reserve_device(
+                BASE,
+                BASE + PAGE,
+                MemFlags::READ | MemFlags::WRITE | MemFlags::USER,
+                frame,
+            )
+            .unwrap();
+        assert_eq!(vma.backing(), Backing::Device { phys: frame });
+
+        // SAFETY: the frame came from the buddy allocator a line ago and is not
+        // reachable through any other mapping.
+        unsafe { core::ptr::write_bytes(direct as *mut u8, 0xa5, PAGE) };
+        assert!(aspace.demand_page(BASE + 0x40, vma));
+
+        // SAFETY: the address space is inactive and its root table is live.
+        let (mapped, perms) =
+            unsafe { translate(aspace.root_address().into_raw(), BASE + 0x40) }.expect("leaf");
+        assert_eq!(mapped, frame + 0x40);
+        assert!(perms.contains(Perms::USER));
+        assert!(perms.contains(Perms::WRITE));
+        // The mapping points at the frame itself: no copy was made.
+        // SAFETY: the frame is still owned by the test.
+        assert_eq!(unsafe { (direct as *const u8).read() }, 0xa5);
+
+        // Teardown refuses to free a frame the address space does not own.
+        assert_eq!(aspace.release_range(BASE, PAGE), Err(error::code::EBUSY));
+
+        // SAFETY: nothing maps the frame any more; the test still owns it.
+        unsafe { BUDDY_ALLOC.free_pages_phys_addr(frame, 0) };
+    }
+
+    #[cfg(paging)]
+    #[test]
+    fn splitting_a_device_range_shifts_its_physical_base() {
+        const BASE: usize = 0x2000_0000;
+        const PAGE: usize = 4096;
+        const DEVICE: usize = 0x8100_0000;
+        let aspace = AddressSpace::new().unwrap();
+        aspace
+            .reserve_device(
+                BASE,
+                BASE + 4 * PAGE,
+                MemFlags::READ | MemFlags::USER,
+                DEVICE,
+            )
+            .unwrap();
+
+        aspace.split_at(BASE, BASE + PAGE).unwrap();
+        let right = aspace.find_containing(BASE + 2 * PAGE).unwrap();
+        assert_eq!(
+            right.backing(),
+            Backing::Device {
+                phys: DEVICE + PAGE
+            }
+        );
     }
 
     #[cfg(paging)]
