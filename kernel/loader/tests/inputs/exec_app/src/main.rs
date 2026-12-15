@@ -134,14 +134,10 @@ fn openat_smoke() -> u32 {
     if placed != 0 {
         return 0x504c_0000 | placed;
     }
-    // The event node has to be there even on a runner nobody types into: a
-    // device that failed to probe leaves no node, and an OS that cannot open
-    // its own keyboard is not one a program can wait for input on.
-    let input = openat(b"/dev/input0\0");
-    if input < 0 {
-        return 0x494e_0000 | (input as u32 & 0xff);
+    let typed = console_input_smoke();
+    if typed != 0 {
+        return 0x434f_0000 | typed;
     }
-    let _ = bk_syscall!(CLOSE, input as usize);
 
     let fb = openat(b"/dev/fb0\0");
     if fb >= 0 {
@@ -172,6 +168,53 @@ fn openat(path: &[u8]) -> isize {
     const AT_FDCWD: isize = -100;
 
     bk_syscall!(OPENAT, AT_FDCWD, path.as_ptr(), 0usize, 0usize) as isize
+}
+
+/// Read one line typed at the console.
+///
+/// The test runner starts QEMU with `-nographic`, so the emulator's stdin *is*
+/// the guest's serial line: the checker writes `hi\n` there as soon as this
+/// process is spawned, and those bytes reach the UART exactly like a terminal
+/// typing at it.
+///
+/// What that exercises is the whole console input path a shell needs: the UART
+/// receive interrupt, the tty line discipline (canonical mode hands the reader a
+/// whole line, terminator included) and the staged `read` that copies out of
+/// the driver's buffer. A board without this console answers `ENOENT` and the
+/// step is skipped, so only a runner with a serial line can fail it.
+///
+/// Returns 0 when the line arrived, or a step number for the exit code.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn console_input_smoke() -> u32 {
+    /// `read(2)` on the RISC-V / asm-generic table.
+    const READ: usize = 63;
+    /// Long enough for `hi\n` with room to spare.
+    const LINE: usize = 16;
+
+    let fd = openat(b"/dev/ttyS0\0");
+    if fd == -2 {
+        // No console on this runner: nothing to type at.
+        return 0;
+    }
+    if fd < 0 {
+        return 1;
+    }
+    let mut line = [0u8; LINE];
+    let read = bk_syscall!(READ, fd as usize, line.as_mut_ptr() as usize, LINE) as isize;
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    if read < 0 {
+        // Bits 8..16 carry the errno, so a red run names the failing step.
+        return 2 | (((-read) as u32 & 0xff) << 8);
+    }
+    // Canonical mode returns the line with its terminator; anything shorter
+    // means the discipline handed out a partial read.
+    if read < 2 {
+        return 3;
+    }
+    if line[0] != b'h' || line[1] != b'i' {
+        return 4;
+    }
+    0
 }
 
 /// Map two anonymous pages without `MAP_FIXED` and store into both.

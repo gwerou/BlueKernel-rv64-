@@ -18,3 +18,4 @@ pub(super) mod sys_exit;
 pub(super) mod sys_mmap;
 pub(super) mod sys_munmap;
 pub(super) mod sys_openat;
+pub(super) mod sys_read;

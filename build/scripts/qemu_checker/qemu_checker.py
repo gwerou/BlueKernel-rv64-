@@ -126,6 +126,13 @@ class Checker(object):
         # the first matching line, which matters when a test waits for several
         # independently scheduled threads to print their completion lines.
         self.succeed_on_counts = False
+        # `(pattern, text)` pairs: when a line matches `pattern`, `text` is
+        # written to the emulator's stdin. The runner starts QEMU with
+        # `-nographic` and a `-serial file:`, so its stdin is the monitor — that
+        # is where a keystroke has to come from, because the guest console is a
+        # file nothing can type into.
+        self.sends = []
+        self.pending_sends = []
         self.test_dir = os.path.abspath(test_dir)
         # A Rust panic is always terminal for a QEMU check. Detect the standard
         # panic preamble independently of per-test directives so a halted guest
@@ -160,6 +167,15 @@ class Checker(object):
         self.counters.append([pattern, expected, 0])
         return self
 
+    def add_send(self, pattern, text):
+        self.sends.append((pattern, text))
+        return self
+
+    def queue_sends(self, line):
+        for pattern, text in self.sends:
+            if pattern.search(line):
+                self.pending_sends.append(text)
+
     def set_succeed_on_counts(self, enabled):
         self.succeed_on_counts = enabled
         return self
@@ -192,6 +208,7 @@ class Checker(object):
 
     def check(self, line):
         self.count_matches(line)
+        self.queue_sends(line)
         for rule in self.rules:
             m = rule.pattern.search(line)
             if m:
@@ -202,6 +219,17 @@ class Checker(object):
         # Create test directory if it doesn't exist
         os.makedirs(self.test_dir, exist_ok=True)
         return asyncio.run(self.go())
+
+    async def flush_sends(self, process):
+        while self.pending_sends:
+            text = self.pending_sends.pop(0)
+            LOGGER.info('Injecting %r', text)
+            process.stdin.write(text.encode())
+            try:
+                await process.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                # The emulator is gone; the verdict comes from its output.
+                self.pending_sends.clear()
 
     async def drain_panic_output(self, stream):
         # PanicInfo prints the location before the message. Give the guest a
@@ -223,6 +251,7 @@ class Checker(object):
         process = await asyncio.create_subprocess_exec(
             self.script,
             cwd=self.test_dir,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT)
         succ = False
@@ -244,6 +273,7 @@ class Checker(object):
                     sys.stdout.flush()
                     try:
                         self.check(output_line)
+                        await self.flush_sends(process)
                         if self.succeed_on_counts and self.counters and all(
                                 seen >= expected
                                 for _, expected, seen in self.counters):
@@ -296,6 +326,11 @@ ASSERT_FAIL = re.compile(r'^//\s*ASSERT-FAIL:\s*(.*)$')
 ASSERT_SUCC = re.compile(r'^//\s*ASSERT-SUCC:\s*(.*)$')
 COUNT = re.compile(r'^//\s*COUNT:\s*(.*?)\s*==\s*(\d+)\s*$')
 SUCCEED_ON_COUNTS = re.compile(r'^//\s*SUCCEED-ON-COUNTS\s*$')
+# `// SEND-AFTER: <line regex> :: <text>` — the text is written to QEMU's stdin
+# after the first line matching the regex. Under `-nographic` that stdin is the
+# guest's serial line, so the text is what a terminal would type; `\n` and `\r`
+# are unescaped, and a terminal sends CR, not LF, when Enter is pressed.
+SEND_AFTER = re.compile(r'^//\s*SEND-AFTER:\s*(.*?)\s*::\s*(.*?)\s*$')
 NEWLINE_TIMEOUT = re.compile(r'^//\s*NEWLINE-TIMEOUT:\s*(\d+)$')
 TOTAL_TIMEOUT = re.compile(r'^//\s*TOTAL-TIMEOUT:\s*(\d+)$')
 
@@ -328,6 +363,12 @@ class DirectiveParser(object):
                 if m:
                     self.checker.add_count(re.compile(m.group(1)),
                                            int(m.group(2)))
+                    continue
+                m = SEND_AFTER.match(line)
+                if m:
+                    self.checker.add_send(
+                        re.compile(m.group(1)),
+                        m.group(2).replace('\\r', '\r').replace('\\n', '\n'))
                     continue
                 if SUCCEED_ON_COUNTS.match(line):
                     self.checker.set_succeed_on_counts(True)
