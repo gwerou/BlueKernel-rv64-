@@ -23,7 +23,8 @@
 //! `boot::boot_dtb_addr`, ...) resolves exactly as before.
 
 use super::{
-    bootstrap_csr_setup, mmu, pmp, Context, MSTATUS_MPIE, MSTATUS_MPP_MASK, MSTATUS_MPP_U,
+    bootstrap_csr_setup, mmu, pmp, Context, MSTATUS_FS_INITIAL, MSTATUS_MPIE, MSTATUS_MPP_MASK,
+    MSTATUS_MPP_U,
 };
 use crate::mm::PhysicalAddress;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -34,7 +35,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 /// mode named there, and it defaults to M-mode after `bootstrap` set it. `MPIE`
 /// is set because `mret` reloads `MIE` from it; without it the new process could
 /// never be preempted by the timer.
-pub(crate) const USER_MSTATUS: usize = MSTATUS_MPP_U | MSTATUS_MPIE;
+pub(crate) const USER_MSTATUS: usize = MSTATUS_MPP_U | MSTATUS_MPIE | MSTATUS_FS_INITIAL;
 // A typo here would silently put the "user" program back in M-mode, where the
 // page table is ignored and every CSR is writable, so check it at compile time.
 const _: () = assert!(USER_MSTATUS & MSTATUS_MPP_MASK == MSTATUS_MPP_U);

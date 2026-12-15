@@ -58,6 +58,19 @@ pub(crate) const MSTATUS_MPP_MASK: usize = 0b11 << 11;
 pub(crate) const MSTATUS_MPP_U: usize = 0b00 << 11;
 pub(crate) const MSTATUS_MPP_S: usize = 0b01 << 11;
 pub(crate) const MSTATUS_MPP_M: usize = 0b11 << 11;
+
+/// Where `mstatus` keeps the floating-point state field.
+///
+/// `FS` is the hardware's own tracking of the FP unit: `Off` means the unit may
+/// not be used at all and any FP instruction takes an illegal-instruction trap.
+/// The kernel itself never touches an FP register, so it runs at `Initial` and
+/// only user code ever pushes it to `Dirty` — which is exactly why the trap
+/// frame has to carry the registers: `Dirty` tells the kernel that this thread
+/// has state worth preserving across a switch.
+pub(crate) const MSTATUS_FS_SHIFT: usize = 13;
+pub(crate) const MSTATUS_FS_MASK: usize = 0b11 << MSTATUS_FS_SHIFT;
+pub(crate) const MSTATUS_FS_INITIAL: usize = 0b01 << MSTATUS_FS_SHIFT;
+pub(crate) const MSTATUS_FS_DIRTY: usize = 0b11 << MSTATUS_FS_SHIFT;
 pub(crate) const MIE_SSIE: usize = 1 << 1;
 pub(crate) const MIE_MSIE: usize = 1 << 3;
 pub(crate) const MIE_STIE: usize = 1 << 5;
@@ -267,11 +280,58 @@ macro_rules! rv_restore_context {
     () => {
         "
         ld t0, {mstatus}(sp)
+        // A frame built by `Default` carries `FS = Off`, and with `FS = Off`
+        // every `fld` below is an illegal instruction — a trap inside the trap
+        // handler. Lift a zero `FS` to `Initial` branchlessly, keeping whatever
+        // state the thread actually had (`Initial` or `Dirty`).
+        srli t1, t0, 13
+        andi t1, t1, 3
+        sltu t1, zero, t1
+        xori t1, t1, 1
+        slli t1, t1, 13
+        or t0, t0, t1
         csrw mstatus, t0
         ld t0, {mscratch}(sp)
         csrw mscratch, t0
         ld t0, {mepc}(sp)
         csrw  mepc, t0
+        // `t0` is still free here and is reloaded from the frame further down,
+        // so it is the scratch register for the FP side. `s11` is not yet
+        // restored, so nothing to spill.
+        fld f0, {f0}(sp)
+        fld f1, {f1}(sp)
+        fld f2, {f2}(sp)
+        fld f3, {f3}(sp)
+        fld f4, {f4}(sp)
+        fld f5, {f5}(sp)
+        fld f6, {f6}(sp)
+        fld f7, {f7}(sp)
+        fld f8, {f8}(sp)
+        fld f9, {f9}(sp)
+        fld f10, {f10}(sp)
+        fld f11, {f11}(sp)
+        fld f12, {f12}(sp)
+        fld f13, {f13}(sp)
+        fld f14, {f14}(sp)
+        fld f15, {f15}(sp)
+        fld f16, {f16}(sp)
+        fld f17, {f17}(sp)
+        fld f18, {f18}(sp)
+        fld f19, {f19}(sp)
+        fld f20, {f20}(sp)
+        fld f21, {f21}(sp)
+        fld f22, {f22}(sp)
+        fld f23, {f23}(sp)
+        fld f24, {f24}(sp)
+        fld f25, {f25}(sp)
+        fld f26, {f26}(sp)
+        fld f27, {f27}(sp)
+        fld f28, {f28}(sp)
+        fld f29, {f29}(sp)
+        fld f30, {f30}(sp)
+        fld f31, {f31}(sp)
+        ld t0, {fcsr}(sp)
+        fscsr t0
         ld gp, {gp}(sp)
         ld tp, {tp}(sp)
         ld t0, {t0}(sp)
@@ -389,6 +449,44 @@ macro_rules! rv_save_context {
         sd t0, {mscratch}(sp)
         csrr t0, mstatus
         sd t0, {mstatus}(sp)
+        // `f0` .. `f31` are caller-saved hardware state with no alias in the
+        // integer file, so a thread that returns with someone else's registers
+        // sees silent corruption rather than a crash. Save them here, before
+        // anything else can overwrite them.
+        fsd f0, {f0}(sp)
+        fsd f1, {f1}(sp)
+        fsd f2, {f2}(sp)
+        fsd f3, {f3}(sp)
+        fsd f4, {f4}(sp)
+        fsd f5, {f5}(sp)
+        fsd f6, {f6}(sp)
+        fsd f7, {f7}(sp)
+        fsd f8, {f8}(sp)
+        fsd f9, {f9}(sp)
+        fsd f10, {f10}(sp)
+        fsd f11, {f11}(sp)
+        fsd f12, {f12}(sp)
+        fsd f13, {f13}(sp)
+        fsd f14, {f14}(sp)
+        fsd f15, {f15}(sp)
+        fsd f16, {f16}(sp)
+        fsd f17, {f17}(sp)
+        fsd f18, {f18}(sp)
+        fsd f19, {f19}(sp)
+        fsd f20, {f20}(sp)
+        fsd f21, {f21}(sp)
+        fsd f22, {f22}(sp)
+        fsd f23, {f23}(sp)
+        fsd f24, {f24}(sp)
+        fsd f25, {f25}(sp)
+        fsd f26, {f26}(sp)
+        fsd f27, {f27}(sp)
+        fsd f28, {f28}(sp)
+        fsd f29, {f29}(sp)
+        fsd f30, {f30}(sp)
+        fsd f31, {f31}(sp)
+        frcsr t0
+        sd t0, {fcsr}(sp)
         // Clear `mscratch` once the user `sp` is safely in the frame: a
         // *synchronous* trap raised while handling this one (bad kernel
         // pointer, misaligned access) would otherwise still see the non-zero
@@ -583,11 +681,12 @@ pub(crate) struct Context {
     /// before `mret`. Saving it in the frame is what makes that recoverable
     /// across a context switch.
     ///
-    /// It reuses the slot that used to be pure alignment padding. With
-    /// `mstatus` below the struct is 136 B on rv32 (8-aligned) and 272 B on
-    /// rv64 (16-aligned, a whole number of 16-byte units, so `repr(C, align(16))`
-    /// adds no hidden tail) and every `addi sp, sp, -{stack_size}` in the trap
-    /// path keeps the stack aligned.
+    /// It reuses the slot that used to be pure alignment padding. Up to and
+    /// including `mstatus` the struct is 136 B on rv32 and 272 B on rv64; the
+    /// FP area that follows adds 264 B, and `repr(C, align(16))` rounds the
+    /// rv64 frame up to 544 B. Every `addi sp, sp, -{stack_size}` in the trap
+    /// path uses `size_of::<Context>()`, so the stack stays 16-byte aligned
+    /// whatever the tail padding turns out to be.
     pub mscratch: usize,
     /// `mstatus` as it was when the trap landed.
     ///
@@ -603,6 +702,48 @@ pub(crate) struct Context {
     /// that on trap), `MPIE` holding the pre-trap `MIE`, `MPP` holding the
     /// pre-trap privilege.
     pub mstatus: usize,
+    /// `f0` .. `f31`, saved bit-for-bit.
+    ///
+    /// They live in the frame rather than behind a pointer because the trap
+    /// entry has no register to spare for a base address, and because a thread
+    /// that never touched the FP unit still has to survive a switch that lands
+    /// on a thread that did. The cost is 264 bytes per frame and one `fsd` per
+    /// register on every trap, paid unconditionally: correct beats clever until
+    /// there is a benchmark that says otherwise.
+    pub f0: u64,
+    pub f1: u64,
+    pub f2: u64,
+    pub f3: u64,
+    pub f4: u64,
+    pub f5: u64,
+    pub f6: u64,
+    pub f7: u64,
+    pub f8: u64,
+    pub f9: u64,
+    pub f10: u64,
+    pub f11: u64,
+    pub f12: u64,
+    pub f13: u64,
+    pub f14: u64,
+    pub f15: u64,
+    pub f16: u64,
+    pub f17: u64,
+    pub f18: u64,
+    pub f19: u64,
+    pub f20: u64,
+    pub f21: u64,
+    pub f22: u64,
+    pub f23: u64,
+    pub f24: u64,
+    pub f25: u64,
+    pub f26: u64,
+    pub f27: u64,
+    pub f28: u64,
+    pub f29: u64,
+    pub f30: u64,
+    pub f31: u64,
+    /// `fcsr`, holding the rounding mode and the accrued exception flags.
+    pub fcsr: usize,
 }
 
 #[repr(C, align(16))]
@@ -620,7 +761,9 @@ impl Context {
         self.gp = Self::__global_pointer();
         // First entry of a kernel thread: `mret` must land back in M-mode with
         // interrupts enabled (`mret` reloads `MIE` from `MPIE`).
-        self.mstatus = MSTATUS_MPP_M | MSTATUS_MPIE;
+        // `FS = Initial` so the thread may use the FP unit at all; the
+        // hardware raises it to `Dirty` on first use.
+        self.mstatus = MSTATUS_MPP_M | MSTATUS_MPIE | MSTATUS_FS_INITIAL;
         self
     }
 
@@ -687,7 +830,7 @@ fn bootstrap_csr_setup() {
         core::arch::asm!(
             "csrs mstatus, {mstatus}",
             "csrs mie, {mie}",
-            mstatus = in(reg) MSTATUS_MPP_M | MSTATUS_MPIE,
+            mstatus = in(reg) MSTATUS_MPP_M | MSTATUS_MPIE | MSTATUS_FS_INITIAL,
             mie = in(reg) MIE_MTIE|MIE_MSIE|MIE_MEIE,
             options(nostack),
         )
@@ -696,7 +839,7 @@ fn bootstrap_csr_setup() {
     unsafe {
         core::arch::asm!(
             "csrs mstatus, {mstatus}",
-            mstatus = in(reg) MSTATUS_MPP_M | MSTATUS_MPIE,
+            mstatus = in(reg) MSTATUS_MPP_M | MSTATUS_MPIE | MSTATUS_FS_INITIAL,
             options(nostack),
         )
     };
@@ -759,4 +902,53 @@ pub(crate) extern "C" fn switch_stack(
 
 pub(crate) extern "C" fn send_ipi(hart: usize) {
     boards::send_ipi(hart);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blueos_test_macro::test;
+
+    /// The trap asm addresses the FP area one register at a time, with an
+    /// `offset_of!` operand each. That only works while the fields sit back to
+    /// back, 8 bytes apart and 8-byte aligned.
+    #[test]
+    fn fp_area_is_contiguous() {
+        let base = core::mem::offset_of!(Context, f0);
+        assert_eq!(base % 8, 0);
+        assert_eq!(core::mem::offset_of!(Context, f31), base + 31 * 8);
+        assert_eq!(core::mem::offset_of!(Context, fcsr), base + 32 * 8);
+        assert_eq!(core::mem::offset_of!(Context, fcsr) % 8, 0);
+    }
+
+    /// `fsd`/`fld` need nothing from the frame besides `sp`, so the frame only
+    /// has to stay aligned and be big enough for every field. The exact sizes
+    /// are spelled out because the trap asm allocates `size_of::<Context>()`
+    /// with `addi sp, sp, -{stack_size}` on every entry: a silent growth would
+    /// not fail, it would just quietly eat thread stacks.
+    #[test]
+    fn trap_frame_has_the_expected_size() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(core::mem::size_of::<Context>(), 544);
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(core::mem::size_of::<Context>(), 400);
+        assert_eq!(core::mem::size_of::<Context>() % 8, 0);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(core::mem::size_of::<Context>() % 16, 0);
+    }
+
+    /// A thread that never enables the FP unit would take an illegal
+    /// instruction on its first `fld` during a restore, so every frame the
+    /// kernel builds has to carry `FS` at least at `Initial`.
+    #[test]
+    fn frames_enable_the_fp_unit() {
+        assert_eq!(MSTATUS_FS_INITIAL & MSTATUS_FS_MASK, MSTATUS_FS_INITIAL);
+        assert_eq!(MSTATUS_FS_DIRTY & MSTATUS_FS_MASK, MSTATUS_FS_DIRTY);
+        assert_ne!(MSTATUS_FS_INITIAL & MSTATUS_FS_MASK, 0);
+
+        let mut ctx = Context::default();
+        assert_eq!(ctx.mstatus & MSTATUS_FS_MASK, 0);
+        ctx.init();
+        assert_eq!(ctx.mstatus & MSTATUS_FS_MASK, MSTATUS_FS_INITIAL);
+    }
 }
