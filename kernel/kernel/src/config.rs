@@ -33,8 +33,13 @@ pub const DEFAULT_STACK_SIZE: usize = 4 << 10;
 
 #[cfg(all(debug_assertions, target_pointer_width = "64"))]
 pub const SYSTEM_THREAD_STACK_SIZE: usize = 32 << 10;
+// Release builds use the same generous system-thread stack as debug builds.
+// The system-thread stack is an inline array in SystemThreadStorage, placed
+// immediately after ArcInner<Thread>; a 4 KiB stack overflows during teardown
+// (now deeper with signal state) and scribbles on the neighbouring Thread's
+// refcount, surfacing as "TinyArc::clone on already-dropped value".
 #[cfg(all(not(debug_assertions), target_pointer_width = "64"))]
-pub const SYSTEM_THREAD_STACK_SIZE: usize = 4096;
+pub const SYSTEM_THREAD_STACK_SIZE: usize = 32 << 10;
 
 #[cfg(all(debug_assertions, target_pointer_width = "64"))]
 pub const DEFAULT_STACK_SIZE: usize = 16 << 10;
