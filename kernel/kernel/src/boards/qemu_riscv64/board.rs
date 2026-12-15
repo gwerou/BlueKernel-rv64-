@@ -64,6 +64,11 @@ pub const BOARD: BoardDesc = BoardDesc {
     timebase_hz: TIMEBASE_HZ,
 };
 
+// A board with no schedulable hart cannot boot. Checked here rather than in a
+// test because the values are compile-time constants: `assert!` on them would
+// be a constant assertion, and the failure belongs at build time anyway.
+const _: () = assert!(BOARD.harts > 0);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +142,5 @@ mod tests {
     fn dram_lookup_rejects_mmio() {
         assert_eq!(BOARD.dram_range_of(PHYS_DRAM_BASE), Some(BOARD.dram[0]));
         assert_eq!(BOARD.dram_range_of(PLIC_BASE), None);
-        assert!(BOARD.harts > 0);
     }
 }
