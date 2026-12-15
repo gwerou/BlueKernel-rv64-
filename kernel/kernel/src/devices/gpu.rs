@@ -29,6 +29,7 @@ use crate::{
             FramebufferVariableInfo,
         },
         virtio::VirtioHal,
+        Device,
     },
     mm::{kernel_virt_to_phys, VirtualAddress},
 };
@@ -61,6 +62,9 @@ pub struct VirtioGpuFramebuffer {
     /// What `smem_start` reports. Physical memory is mapped one-to-one on this
     /// port, so it is also `base`; the field exists to name the fact.
     phys: usize,
+    /// Whether `write_bytes` has staged pixels the host has not been told
+    /// about yet.
+    dirty: bool,
 }
 
 impl VirtioGpuFramebuffer {
@@ -68,8 +72,9 @@ impl VirtioGpuFramebuffer {
         self.width * BYTES_PER_PIXEL
     }
 
-    /// Push the backing buffer to the host and onto the scanout.
-    fn flush(&mut self) -> Result<(), ErrorKind> {
+    /// Hand the backing buffer to the host and flush the scanout, changed or
+    /// not.
+    fn push(&mut self) -> Result<(), ErrorKind> {
         self.gpu.flush().map_err(device_error)
     }
 
@@ -104,7 +109,7 @@ impl VirtioGpuFramebuffer {
                 (false, false) => WHITE,
             };
         }
-        self.flush()
+        self.push()
     }
 }
 
@@ -192,15 +197,33 @@ impl FramebufferOps for VirtioGpuFramebuffer {
         unsafe {
             core::ptr::copy_nonoverlapping(buf.as_ptr(), self.base.add(start), buf.len());
         }
-        // The host only sees the pixels after a transfer; doing it per write
-        // costs one command round trip and keeps every writer — kernel or user
-        // space — correct without a separate flush entry point.
-        self.flush()?;
+        // Transferring inside every write costs a command round trip per call,
+        // which makes the byte-at-a-time drawing the fbdev ABI invites
+        // (`lseek` + a 4-byte write per pixel) useless: one 1280x800 frame
+        // would push 4 MiB to the host a million times. Stage instead, and push
+        // only when the write finishes the buffer -- a sequential full-frame
+        // writer then pays exactly one transfer -- or when asked to via
+        // `flush` (close/fsync).
+        if start + buf.len() == self.len {
+            self.push()?;
+            self.dirty = false;
+        } else {
+            self.dirty = true;
+        }
         Ok(buf.len())
     }
 
     fn byte_len(&self) -> Result<u64, ErrorKind> {
         Ok(self.len as u64)
+    }
+
+    fn flush(&mut self) -> Result<(), ErrorKind> {
+        if !self.dirty {
+            return Ok(());
+        }
+        self.push()?;
+        self.dirty = false;
+        Ok(())
     }
 }
 
@@ -256,6 +279,7 @@ pub fn init_virtio_gpu(transport: SomeTransport<'static>) -> Result<(), ErrorKin
         width,
         height,
         phys,
+        dirty: false,
     };
     framebuffer.paint_boot_pattern()?;
 
@@ -267,5 +291,20 @@ pub fn init_virtio_gpu(transport: SomeTransport<'static>) -> Result<(), ErrorKin
         len,
         phys
     );
-    FramebufferDevice::register(FB_INDEX, Arc::new(RwLock::new(framebuffer)))
+    let device = Arc::new(FramebufferDevice::new(
+        FB_INDEX,
+        Arc::new(RwLock::new(framebuffer)),
+    ));
+    FramebufferDevice::register_device(device.clone())?;
+
+    // Walk the writer-visible path once: stage one pixel through
+    // `Device::write` and push it with `Device::sync`. The boot pattern above
+    // proves the resource, the transfer and the scanout; this proves the
+    // staging rule and the sync a `/dev/fb0` writer depends on, so a regression
+    // costs a CI line rather than a blank window on someone's desk.
+    let last_pixel = len as u64 - BYTES_PER_PIXEL as u64;
+    device.write(last_pixel, &[0xff; BYTES_PER_PIXEL as usize], false)?;
+    device.sync()?;
+    crate::kearly_println!("[fb] fb{}: write/sync path ok", FB_INDEX);
+    Ok(())
 }
