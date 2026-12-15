@@ -171,14 +171,14 @@ pub extern "C" fn delay_1ms(millis: u32) {
     }
 }
 
-type MyMsip = Msip<0xD1000000>;
+static MSIP: Msip = Msip::new(0xD1000000);
 
 #[inline(always)]
 pub(crate) fn send_ipi(hart: usize) {
-    MyMsip::send_ipi(hart)
+    MSIP.send_ipi(hart)
 }
 
 #[inline(always)]
 pub(crate) fn clear_ipi(hart: usize) {
-    MyMsip::clear_ipi(hart)
+    MSIP.clear_ipi(hart)
 }

@@ -148,12 +148,40 @@ fn push(mmio: &mut [MemRange; MAX_WINDOWS], len: &mut usize, range: MemRange) {
 /// CLINT or ACLINT MTIMER, whichever the tree describes.
 fn timer_of(fdt: &Fdt<'_>, mmio: &mut [MemRange; MAX_WINDOWS], len: &mut usize) -> TimerDesc {
     if let Some(node) = fdt.find_compatible(&["riscv,clint0"]) {
-        return timer_from(node, mmio, len, CLINT_MTIME_OFFSET, CLINT_MTIMECMP_OFFSET);
+        let window = node.reg().next().and_then(range_of);
+        // A CLINT carries the MSIP registers at its own base.
+        let msip = window.map(|w| w.start);
+        return timer_from(
+            node,
+            mmio,
+            len,
+            CLINT_MTIME_OFFSET,
+            CLINT_MTIMECMP_OFFSET,
+            msip,
+        );
     }
     if let Some(node) = fdt.find_compatible(&["riscv,aclint-mtimer"]) {
-        return timer_from(node, mmio, len, ACLINT_MTIME_OFFSET, ACLINT_MTIMECMP_OFFSET);
+        return timer_from(
+            node,
+            mmio,
+            len,
+            ACLINT_MTIME_OFFSET,
+            ACLINT_MTIMECMP_OFFSET,
+            aclint_msip(fdt),
+        );
     }
     TimerDesc::None
+}
+
+/// The ACLINT software-interrupt block, which the spec makes a device of its
+/// own. Both spellings appear in the wild; `sswi` is the supervisor-level one.
+///
+/// The window is not added to `mmio`: every layout we parse keeps it inside the
+/// CLINT/MTIMER window that is already recorded.
+fn aclint_msip(fdt: &Fdt<'_>) -> Option<usize> {
+    let node = fdt.find_compatible(&["riscv,aclint-msip", "riscv,aclint-sswi"])?;
+    let window = node.reg().next().and_then(range_of)?;
+    Some(window.start)
 }
 
 fn timer_from(
@@ -162,6 +190,7 @@ fn timer_from(
     len: &mut usize,
     mtime_offset: usize,
     mtimecmp_offset: usize,
+    msip: Option<usize>,
 ) -> TimerDesc {
     let Some(window) = node.reg().next().and_then(range_of) else {
         return TimerDesc::None;
@@ -170,6 +199,7 @@ fn timer_from(
     TimerDesc::Clint {
         mtime: window.start + mtime_offset,
         mtimecmp: window.start + mtimecmp_offset,
+        msip,
     }
 }
 

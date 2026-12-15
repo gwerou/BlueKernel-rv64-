@@ -86,7 +86,16 @@ pub enum IntcDesc {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TimerDesc {
     /// CLINT or ACLINT MTIMER: `mtime` readable, `mtimecmp` writable.
-    Clint { mtime: usize, mtimecmp: usize },
+    ///
+    /// `msip` is the block of per-hart software-interrupt registers, when the
+    /// machine has one the kernel writes directly. A CLINT puts it at its own
+    /// base; an ACLINT describes it as a separate device, so it cannot be
+    /// derived from the MTIMER address.
+    Clint {
+        mtime: usize,
+        mtimecmp: usize,
+        msip: Option<usize>,
+    },
     /// No MMIO timer: the hart has to be given one by firmware (e.g. `Sstc`).
     None,
 }

@@ -13,18 +13,57 @@
 // limitations under the License.
 
 // Used to write msip register on RV.
-pub struct Msip<const PTR: usize>;
 
-impl<const PTR: usize> Msip<PTR> {
-    pub fn send_ipi(hart: usize) {
-        let addr = PTR + 4 * hart;
-        let ptr = addr as *mut u32;
-        unsafe { ptr.write_volatile(1) };
+/// Where the machine's software-interrupt registers live.
+///
+/// `Fixed` is a board literal; `Dynamic` is for a board that only learns the
+/// address once firmware description has been parsed, and it is resolved on
+/// every access instead of being frozen into the type.
+pub enum MsipBase {
+    Fixed(usize),
+    Dynamic(fn() -> usize),
+}
+
+impl MsipBase {
+    #[inline]
+    fn get(&self) -> usize {
+        match self {
+            Self::Fixed(base) => *base,
+            Self::Dynamic(base) => base(),
+        }
+    }
+}
+
+pub struct Msip {
+    base: MsipBase,
+}
+
+impl Msip {
+    pub const fn new(base: usize) -> Self {
+        Self {
+            base: MsipBase::Fixed(base),
+        }
     }
 
-    pub fn clear_ipi(hart: usize) {
-        let addr = PTR + 4 * hart;
-        let ptr = addr as *mut u32;
-        unsafe { ptr.write_volatile(0) };
+    pub const fn dynamic(base: fn() -> usize) -> Self {
+        Self {
+            base: MsipBase::Dynamic(base),
+        }
+    }
+
+    pub fn send_ipi(&self, hart: usize) {
+        self.write(hart, 1);
+    }
+
+    pub fn clear_ipi(&self, hart: usize) {
+        self.write(hart, 0);
+    }
+
+    #[inline]
+    fn write(&self, hart: usize, value: u32) {
+        let addr = self.base.get() + 4 * hart;
+        // SAFETY: `new`/`dynamic` received the address of the MSIP block, and
+        // each hart's register sits one word further.
+        unsafe { (addr as *mut u32).write_volatile(value) };
     }
 }
