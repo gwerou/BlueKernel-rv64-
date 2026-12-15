@@ -40,8 +40,19 @@ const ACLINT_MTIMECMP_OFFSET: usize = 0x0000;
 const ACLINT_MTIME_OFFSET: usize = 0x7ff8;
 
 // Written exactly once by `init` before the scheduler exists, then read-only.
+//
+// `link_section = ".data"` is load-bearing: boot parses the tree *before*
+// `boot::init_runtime` → `init_bss` zeroes `[__bss_start, __bss_end)`, because
+// the board's device setup consumes the description. A zero-initialized static
+// would land in `.bss` and be wiped right after the parse, leaving `get()`
+// returning `None` -- or, worse, a description whose windows were cleared
+// underneath it. `boot.rs` pins `INIT_BSS_DONE` and the MMU pins `FRAME_ALLOC`
+// to `.data` for exactly this reason.
+#[unsafe(link_section = ".data")]
 static mut DRAM_WINDOWS: [MemRange; MAX_WINDOWS] = [MemRange::EMPTY; MAX_WINDOWS];
+#[unsafe(link_section = ".data")]
 static mut MMIO_WINDOWS: [MemRange; MAX_WINDOWS] = [MemRange::EMPTY; MAX_WINDOWS];
+#[unsafe(link_section = ".data")]
 static BOARD_FROM_DT: Once<BoardDesc> = Once::new();
 
 /// The description parsed at boot, if a device tree was supplied.
