@@ -14,7 +14,7 @@
 
 use crate::{
     devices::{
-        tty::termios::{CcIndex, Cflags, Iflags, Oflags, Termios},
+        tty::termios::{CcIndex, Cflags, Iflags, Lflags, Oflags, Termios},
         Device, DeviceClass, DeviceId, DeviceRequest,
     },
     drivers::serial::Serial,
@@ -105,6 +105,32 @@ impl Tty {
         *termios_guard = termios;
         Ok(())
     }
+
+    /// Hand bytes over exactly as they arrived.
+    ///
+    /// Nothing is interpreted: no erase or kill processing, no `CR` to `NL`
+    /// mapping, no echo, and no waiting for a line terminator — a raw reader
+    /// sees each byte as soon as the driver has it. That is what a full-screen
+    /// program or a key-at-a-time REPL needs, and it is why `ICANON` cannot be
+    /// bolted onto the canonical loop.
+    fn read_raw(
+        &self,
+        buf: &mut [u8],
+        line_buf: &mut [u8],
+        is_nonblocking: bool,
+    ) -> Result<usize, ErrorKind> {
+        // Characters typed while the discipline was still canonical sit in the
+        // line buffer. Raw mode has to hand them over rather than strand them.
+        let cursor = self.cursor.load(Ordering::Relaxed);
+        if cursor > 0 {
+            let count = cursor.min(buf.len());
+            buf[..count].copy_from_slice(&line_buf[..count]);
+            line_buf.copy_within(count..cursor, 0);
+            self.cursor.store(cursor - count, Ordering::Relaxed);
+            return Ok(count);
+        }
+        self.dev.read_bytes(buf, is_nonblocking)
+    }
 }
 
 unsafe fn load_user_termios(ptr: *const Termios) -> Result<Termios, ErrorKind> {
@@ -181,6 +207,11 @@ impl Device for Tty {
         let mut line_buf = self.line_buf.lock();
         let termios = *self.termios.lock();
         let map_crlf = termios.iflag.contains(Iflags::ICRNL);
+        // `ICANON` decides whether a reader gets a line or a byte; `ECHO` only
+        // decides whether the characters are sent back to the terminal. A raw
+        // reader (a full-screen program, the qjs REPL) clears both.
+        let canonical = termios.lflag.contains(Lflags::ICANON);
+        let echo = termios.lflag.contains(Lflags::ECHO);
         // Reserve one byte for '\n' on line commit in canonical input path.
         let line_capacity = line_buf.len().saturating_sub(1);
         let erase_char = termios.cc[CcIndex::Verase as usize];
@@ -188,6 +219,10 @@ impl Device for Tty {
 
         if let Some(drained) = self.try_drain_committed_line(&mut line_buf[..], buf) {
             return Ok(drained);
+        }
+
+        if !canonical {
+            return self.read_raw(buf, &mut line_buf[..], is_nonblocking);
         }
 
         // handle special characters
@@ -200,7 +235,9 @@ impl Device for Tty {
                     {
                         line_buf[..hist_cmd.len()].copy_from_slice(hist_cmd.as_bytes());
                         self.cursor.store(hist_cmd.len(), Ordering::Relaxed);
-                        self.dev.send_bytes(hist_cmd.as_bytes(), false)?;
+                        if echo {
+                            self.dev.send_bytes(hist_cmd.as_bytes(), false)?;
+                        }
                         self.history_cursor
                             .store(history_cursor + 1, Ordering::Relaxed);
                     }
@@ -210,7 +247,9 @@ impl Device for Tty {
                         if let Some(hist_cmd) = self.get_history(history_cursor - 1) {
                             line_buf[..hist_cmd.len()].copy_from_slice(hist_cmd.as_bytes());
                             self.cursor.store(hist_cmd.len(), Ordering::Relaxed);
-                            self.dev.send_bytes(hist_cmd.as_bytes(), false)?;
+                            if echo {
+                                self.dev.send_bytes(hist_cmd.as_bytes(), false)?;
+                            }
                         }
                         self.history_cursor
                             .store(history_cursor - 1, Ordering::Relaxed);
@@ -235,7 +274,9 @@ impl Device for Tty {
                 let ch = temp_buf[i];
                 let cursor = self.cursor.load(Ordering::Relaxed);
                 if map_crlf && ch == b'\r' {
-                    self.dev.send_bytes(b"\r\n", false)?;
+                    if echo {
+                        self.dev.send_bytes(b"\r\n", false)?;
+                    }
                     line_buf[cursor] = b'\n';
                     let command = String::from_utf8_lossy(&line_buf[..cursor]).into_owned();
                     if !command.is_empty() {
@@ -250,7 +291,9 @@ impl Device for Tty {
                 if erase_char == ch || ch == 0x08 {
                     if cursor > 0 {
                         let backspace_seq = [8u8, b' ', 8u8];
-                        self.dev.send_bytes(&backspace_seq, false)?;
+                        if echo {
+                            self.dev.send_bytes(&backspace_seq, false)?;
+                        }
                         let _ = self.cursor.fetch_sub(1, Ordering::Relaxed);
                         line_buf[cursor - 1] = 0;
                     }
@@ -295,7 +338,9 @@ impl Device for Tty {
                 }
                 line_buf[cursor] = ch;
                 let _ = self.cursor.fetch_add(1, Ordering::Relaxed);
-                self.dev.send_bytes(&[ch], false);
+                if echo {
+                    self.dev.send_bytes(&[ch], false);
+                }
             }
         }
     }

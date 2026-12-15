@@ -26,8 +26,8 @@
 // never calls them.
 
 use blueos_header::syscalls::NR::{
-    Chdir, ClockGetTime, ClockNanoSleep, Fcntl, GetDents, Getcwd, Link, Mkdir, Rmdir, SchedYield,
-    Stat, Unlink,
+    Chdir, ClockGetTime, ClockNanoSleep, Fcntl, GetDents, Getcwd, Ioctl, Link, Mkdir, Rmdir,
+    SchedYield, Stat, Unlink,
 };
 use blueos_scal::bk_syscall;
 use libc::{
@@ -144,31 +144,96 @@ pub unsafe extern "C" fn clock_gettime(clock_id: clockid_t, tp: *mut timespec) -
     bk_syscall!(ClockGetTime, kernel_id, tp) as c_int
 }
 
-// -- stubs for kernel-unsupported features ----------------------------------
+// -- terminal settings -------------------------------------------------------
 
-// struct termios is opaque here; the console has no line discipline to get/set,
-// but repl.js calls tcgetattr/tcsetattr through os.ttySetRaw. Report success
-// with a zeroed struct so the REPL's term setup is a harmless no-op.
+/// The kernel's `struct termios`, as it crosses the ioctl boundary.
+///
+/// newlib's struct spells the same four flag words at the same offsets and then
+/// differs after them (`c_line` sits where the kernel has its first control
+/// character). Only the flag words are shared, so this side always keeps the
+/// tail in kernel layout and copies just the head out to newlib.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KernelTermios {
+    iflag: u32,
+    oflag: u32,
+    cflag: u32,
+    lflag: u32,
+    cc: [u8; 12],
+    ispeed: u32,
+    ospeed: u32,
+}
+
+/// Read the terminal settings into `termios_p`.
+const TCGETS: usize = 0x5401;
+/// Apply the terminal settings from `termios_p`.
+const TCSETS: usize = 0x5402;
+
+/// Offset of `c_line` in newlib's struct: the four flag words come first.
+const NEWLIB_CC_OFFSET: usize = 16;
+/// newlib pads its `c_cc` array to 16 entries.
+const NEWLIB_CC_BYTES: usize = 17;
+
+unsafe fn get_kernel_termios(fd: c_int) -> Result<KernelTermios, c_int> {
+    let mut settings = KernelTermios {
+        iflag: 0,
+        oflag: 0,
+        cflag: 0,
+        lflag: 0,
+        cc: [0; 12],
+        ispeed: 0,
+        ospeed: 0,
+    };
+    let ret = bk_syscall!(Ioctl, fd, TCGETS, &mut settings as *mut KernelTermios);
+    if ret != 0 {
+        return Err(fail(libc::EINVAL));
+    }
+    Ok(settings)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tcgetattr(fd: c_int, termios_p: *mut c_void) -> c_int {
-    if fd >= 3 {
-        return fail(libc::EBADF);
+    if termios_p.is_null() {
+        return fail(libc::EINVAL);
     }
-    if !termios_p.is_null() {
-        // newlib NCCS is 16; the struct is iflag/oflag/cflag/lflag/line + cc[16].
-        core::ptr::write_bytes(
-            termios_p as *mut u8,
-            0,
-            core::mem::size_of::<[u32; 4]>() + 20,
-        );
+    let settings = match unsafe { get_kernel_termios(fd) } {
+        Ok(settings) => settings,
+        Err(code) => return code,
+    };
+    let out = termios_p as *mut u8;
+    unsafe {
+        core::ptr::write_unaligned(out as *mut u32, settings.iflag);
+        core::ptr::write_unaligned(out.add(4) as *mut u32, settings.oflag);
+        core::ptr::write_unaligned(out.add(8) as *mut u32, settings.cflag);
+        core::ptr::write_unaligned(out.add(12) as *mut u32, settings.lflag);
+        // newlib's `c_line` plus `c_cc`: nothing portable to report, and a
+        // stale value would only confuse a caller that reads it back.
+        core::ptr::write_bytes(out.add(NEWLIB_CC_OFFSET), 0, NEWLIB_CC_BYTES);
     }
     0
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tcsetattr(fd: c_int, _action: c_int, _termios_p: *const c_void) -> c_int {
-    if fd >= 3 {
-        return fail(libc::EBADF);
+pub unsafe extern "C" fn tcsetattr(fd: c_int, _action: c_int, termios_p: *const c_void) -> c_int {
+    if termios_p.is_null() {
+        return fail(libc::EINVAL);
+    }
+    // Start from what the terminal has now so the control characters and speeds
+    // the caller cannot express survive the update.
+    let mut settings = match unsafe { get_kernel_termios(fd) } {
+        Ok(settings) => settings,
+        Err(code) => return code,
+    };
+    let inp = termios_p as *const u8;
+    unsafe {
+        settings.iflag = core::ptr::read_unaligned(inp as *const u32);
+        settings.oflag = core::ptr::read_unaligned(inp.add(4) as *const u32);
+        settings.cflag = core::ptr::read_unaligned(inp.add(8) as *const u32);
+        settings.lflag = core::ptr::read_unaligned(inp.add(12) as *const u32);
+    }
+    let ret = bk_syscall!(Ioctl, fd, TCSETS, &settings as *const KernelTermios);
+    if ret != 0 {
+        return fail(libc::EINVAL);
     }
     0
 }

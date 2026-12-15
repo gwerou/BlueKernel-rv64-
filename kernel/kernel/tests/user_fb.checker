@@ -7,6 +7,7 @@
 // COUNT: \[input\] input0: keyboard ".*", [1-9][0-9]* keys, 0 axes, evdev 13/0, polled == 1
 // COUNT: init_user_app: spawned user process == 1
 // SEND-AFTER: init_user_app: spawned user process :: hi\r
+// SEND-AFTER: ^RAW :: k
 // COUNT: \[exit\] thread .* code 0x46420001 == 1
 //
 // This runner attaches a virtio-gpu, so the payload takes the framebuffer arm:
