@@ -877,7 +877,7 @@ fn execve_impl(
     argv: *const *const c_char,
     envp: *const *const c_char,
 ) -> core::ffi::c_long {
-    use core::ffi::{c_char, c_long, CStr};
+    use core::ffi::{c_char, c_long};
 
     // `load_user_elf` resolves PT_INTERP and maps the ELF interpreter from the
     // rootfs; its code-cache backend is arch-neutral (fence.i on RISC-V,
@@ -892,6 +892,7 @@ fn execve_impl(
         use crate::{
             arch,
             loader::{adapters::VfsElfReader, load_user_elf, startup::build_elf_user_stack},
+            mm::user_access,
             process::current_process,
             vfs,
         };
@@ -907,55 +908,65 @@ fn execve_impl(
         }
         let aspace = proc.address_space();
 
-        // Validate that a user pointer points into a present VMA of the
-        // current process.  A bogus pointer would otherwise crash the kernel
-        // on the raw CStr::from_ptr below; we return EFAULT instead.
-        let valid_user_ptr = |p: *const c_char| -> bool {
-            if p.is_null() {
-                return false;
-            }
-            aspace.find_containing(p as usize).is_some()
-        };
+        // A user pointer is a description, not an address.  On AArch64 the
+        // kernel keeps TTBR0 live so EL1 can just dereference one; on RV64 the
+        // kernel runs in M-mode where *no* translation happens and phys ==
+        // virt, so dereferencing 0x4000_0000 would read physical 0x4000_0000
+        // and hand the loader whatever happens to live there.  Both arches go
+        // through the same walk instead: translate the VA, then read the frame
+        // through the direct map.
+        let root = aspace.root_address().into_raw();
 
         // --- 1. Copy path / argv / envp out of user memory -----------------
-        if path.is_null() || !valid_user_ptr(path) {
-            return -(libc::EFAULT as c_long);
-        }
-        let path_str = match unsafe { CStr::from_ptr(path) }.to_str() {
+        /// Longest path and longest single `argv` entry this accepts.
+        const STRING_MAX: usize = 256;
+
+        let mut path_buf = [0u8; STRING_MAX];
+        let path_len = match user_access::copy_string_from_user(root, &mut path_buf, path as usize)
+        {
+            Ok(len) => len,
+            Err(e) => return -(e.to_errno() as c_long),
+        };
+        let path_str = match core::str::from_utf8(&path_buf[..path_len]) {
             Ok(s) => String::from(s),
             Err(_) => return -(libc::EINVAL as c_long),
         };
         log::info!("execve: replacing image with {}", path_str);
 
-        let collect = |mut ptrs: *const *const c_char| -> Result<Vec<Vec<u8>>, c_long> {
-            if ptrs.is_null() || !valid_user_ptr(ptrs as *const c_char) {
-                return Ok(Vec::new());
-            }
+        // A NULL array is an empty one, which is what a caller that only cares
+        // about the path passes.
+        let collect = |mut ptrs: usize| -> Result<Vec<Vec<u8>>, c_long> {
             let mut out = Vec::new();
+            if ptrs == 0 {
+                return Ok(out);
+            }
             loop {
-                if !valid_user_ptr(ptrs as *const c_char) {
+                let mut slot = [0u8; core::mem::size_of::<usize>()];
+                if user_access::copy_from_user(root, &mut slot, ptrs).is_err() {
                     return Err(-(libc::EFAULT as c_long));
                 }
-                let p = unsafe { core::ptr::read(ptrs) };
-                if p.is_null() {
+                let entry = usize::from_ne_bytes(slot);
+                if entry == 0 {
                     break;
                 }
-                if !valid_user_ptr(p) {
-                    return Err(-(libc::EFAULT as c_long));
-                }
-                match unsafe { CStr::from_ptr(p) }.to_str() {
+                let mut buf = [0u8; STRING_MAX];
+                let len = match user_access::copy_string_from_user(root, &mut buf, entry) {
+                    Ok(len) => len,
+                    Err(e) => return Err(-(e.to_errno() as c_long)),
+                };
+                match core::str::from_utf8(&buf[..len]) {
                     Ok(s) => out.push(s.as_bytes().to_vec()),
                     Err(_) => return Err(-(libc::EINVAL as c_long)),
                 }
-                ptrs = unsafe { ptrs.add(1) };
+                ptrs += core::mem::size_of::<usize>();
             }
             Ok(out)
         };
-        let argv_vec = match collect(argv) {
+        let argv_vec = match collect(argv as usize) {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let envp_vec = match collect(envp) {
+        let envp_vec = match collect(envp as usize) {
             Ok(v) => v,
             Err(e) => return e,
         };
