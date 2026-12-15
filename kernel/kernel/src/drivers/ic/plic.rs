@@ -91,4 +91,5 @@ impl Plic {
     }
 }
 
+unsafe impl Send for Plic {}
 unsafe impl Sync for Plic {}

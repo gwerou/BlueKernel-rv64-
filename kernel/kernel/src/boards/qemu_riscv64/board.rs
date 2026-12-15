@@ -172,6 +172,14 @@ mod device_tree_tests {
 
         assert_eq!(parsed.timer, BOARD.timer, "timer registers");
 
+        match (parsed.intc, BOARD.intc) {
+            (IntcDesc::Plic { base: parsed_base }, IntcDesc::Plic { base: board_base }) => {
+                assert_eq!(parsed_base, board_base, "PLIC base");
+            }
+            (IntcDesc::None, IntcDesc::None) => {}
+            _ => panic!("interrupt controller kinds disagree between tree and board"),
+        }
+
         // Windows are compared by start address, not as sets, because the two
         // descriptions deliberately disagree on size: the board covers the
         // UART and the virtio transports with one 0x1000_0000 window, and it
