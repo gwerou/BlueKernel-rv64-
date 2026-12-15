@@ -74,4 +74,47 @@ enum class Machine(
             "-kernel", image.absolutePath,
         )
     }
+
+    /**
+     * Like [qemuArgs] but routes the guest serial over a TCP server socket.
+     * Termux runs this command (because Termux's glibc QEMU cannot be exec'd
+     * from our bionic process); our App connects to 127.0.0.1:[port] as a
+     * socket client and treats the stream as the UART.
+     *
+     * `-serial tcp:0.0.0.0:PORT,server,nowait` keeps QEMU listening even
+     * before our App connects, so Termux boots immediately and the App can
+     * join later. `nowait` also avoids a brief hang during early boot when
+     * the guest is producing output before any client is attached.
+     */
+    fun qemuArgsTermuxBridge(image: String, disk: String, memoryMb: Int, cores: Int, port: Int): List<String> = when (this) {
+        AARCH64 -> listOf(
+            "-M", "virt,virtualization=on,gic-version=3",
+            "-cpu", "cortex-a53",
+            "-smp", cores.toString(),
+            "-m", memoryMb.toString(),
+            "-display", "none",
+            "-chardev", "stdio,id=con,mux=on",
+            "-serial", "chardev:con",
+            "-serial", "tcp:0.0.0.0:${port},server,nowait",
+            "-mon", "chardev=con,mode=readline",
+            "-global", "virtio-mmio.force-legacy=false",
+            "-device", "virtio-rng-device,bus=virtio-mmio-bus.1",
+            "-drive", "file=${disk},if=none,format=raw,id=hd",
+            "-device", "virtio-blk-device,bus=virtio-mmio-bus.3,drive=hd",
+            "-kernel", image,
+        )
+
+        RISCV64 -> listOf(
+            "-M", "virt",
+            "-bios", "none",
+            "-smp", cores.toString(),
+            "-m", memoryMb.toString(),
+            "-display", "none",
+            "-monitor", "none",
+            "-serial", "tcp:0.0.0.0:${port},server,nowait",
+            "-drive", "file=${disk},if=none,format=raw,id=hd",
+            "-device", "virtio-blk-device,drive=hd",
+            "-kernel", image,
+        )
+    }
 }

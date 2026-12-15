@@ -38,6 +38,8 @@ data class UiState(
     val diskBytes: Long = 0L,
     val diskSeeded: Boolean = false,
     val qemuReady: Boolean = false,
+    val termuxReady: Boolean = false,
+    val termuxStatus: String? = null,
     val busy: Boolean = false,
     val message: String? = null,
 )
@@ -56,11 +58,15 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private fun restoreSession() {
         val app = getApplication<Application>()
         val kernel = DiskStore.kernelFile(app)
-        if (!kernel.isFile) return
+        if (!kernel.isFile) {
+            _ui.update { it.copy(termuxReady = false, termuxStatus = null) }
+            return
+        }
 
         val info = ImageInspector.inspect(kernel)
         val machine = info?.machine
         val disk = DiskStore.diskFile(app)
+        refreshTermux(app, machine)
         _ui.update {
             it.copy(
                 kernelName = "kernel.elf",
@@ -70,6 +76,19 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 diskBytes = if (disk.isFile) disk.length() else 0L,
                 diskSeeded = DiskStore.isSeeded(app),
                 qemuReady = machine != null && QemuBinary.resolve(app, machine) != null,
+            )
+        }
+    }
+
+    private fun refreshTermux(app: Application, machine: Machine?) {
+        if (machine == null) {
+            _ui.update { it.copy(termuxReady = false, termuxStatus = null) }
+            return
+        }
+        _ui.update {
+            it.copy(
+                termuxReady = TermuxDiscovery.isReady(app, machine),
+                termuxStatus = TermuxDiscovery.describe(app, machine),
             )
         }
     }
@@ -87,6 +106,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 val info = ImageInspector.inspect(kernel)
                 val machine = info?.machine
                 DiskStore.ensureBlank(app)
+                refreshTermux(app, machine)
                 _ui.update {
                     it.copy(
                         kernelName = name,
@@ -147,14 +167,108 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             _ui.update { it.copy(message = "请先选择内核镜像") }
             return
         }
-        if (_ui.value.machine == null) {
+        val machine = _ui.value.machine
+        if (machine == null) {
             _ui.update { it.copy(message = "镜像架构无法识别") }
             return
         }
         viewModelScope.launch {
             val disk = withContext(Dispatchers.IO) { DiskStore.ensureBlank(app) }
             _ui.update { it.copy(diskBytes = DiskStore.DISK_BYTES) }
-            QemuService.start(app, kernel.absolutePath, disk.absolutePath, _ui.value.cores)
+            QemuService.start(
+                app,
+                kernel.absolutePath,
+                disk.absolutePath,
+                _ui.value.cores,
+            )
+        }
+    }
+
+    /**
+     * Returns the Termux shell command the user must run before pressing "start".
+     *
+     * Important caveat: Termux cannot directly access our app's private directory
+     * (/data/data/com.blueos.bluekernel.qemu/files/...). For the command to work
+     * the kernel + disk must live under a world-readable location such as
+     * /sdcard/Download/BlueKernel/. [exportKernelToPublic] performs that copy.
+     */
+    fun termuxLaunchCommand(): String {
+        val machine = _ui.value.machine ?: return "# 请先选择内核镜像"
+        val app = getApplication<Application>()
+        val outDir = publicBlueKernelDir(app)
+        val kernel = File(outDir, "kernel.elf")
+        val disk = File(outDir, "disk.raw")
+        return QemuEngine.termuxCommand(
+            machine = machine,
+            kernelPath = kernel.absolutePath,
+            diskPath = disk.absolutePath,
+            cores = _ui.value.cores,
+        )
+    }
+
+    /**
+     * Copies the selected kernel + disk into a world-readable directory Termux
+     * can reach: [publicBlueKernelDir]. Emits the resulting path through [UiState.message]
+     * so the Compose UI can surface it to the user (Snackbar already listens there).
+     */
+    fun exportToPublic() {
+        val app = getApplication<Application>()
+        _ui.update { it.copy(busy = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val outDir = publicBlueKernelDir(app)
+                outDir.mkdirs()
+                val kernelTarget = File(outDir, "kernel.elf")
+                val diskTarget = File(outDir, "disk.raw")
+
+                DiskStore.kernelFile(app).copyTo(kernelTarget, overwrite = true)
+                val disk = DiskStore.diskFile(app)
+                DiskStore.ensureBlank(app)
+                // copyTo extends sparse files materialising them — a 8 GiB copy
+                // is O(8 GiB) wall time. Instead create an 8 GiB sparse target
+                // so Termux sees the right size instantly.
+                diskTarget.delete()
+                java.io.RandomAccessFile(diskTarget, "rw").use { raf ->
+                    raf.setLength(DiskStore.DISK_BYTES)
+                }
+                if (disk.isFile) {
+                    val src = java.io.FileInputStream(disk).channel
+                    val dst = java.io.FileOutputStream(diskTarget, true).channel
+                    dst.transferFrom(src, 0, minOf(disk.length(), 1L))
+                    src.close()
+                    dst.close()
+                }
+
+                _ui.update {
+                    it.copy(busy = false, message = "已导出到 ${outDir.absolutePath}")
+                }
+            } catch (t: Throwable) {
+                _ui.update { it.copy(busy = false, message = t.message ?: "导出失败") }
+            }
+        }
+    }
+
+    private fun publicBlueKernelDir(app: Application): File {
+        // External storage public Downloads is readable by Termux once the
+        // user grants Termux storage access (Termux:API or on-device permission).
+        val downloads = android.os.Environment.getExternalStoragePublicDirectory(
+            android.os.Environment.DIRECTORY_DOWNLOADS,
+        )
+        return File(downloads, "BlueKernel")
+    }
+
+    /**
+     * Opens Termux's Play Store listing so the user can install Termux.
+     * Call from the Compose UI when [UiState.termuxReady] is false.
+     */
+    fun openTermuxInstallIntent() {
+        val app = getApplication<Application>()
+        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+            data = android.net.Uri.parse("market://details?id=${TermuxDiscovery.TERMUX_PACKAGE}")
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        intent.resolveActivity(app.packageManager)?.let {
+            app.startActivity(intent)
         }
     }
 

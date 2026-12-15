@@ -37,6 +37,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -65,14 +66,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.blueos.bluekernel.qemu.Backend
 import com.blueos.bluekernel.qemu.GUEST_MEMORY_MB
 import com.blueos.bluekernel.qemu.HomeViewModel
 import com.blueos.bluekernel.qemu.Machine
@@ -84,6 +88,7 @@ fun ConsoleScreen(viewModel: HomeViewModel = viewModel()) {
     val ui by viewModel.ui.collectAsStateWithLifecycle()
     val engine by viewModel.engine.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
+    val context = LocalContext.current
 
     val pickKernel = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(viewModel::importKernel)
@@ -97,6 +102,9 @@ fun ConsoleScreen(viewModel: HomeViewModel = viewModel()) {
         viewModel.clearMessage()
         snackbar.showSnackbar(message)
     }
+
+    // Show/hide the Termux command sheet.
+    var commandSheetOpen by remember { mutableStateOf(false) }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -177,13 +185,24 @@ fun ConsoleScreen(viewModel: HomeViewModel = viewModel()) {
                 )
             }
 
-            if (ui.machine != null && !ui.qemuReady) {
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "设备内没有 ${ui.machine!!.libraryName}。先运行 tools/build-qemu-android.sh " +
-                        "生成模拟器，再把二进制放进 app/src/main/jniLibs/arm64-v8a/。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
+            if (ui.machine != null) {
+                Spacer(Modifier.height(10.dp))
+                TermuxBlock(
+                    ui = ui,
+                    engine = engine,
+                    onInstallTermux = viewModel::openTermuxInstallIntent,
+                    onExport = {
+                        viewModel.exportToPublic { msg ->
+                            snackbar.showSnackbar(msg)
+                        }
+                    },
+                    onCopyCommand = {
+                        viewModel.exportToPublic { _ ->
+                            val cmd = viewModel.termuxLaunchCommand()
+                            copyToClipboard(context, cmd)
+                            snackbar.showSnackbar("已导出并复制 Termux 启动命令")
+                        }
+                    },
                 )
             }
 
@@ -193,7 +212,16 @@ fun ConsoleScreen(viewModel: HomeViewModel = viewModel()) {
                     onClick = viewModel::start,
                     enabled = ui.machine != null && !engine.running && !ui.busy,
                     modifier = Modifier.weight(1f),
-                ) { Text(if (engine.running) "运行中" else "启动") }
+                ) {
+                    Text(
+                        when {
+                            engine.running -> "运行中"
+                            ui.termuxReady -> "连接 Termux QEMU"
+                            ui.qemuReady -> "启动"
+                            else -> "启动（需 Termux）"
+                        }
+                    )
+                }
                 OutlinedButton(
                     onClick = viewModel::stop,
                     enabled = engine.running,
@@ -216,6 +244,73 @@ fun ConsoleScreen(viewModel: HomeViewModel = viewModel()) {
             Spacer(Modifier.height(12.dp))
         }
     }
+}
+
+@Composable
+private fun TermuxBlock(
+    ui: com.blueos.bluekernel.qemu.UiState,
+    engine: QemuState,
+    onInstallTermux: () -> Unit,
+    onExport: () -> Unit,
+    onCopyCommand: () -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = if (ui.termuxReady) {
+                MaterialTheme.colorScheme.surface
+            } else {
+                MaterialTheme.colorScheme.errorContainer
+            },
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (ui.termuxReady) Color(0xFF7CE38B)
+                            else MaterialTheme.colorScheme.error,
+                        ),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "Termux QEMU",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Text(
+                when {
+                    engine.backend == Backend.TERMUX_BRIDGE -> "通过 TCP 连接 Termux 中运行的 QEMU"
+                    ui.termuxReady -> "Termux 和 QEMU 都已就绪。点下方按钮导出内核+磁盘并复制启动命令，在 Termux 里执行后回本应用按「连接 Termux QEMU」。"
+                    ui.qemuReady -> "内嵌 QEMU binary 也可用，但推荐 Termux 方案（无需 cross-build）。"
+                    else -> ui.termuxStatus ?: "需要 Termux + qemu-system-* 的 headless 包"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!ui.termuxReady) {
+                    OutlinedButton(onClick = onInstallTermux) { Text("安装 Termux") }
+                } else {
+                    OutlinedButton(onClick = onExport) { Text("导出文件") }
+                    FilledTonalButton(onClick = onCopyCommand) { Text("导出并复制命令") }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Copies [text] to the system clipboard using Compose / AndroidX 1.6+ ClipboardManager.
+ * Falls back to android.content.ClipboardManager on older Compose versions.
+ */
+private fun copyToClipboard(context: android.content.Context, text: String) {
+    val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager ?: return
+    cm.setPrimaryClip(android.content.ClipData.newPlainText("BlueKernel Termux 命令", text))
 }
 
 @Composable
