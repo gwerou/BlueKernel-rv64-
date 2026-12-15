@@ -179,6 +179,24 @@ fn report_boot_dtb() {
     }
 }
 
+/// Say which ISA the hart implements, now that the console works.
+///
+/// The kernel is built for rv64 and assumes the RVA baseline (`I M A F D C`,
+/// plus `Zicsr`). Printing what `misa` actually reports separates "it booted"
+/// from "it booted on a machine that has what we assume", and a 32-bit hart
+/// running this image is exactly the case that silently misbehaves otherwise.
+#[cfg(target_arch = "riscv64")]
+fn report_isa() {
+    let isa = crate::arch::riscv::isa::Isa::read();
+    crate::kearly_println!("[board] isa: {}", isa);
+    if !isa.is_64_bit() {
+        crate::kearly_println!(
+            "[board] warning: a 64-bit kernel is running on a hart whose misa reports mxl={}",
+            isa.mxl()
+        );
+    }
+}
+
 extern "C" fn init() {
     // The tree is the description source on RISC-V, and the board's device
     // setup below reads that description, so it has to be parsed first.
@@ -203,6 +221,8 @@ extern "C" fn init() {
 
     #[cfg(target_arch = "riscv64")]
     report_boot_dtb();
+    #[cfg(target_arch = "riscv64")]
+    report_isa();
 
     #[cfg(virtio)]
     {
