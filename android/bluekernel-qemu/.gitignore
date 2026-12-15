@@ -1,0 +1,13 @@
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+.kotlin/
+
+# The wrapper jar is required; the environment-wide gitignore drops *.jar.
+!gradle/wrapper/gradle-wrapper.jar
+
+# QEMU executables are build artifacts produced by tools/build-qemu-android.sh.
+app/src/main/jniLibs/*/libqemu-system-*.so
+.qemu-build/

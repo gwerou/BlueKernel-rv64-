@@ -1,0 +1,354 @@
+/*
+ * Copyright (c) 2026 vivo Mobile Communication Co., Ltd.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *       http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.blueos.bluekernel.qemu.ui
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.blueos.bluekernel.qemu.GUEST_MEMORY_MB
+import com.blueos.bluekernel.qemu.HomeViewModel
+import com.blueos.bluekernel.qemu.Machine
+import com.blueos.bluekernel.qemu.QemuState
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ConsoleScreen(viewModel: HomeViewModel = viewModel()) {
+    val ui by viewModel.ui.collectAsStateWithLifecycle()
+    val engine by viewModel.engine.collectAsStateWithLifecycle()
+    val snackbar = remember { SnackbarHostState() }
+
+    val pickKernel = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let(viewModel::importKernel)
+    }
+    val pickFatBase = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let(viewModel::importFatBase)
+    }
+
+    LaunchedEffect(ui.message) {
+        val message = ui.message ?: return@LaunchedEffect
+        viewModel.clearMessage()
+        snackbar.showSnackbar(message)
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(snackbar) },
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text("BlueKernel QEMU", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "在手机上启动 BlueKernel 镜像",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                ),
+            )
+        },
+    ) { inner ->
+        Column(
+            modifier = Modifier
+                .padding(inner)
+                .fillMaxSize()
+                .imePadding()
+                .padding(horizontal = 16.dp),
+        ) {
+            SpecStrip(engine = engine, machine = ui.machine)
+            Spacer(Modifier.height(12.dp))
+
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    ResourceRow(
+                        title = "内核镜像",
+                        value = ui.kernelName ?: "未选择",
+                        detail = ui.machine?.let { "${it.label} · ${it.cores} 个 vCPU" }
+                            ?: "请选择 BlueKernel 构建出的 ELF（如 bin/shell）",
+                    ) {
+                        OutlinedButton(
+                            onClick = { pickKernel.launch(arrayOf("*/*")) },
+                            enabled = !engine.running && !ui.busy,
+                        ) { Text("选择") }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
+                    ResourceRow(
+                        title = "磁盘镜像",
+                        value = "8 GiB",
+                        detail = if (ui.diskSeeded) {
+                            "已写入 FAT 基础镜像，扩展到 8 GiB"
+                        } else {
+                            "空白稀疏盘；AArch64 请先写入 user_app_fat.img"
+                        },
+                    ) {
+                        OutlinedButton(
+                            onClick = { pickFatBase.launch(arrayOf("*/*")) },
+                            enabled = !engine.running && !ui.busy,
+                        ) { Text("写入 FAT") }
+                    }
+                }
+            }
+
+            if (ui.machine != null && !ui.qemuReady) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "设备内没有 ${ui.machine!!.libraryName}。先运行 tools/build-qemu-android.sh " +
+                        "生成模拟器，再把二进制放进 app/src/main/jniLibs/arm64-v8a/。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Button(
+                    onClick = viewModel::start,
+                    enabled = ui.machine != null && !engine.running && !ui.busy,
+                    modifier = Modifier.weight(1f),
+                ) { Text(if (engine.running) "运行中" else "启动") }
+                OutlinedButton(
+                    onClick = viewModel::stop,
+                    enabled = engine.running,
+                    modifier = Modifier.weight(1f),
+                ) { Text("停止") }
+                OutlinedButton(
+                    onClick = viewModel::rebuildBlankDisk,
+                    enabled = !engine.running,
+                ) { Text("新磁盘") }
+            }
+
+            Spacer(Modifier.height(12.dp))
+            ConsolePanel(
+                state = engine,
+                onClear = viewModel::clearConsole,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.height(8.dp))
+            InputRow(enabled = engine.running, onSend = viewModel::send)
+            Spacer(Modifier.height(12.dp))
+        }
+    }
+}
+
+@Composable
+private fun SpecStrip(engine: QemuState, machine: Machine?) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Spec("vCPU", "${machine?.cores ?: 8}", Modifier.weight(1f))
+        Spec("内存", "$GUEST_MEMORY_MB MB", Modifier.weight(1f))
+        Spec("磁盘", "8 GiB", Modifier.weight(1f))
+        Spec("状态", if (engine.running) "运行中" else "已停止", Modifier.weight(1f))
+    }
+}
+
+@Composable
+private fun Spec(label: String, value: String, modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+    ) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun ResourceRow(
+    title: String,
+    value: String,
+    detail: String,
+    action: @Composable () -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                value,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        action()
+    }
+}
+
+@Composable
+private fun ConsolePanel(state: QemuState, onClear: () -> Unit, modifier: Modifier = Modifier) {
+    val scroll = rememberScrollState()
+    LaunchedEffect(state.console) {
+        scroll.scrollTo(scroll.maxValue)
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFF07100B))
+            .border(1.dp, MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(12.dp)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(if (state.running) Color(0xFF7CE38B) else Color(0xFF5B6B60)),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                "串口控制台",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.weight(1f))
+            if (state.error != null) {
+                Text(
+                    state.error.orEmpty(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Spacer(Modifier.width(8.dp))
+            } else if (state.exitCode != null) {
+                Text(
+                    "退出码 ${state.exitCode}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            TextButton(onClick = onClear) { Text("清空", fontSize = 12.sp) }
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .verticalScroll(scroll)
+                .padding(10.dp),
+        ) {
+            androidx.compose.foundation.text.selection.SelectionContainer {
+                Text(
+                    text = state.console.ifEmpty { "（等待串口输出…）" },
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    color = Color(0xFF9AE6A8),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InputRow(enabled: Boolean, onSend: (String) -> Unit) {
+    var input by remember { mutableStateOf("") }
+    val submit = {
+        onSend(input)
+        input = ""
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(
+            value = input,
+            onValueChange = { input = it },
+            modifier = Modifier.weight(1f),
+            singleLine = true,
+            enabled = enabled,
+            placeholder = { Text("向串口发送命令") },
+            textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(onSend = { submit() }),
+        )
+        Spacer(Modifier.width(8.dp))
+        FilledTonalButton(onClick = submit, enabled = enabled) { Text("发送") }
+    }
+}
