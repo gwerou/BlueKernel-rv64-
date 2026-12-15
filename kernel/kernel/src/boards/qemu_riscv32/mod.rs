@@ -28,7 +28,7 @@ use crate::{
     support::SmpStagedInit,
     time,
 };
-use blueos_driver::uart::ns16x50::Ns16x50Isr;
+use blueos_driver::uart::ns16x50::{Ns16x50Isr, RegLayout};
 use blueos_hal::{clock::Clock, isr::IsrDesc};
 pub use config::{PHYS_DRAM_BASE, PHYS_DRAM_SIZE};
 use core::sync::atomic::Ordering;
@@ -90,6 +90,7 @@ crate::define_peripheral! {
     (console_uart, blueos_driver::uart::ns16x50::Ns16x50,
      blueos_driver::uart::ns16x50::Ns16x50::new(
         config::NS16550_UART0_BASE as _,
+        RegLayout::Byte,
     )),
 }
 
@@ -109,6 +110,7 @@ pub(crate) fn clear_ipi(hart: usize) {
 
 static UART0_ISR: Ns16x50Isr<crate::drivers::serial::Serial> = Ns16x50Isr::new(
     config::NS16550_UART0_BASE as usize,
+    RegLayout::Byte,
     &crate::drivers::serial::TTY_SERIAL,
     Some(crate::drivers::serial::Serial::xmitchars),
     Some(crate::drivers::serial::Serial::recvchars),

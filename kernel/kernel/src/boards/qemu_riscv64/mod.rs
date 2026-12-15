@@ -33,11 +33,11 @@ use crate::{
     support::SmpStagedInit,
     time,
 };
-use blueos_driver::uart::ns16x50::Ns16x50Isr;
+use blueos_driver::uart::ns16x50::{Ns16x50Isr, RegLayout};
 use blueos_hal::{clock::Clock, isr::IsrDesc};
 pub use board::BOARD;
 pub use config::{MEMORY_BANKS, PHYS_DRAM_BASE, PHYS_DRAM_SIZE};
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use spin::Once;
 
 /// The PLIC handle. Its base comes from the device tree when the firmware
@@ -70,9 +70,20 @@ fn init_plic() -> Plic {
 /// moves the whole console.
 static UART0_BASE: AtomicUsize = AtomicUsize::new(config::NS16550_UART0_BASE as usize);
 static UART0_IRQ: AtomicU32 = AtomicU32::new(config::NS16550_UART0_IRQNUM.number() as u32);
+/// Whether the console puts four bytes between registers. `virt`'s 16550 does
+/// not, and the flag only ever moves if the description names a part that does.
+static UART0_WIDE: AtomicBool = AtomicBool::new(false);
 
 fn uart0_base() -> usize {
     UART0_BASE.load(Ordering::Relaxed)
+}
+
+fn uart0_layout() -> RegLayout {
+    if UART0_WIDE.load(Ordering::Relaxed) {
+        RegLayout::Word
+    } else {
+        RegLayout::Byte
+    }
 }
 
 /// The console's PLIC interrupt line, as the PLIC API takes it.
@@ -146,6 +157,10 @@ fn adopt_from_description(desc: Option<&BoardDesc>) {
     if let Some(uart) = desc.uart {
         UART0_BASE.store(uart.base, Ordering::Relaxed);
         UART0_IRQ.store(uart.irq, Ordering::Relaxed);
+        UART0_WIDE.store(
+            super::uart_layout(uart.kind) == RegLayout::Word,
+            Ordering::Relaxed,
+        );
     }
     if let TimerDesc::Clint {
         mtime,
@@ -216,7 +231,7 @@ pub(crate) fn init() {
 
 crate::define_peripheral! {
     (console_uart, blueos_driver::uart::ns16x50::Ns16x50,
-     blueos_driver::uart::ns16x50::Ns16x50::dynamic(uart0_base)),
+     blueos_driver::uart::ns16x50::Ns16x50::dynamic(uart0_base, uart0_layout)),
 }
 
 crate::define_pin_states!(None);
@@ -242,6 +257,7 @@ pub(crate) fn clear_ipi(hart: usize) {
 
 static UART0_ISR: Ns16x50Isr<crate::drivers::serial::Serial> = Ns16x50Isr::dynamic(
     uart0_base,
+    uart0_layout,
     &crate::drivers::serial::TTY_SERIAL,
     Some(crate::drivers::serial::Serial::xmitchars),
     Some(crate::drivers::serial::Serial::recvchars),

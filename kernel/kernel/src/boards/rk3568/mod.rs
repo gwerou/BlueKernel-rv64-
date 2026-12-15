@@ -14,7 +14,7 @@
 
 mod config;
 use crate::{arch, arch::irq, scheduler, support::SmpStagedInit};
-use blueos_driver::uart::ns16x50::Ns16x50Isr;
+use blueos_driver::uart::ns16x50::{Ns16x50Isr, RegLayout};
 use blueos_kconfig::CONFIG_NUM_CORES;
 pub(crate) use config::{CPU_AFFINITIES, MEMORY_BANKS};
 pub use config::{PHYS_DRAM_BASE, PHYS_DRAM_SIZE, TEXT_OFFSET};
@@ -90,6 +90,7 @@ pub(crate) fn init() {
         config::CONSOLE_UART_IRQNUM,
         Box::new(Ns16x50Isr::new(
             config::CONSOLE_UART_BASE as usize,
+            RegLayout::Word,
             &crate::drivers::serial::TTY_SERIAL,
             Some(crate::drivers::serial::Serial::xmitchars),
             Some(crate::drivers::serial::Serial::recvchars),
@@ -102,6 +103,7 @@ crate::define_peripheral! {
     (console_uart, blueos_driver::uart::ns16x50::Ns16x50,
      blueos_driver::uart::ns16x50::Ns16x50::new(
         config::CONSOLE_UART_BASE as usize,
+        RegLayout::Word,
      )),
 }
 
