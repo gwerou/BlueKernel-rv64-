@@ -24,10 +24,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-BOARDS = (
-    "none",
-    "qemu_riscv64",
-)
+BOARDS = ("none", "qemu_riscv64")
 BUILD_TYPES = ("debug", "release")
 SYSCALL_MODES = ("swi", "dsc", "linux_abi")
 LINUX_ABI_BOARDS = ("qemu_riscv64",)

@@ -197,13 +197,13 @@ jobs:
           MIRI_PATH: /opt/sysroot/usr/local/bin/miri
           MIRI_SYSROOT: /opt/sysroot/usr/local/lib/rustlib/x86_64-unknown-linux-gnu/miri-sysroot
         run: |
-          gn gen out/qemu_mps2_an385.debug.miri \
-            --args="board=\"qemu_mps2_an385\" build_type=\"debug\" miri_path=\"$MIRI_PATH\" miri_sysroot=\"$MIRI_SYSROOT\""
-          ninja -C out/qemu_mps2_an385.debug.miri \
+          gn gen out/none.debug.miri \
+            --args="board=\"none\" build_type=\"debug\" miri_path=\"$MIRI_PATH\" miri_sysroot=\"$MIRI_SYSROOT\""
+          ninja -C out/none.debug.miri \
             kernel/allocator:check_allocator_by_miri
       - name: Check RwLock with Miri Tree Borrows
         run: |
-          ninja -C out/qemu_mps2_an385.debug.miri \
+          ninja -C out/none.debug.miri \
             kernel/infra:check_rwlock_by_miri
   gate:
     name: BlueKernel CI

@@ -36,10 +36,7 @@ from run_check_license import check_license
 import argparse
 
 # Use these lists to create CI matrix. Done by using itertools.product.
-BOARDS = [
-    'none',
-    'qemu_riscv64',
-]
+BOARDS = ['none', 'qemu_riscv64']
 BUILD_TYPES = ['release', 'debug']
 SYSCALL_MODES = ['dsc', 'swi']
 
