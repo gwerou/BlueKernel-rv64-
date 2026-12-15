@@ -20,6 +20,12 @@ impl IrqNumber {
     pub const fn new(irq: usize) -> Self {
         Self(irq)
     }
+
+    /// The bare interrupt number, so callers in a `const` context -- a static
+    /// initialiser, for instance -- can read it without `From`'s trait call.
+    pub const fn number(self) -> usize {
+        self.0
+    }
 }
 
 impl From<IrqNumber> for usize {
