@@ -25,10 +25,10 @@ use crate::{
     arch,
     arch::riscv::{local_irq_enabled, trap_entry, Context},
     boards::{
-        board_desc::{BoardDesc, IntcDesc},
+        board_desc::{BoardDesc, IntcDesc, TimerDesc},
         fdt_source,
     },
-    drivers::{ic::plic::Plic, msip::Msip},
+    drivers::{ic::plic::Plic, msip::Msip, timer::RiscvTimer},
     scheduler,
     support::SmpStagedInit,
     time,
@@ -37,7 +37,7 @@ use blueos_driver::uart::ns16x50::Ns16x50Isr;
 use blueos_hal::{clock::Clock, isr::IsrDesc};
 pub use board::BOARD;
 pub use config::{MEMORY_BANKS, PHYS_DRAM_BASE, PHYS_DRAM_SIZE};
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use spin::Once;
 
 /// The PLIC handle. Its base comes from the device tree when the firmware
@@ -80,17 +80,83 @@ fn uart0_irq() -> u32 {
     UART0_IRQ.load(Ordering::Relaxed)
 }
 
-/// Adopt the console the tree names, keeping the board literal for whatever the
-/// tree leaves out.
-fn adopt_uart_from(fdt: Option<&BoardDesc>) {
-    let Some(uart) = fdt.and_then(|desc| desc.uart) else {
-        return;
-    };
-    UART0_BASE.store(uart.base, Ordering::Relaxed);
-    UART0_IRQ.store(uart.irq, Ordering::Relaxed);
+/// The CLINT's MTIMER registers and tick rate.
+///
+/// Same treatment as the console: the board literal is the fallback, and
+/// `board::init` copies whatever the description says over it before anything
+/// programs the timer.
+static MTIME: AtomicUsize = AtomicUsize::new(board::CLINT_MTIME);
+static MTIMECMP: AtomicUsize = AtomicUsize::new(board::CLINT_MTIMECMP);
+static TIMEBASE: AtomicU64 = AtomicU64::new(board::TIMEBASE_HZ);
+
+fn mtime() -> usize {
+    MTIME.load(Ordering::Relaxed)
 }
 
-pub use crate::devices::clock::riscv_clock::QemuRiscvClock as ClockImpl;
+fn mtimecmp() -> usize {
+    MTIMECMP.load(Ordering::Relaxed)
+}
+
+fn timebase() -> u64 {
+    TIMEBASE.load(Ordering::Relaxed)
+}
+
+/// This board's clock: the MTIMER the description named, resolved on every
+/// access so one write at boot moves every consumer.
+pub struct BoardClock;
+
+impl RiscvTimer for BoardClock {
+    fn mtime_ptr() -> usize {
+        mtime()
+    }
+
+    fn mtimecmp_base_ptr() -> usize {
+        mtimecmp()
+    }
+}
+
+impl Clock for BoardClock {
+    fn hz() -> u64 {
+        timebase()
+    }
+
+    fn estimate_current_cycles() -> u64 {
+        <Self as RiscvTimer>::get_mtime()
+    }
+
+    fn stop() {
+        <Self as RiscvTimer>::stop(arch::current_cpu_id())
+    }
+
+    fn interrupt_at(deadline: u64) {
+        <Self as RiscvTimer>::set_mtimecmp(arch::current_cpu_id(), deadline);
+    }
+}
+
+fn adopt_parsed_description() {
+    adopt_from_description(fdt_source::get());
+}
+
+/// Adopt what the description names, keeping the board literal for whatever it
+/// leaves out.
+fn adopt_from_description(desc: Option<&BoardDesc>) {
+    let Some(desc) = desc else {
+        return;
+    };
+    if let Some(uart) = desc.uart {
+        UART0_BASE.store(uart.base, Ordering::Relaxed);
+        UART0_IRQ.store(uart.irq, Ordering::Relaxed);
+    }
+    if let TimerDesc::Clint { mtime, mtimecmp } = desc.timer {
+        MTIME.store(mtime, Ordering::Relaxed);
+        MTIMECMP.store(mtimecmp, Ordering::Relaxed);
+    }
+    if desc.timebase_hz != 0 {
+        TIMEBASE.store(desc.timebase_hz, Ordering::Relaxed);
+    }
+}
+
+pub type ClockImpl = BoardClock;
 
 #[inline]
 fn init_vector_table() {
@@ -121,16 +187,18 @@ static STAGING: SmpStagedInit = SmpStagedInit::new();
 pub(crate) fn init() {
     assert!(!local_irq_enabled());
     STAGING.run(0, true, crate::boot::init_runtime);
-    STAGING.run(1, true, crate::boot::init_heap);
-    STAGING.run(2, false, init_vector_table);
-    STAGING.run(3, false, ClockImpl::stop);
+    // Stage 0 has cleared `.bss`, so the description parsed at boot is intact.
+    // Adopt it before any hart programs the timer in stage 4.
+    STAGING.run(1, true, adopt_parsed_description);
+    STAGING.run(2, true, crate::boot::init_heap);
+    STAGING.run(3, false, init_vector_table);
+    // Both `Clock` and `RiscvTimer` have a `stop`; this is the clock's.
+    STAGING.run(4, false, <ClockImpl as Clock>::stop);
     // From now on, all work will be done by core 0.
     if arch::current_cpu_id() != 0 {
         scheduler::wait_and_then_start_schedule();
         unreachable!("Secondary cores should have jumped to the scheduler");
     }
-    // The console the firmware described, if it described one.
-    adopt_uart_from(fdt_source::get());
     // Enable UART0 in PLIC.
     PLIC.call_once(init_plic);
     plic().enable(arch::current_cpu_id(), uart0_irq());

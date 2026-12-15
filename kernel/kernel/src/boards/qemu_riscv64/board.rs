@@ -26,17 +26,17 @@ use super::config::{
 use crate::boards::board_desc::{BoardDesc, IntcDesc, MemRange, TimerDesc, UartDesc, UartKind};
 
 /// CLINT base: per-hart timer and software-interrupt registers.
-const CLINT_BASE: usize = 0x0200_0000;
+pub const CLINT_BASE: usize = 0x0200_0000;
 /// `mtime`: the shared counter, read-only from software's point of view.
-const CLINT_MTIME: usize = 0x0200_bff8;
+pub const CLINT_MTIME: usize = 0x0200_bff8;
 /// `mtimecmp`: the per-hart compare register the kernel programs.
-const CLINT_MTIMECMP: usize = 0x0200_4000;
+pub const CLINT_MTIMECMP: usize = 0x0200_4000;
 /// UART0 followed by the virtio-mmio transports.
 const UART_AND_VIRTIO_END: usize = 0x1000_9000;
 /// PLIC window, sized for the full hart/context range.
 const PLIC_END: usize = 0x0c21_0000;
 /// Device-tree `timebase-frequency` of the `virt` machine.
-const TIMEBASE_HZ: u64 = 10_000_000;
+pub const TIMEBASE_HZ: u64 = 10_000_000;
 /// The single DRAM window `virt` exposes.
 const DRAM_WINDOWS: &[MemRange] = &[MemRange::new(
     PHYS_DRAM_BASE,

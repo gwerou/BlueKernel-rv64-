@@ -19,8 +19,13 @@ pub struct RiscvClock<const MTIME_PTR: usize, const MTIMECMP_BASE_PTR: usize, co
 impl<const MTIME_PTR: usize, const MTIMECMP_BASE_PTR: usize, const HZ: u64> RiscvTimer
     for RiscvClock<MTIME_PTR, MTIMECMP_BASE_PTR, HZ>
 {
-    const MTIME_PTR: usize = MTIME_PTR;
-    const MTIMECMP_BASE_PTR: usize = MTIMECMP_BASE_PTR;
+    fn mtime_ptr() -> usize {
+        MTIME_PTR
+    }
+
+    fn mtimecmp_base_ptr() -> usize {
+        MTIMECMP_BASE_PTR
+    }
 }
 
 impl<const MTIME_PTR: usize, const MTIMECMP_BASE_PTR: usize, const HZ: u64> Clock
