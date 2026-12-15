@@ -281,6 +281,26 @@ if (defined(qemu_exe) && qemu_exe != "") {
   }
 }
 
+# The display path only exists when the machine offers a GPU, and the runner
+# above must keep its device set unchanged for the rest of the suite. Boot one
+# more copy of the same image with a virtio-gpu attached and assert that the
+# kernel brought a scanout up.
+if (defined(qemu_exe) && qemu_exe != "" && board == "qemu_riscv64") {
+  gen_qemu_runner("kernel_runner_gpu") {
+    img = ":kernel_image"
+    qemu = qemu_exe
+    machine = qemu_machine
+    qemu_args = qemu_extra_args + [ "-device virtio-gpu-device" ]
+    block_img = "kernel_block.img"
+    block_args = qemu_block_args
+  }
+
+  run_qemu_check("run_framebuffer_check") {
+    runner = ":kernel_runner_gpu"
+    checker = "tests/framebuffer_boot.checker"
+  }
+}
+
 # The unit/integration test binaries are built with `--test`, which excludes
 # `init_user_app`. Boot the actual kernel image as a separate check so the
 # user-process cold-start path cannot silently stop running while the rest of
