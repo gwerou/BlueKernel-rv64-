@@ -1,0 +1,18 @@
+[
+    {
+        "merged": "com.blueos.bluekernel.qemu.app-debug-43:/drawable_ic_stat_qemu.xml.flat",
+        "source": "com.blueos.bluekernel.qemu.app-main-45:/drawable/ic_stat_qemu.xml"
+    },
+    {
+        "merged": "/root/.gradle/daemon/8.14.6/com.blueos.bluekernel.qemu.app-debug-43:/mipmap-anydpi-v26_ic_launcher.xml.flat",
+        "source": "/root/.gradle/daemon/8.14.6/com.blueos.bluekernel.qemu.app-main-45:/mipmap-anydpi-v26/ic_launcher.xml"
+    },
+    {
+        "merged": "/root/.gradle/daemon/8.14.6/com.blueos.bluekernel.qemu.app-debug-43:/mipmap-anydpi-v26_ic_launcher_round.xml.flat",
+        "source": "/root/.gradle/daemon/8.14.6/com.blueos.bluekernel.qemu.app-main-45:/mipmap-anydpi-v26/ic_launcher_round.xml"
+    },
+    {
+        "merged": "/root/.gradle/daemon/8.14.6/com.blueos.bluekernel.qemu.app-debug-43:/drawable_ic_launcher_foreground.xml.flat",
+        "source": "/root/.gradle/daemon/8.14.6/com.blueos.bluekernel.qemu.app-main-45:/drawable/ic_launcher_foreground.xml"
+    }
+]
