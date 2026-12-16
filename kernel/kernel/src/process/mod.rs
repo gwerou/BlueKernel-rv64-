@@ -176,16 +176,35 @@ pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
     let new_sp = (user_sp - SignalFrame::SIZE) & !15usize;
     let frame_addr = new_sp;
 
-    // SAFETY: `new_sp` is inside the current user address space (we took it
-    // from `mscratch`, saved on trap entry pointing at the user stack).
-    // The address space stays committed — we hold no scheduler lock and the
-    // trap entry disabled interrupts for us.
-    let frame_ptr = frame_addr as *mut SignalFrame;
-    unsafe {
-        let mut frame = core::ptr::read(frame_ptr);
-        frame.ctx = *ctx;
-        frame.signo = signo;
-        core::ptr::write(frame_ptr, frame);
+    // The kernel runs in M-mode, which has no user translation: a store
+    // through a raw user pointer faults, and the `store/AMO access fault` it
+    // raises takes the kernel down instead of delivering the signal that
+    // asked for it. Copy the frame through the address space, field by field
+    // so no padding byte of `SignalFrame` is ever read out of kernel memory.
+    let root = proc.address_space().root_address().into_raw();
+    // SAFETY: `ctx` is a live `&mut Context` for the duration of this call and
+    // the slice covers exactly its bytes.
+    let ctx_bytes = unsafe {
+        core::slice::from_raw_parts(
+            (ctx as *const crate::arch::riscv::Context).cast::<u8>(),
+            core::mem::size_of::<crate::arch::riscv::Context>(),
+        )
+    };
+    let delivered = crate::mm::user_access::copy_to_user(
+        root,
+        frame_addr + core::mem::offset_of!(SignalFrame, ctx),
+        ctx_bytes,
+    )
+    .is_ok() && crate::mm::user_access::copy_to_user(
+        root,
+        frame_addr + core::mem::offset_of!(SignalFrame, signo),
+        &signo.to_ne_bytes(),
+    )
+    .is_ok();
+    if !delivered {
+        // The user stack will not take the frame. Leave `ctx` alone so the
+        // fault that asked for the signal remains the reported cause.
+        return false;
     }
 
     // --- 3. Redirect the trap frame into the handler. ---
