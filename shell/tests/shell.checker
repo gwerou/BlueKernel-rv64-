@@ -18,6 +18,7 @@
 // COUNT: ^second == 1
 // COUNT: ^Error: unable to open file 'cdir/b' == 1
 // COUNT: ^gamma == 2
+// COUNT: ^piped == 1
 // SEND-AFTER: user thread exiting with status 0x465041 :: echo alpha\r
 // SEND-AFTER: ^alpha :: help\r
 // SEND-AFTER: BlueOS kernel shell commands: :: echo betaX\x7f\r
@@ -28,7 +29,7 @@
 // SEND-AFTER: ^comp ok :: echo moved > cdir/a; mv cdir/a cdir/b; cat cdir/b\r
 // SEND-AFTER: ^moved :: echo first > cdir/log; echo second >> cdir/log; echo "from stdin" > cdir/g; cat cdir/log; cat < cdir/g\r
 // SEND-AFTER: ^second :: rm cdir/b; cat cdir/b\r
-// SEND-AFTER: ^Error: unable to open file 'cdir/b' :: ec\t gamma\r\x1b[A\r
+// SEND-AFTER: ^Error: unable to open file 'cdir/b' :: ec\t gamma\r\x1b[A\recho piped | cat\r
 //
 // The RV64 `shell` image is a kernel with the shell linked in as its app:
 // `rsrt_std`'s `.bk_app_array` entry becomes a thread in `init_apps`, so the
