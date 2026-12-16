@@ -137,30 +137,120 @@ fn shell_loop() {
 
 /// Run one command line; returns `false` when it asked the shell to exit.
 fn run_line(line: &str) -> bool {
-    let input = line.trim();
-    if input == "exit" {
-        return false;
-    }
-    if input.is_empty() {
-        return true;
-    }
-
-    let parts: Vec<&str> = input.split_whitespace().collect();
-    let cmd = parts[0];
-    let args = &parts[1..];
-    match COMMANDS.get(cmd) {
-        Some(info) => {
-            if let Err(e) = (info.handler)(args) {
-                println!("Error: {}", e);
-            }
+    let words = match tokenize(line) {
+        Ok(words) => words,
+        Err(error) => {
+            println!("Error: {}", error);
+            return true;
         }
-        None => println!("Unknown command: {}", cmd),
+    };
+    for command in words.split(|word| word.as_str() == ";") {
+        let Some((cmd, args)) = command.split_first() else {
+            continue;
+        };
+        if cmd.as_str() == "exit" {
+            return false;
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match COMMANDS.get(cmd.as_str()) {
+            Some(info) => {
+                if let Err(e) = (info.handler)(&args) {
+                    println!("Error: {}", e);
+                }
+            }
+            None => println!("Unknown command: {}", cmd),
+        }
     }
     true
 }
 
-/// Extend the word before the cursor to the longest prefix every command
-/// name starting with it shares, and redraw.
+/// Split a command line into words, keeping `;` as its own word so the caller
+/// can run several commands from one entry.
+///
+/// Whitespace separates words. Single quotes keep every character literal,
+/// double quotes allow `\"`, `\\`, `\$` and ``\` `` escapes, and a backslash
+/// outside quotes makes the next character literal. A `#` at the start of a
+/// word starts a comment that runs to the end of the line.
+fn tokenize(input: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    word.push(c);
+                }
+            }
+            Some(_) => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\' {
+                    match chars.next() {
+                        Some(next @ ('"' | '\\' | '$' | '`')) => word.push(next),
+                        Some(next) => {
+                            word.push('\\');
+                            word.push(next);
+                        }
+                        None => return Err("unterminated escape after '\\'".to_string()),
+                    }
+                } else {
+                    word.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_word = true;
+                }
+                '\\' => match chars.next() {
+                    Some(next) => {
+                        word.push(next);
+                        in_word = true;
+                    }
+                    None => return Err("unterminated escape after '\\'".to_string()),
+                },
+                '#' if !in_word => break,
+                ';' => {
+                    if in_word {
+                        words.push(core::mem::take(&mut word));
+                        in_word = false;
+                    }
+                    words.push(";".to_string());
+                }
+                c if c.is_whitespace() => {
+                    if in_word {
+                        words.push(core::mem::take(&mut word));
+                        in_word = false;
+                    }
+                }
+                _ => {
+                    word.push(c);
+                    in_word = true;
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err("unterminated quote".to_string());
+    }
+    if in_word {
+        words.push(word);
+    }
+    Ok(words)
+}
+
+/// Complete the word before the cursor and redraw.
+///
+/// The first word of a command is completed against the command table; a
+/// later word is completed against directory entries, so `cat /fat/la<Tab>`
+/// turns into `cat /fat/launch.elf `. A single file match gets a trailing
+/// space, a single directory match a trailing `/`, and several matches only
+/// their shared prefix.
 ///
 /// The bytes go back through [`Editor::feed`] as if they had been typed, so
 /// completion uses the same insert path as the keyboard.
@@ -171,25 +261,96 @@ fn complete(editor: &mut Editor, console: &mut Console) {
         .rposition(|&b| b == b' ')
         .map_or(0, |space| space + 1);
     let word = &editor.line()[start..cursor];
+    let before = &editor.line()[..start];
+    let command_position = match before.iter().rev().find(|&&b| b != b' ' && b != b'\t') {
+        None => true,
+        Some(&byte) => byte == b';',
+    };
+    let word_len = word.len();
+    let insertion = if command_position {
+        complete_command(word)
+    } else {
+        match core::str::from_utf8(word) {
+            Ok(word) => complete_path(word),
+            Err(_) => None,
+        }
+    };
+    let Some((candidate, suffix)) = insertion else {
+        return;
+    };
+    for &byte in &candidate.as_bytes()[word_len..] {
+        editor.feed(byte);
+    }
+    for &byte in suffix.as_bytes() {
+        editor.feed(byte);
+    }
+    editor.render(console);
+}
 
+/// The longest common prefix of every command whose name starts with `word`,
+/// plus a trailing space when exactly one command matched.
+fn complete_command(word: &[u8]) -> Option<(String, String)> {
     let mut shared: Option<&str> = None;
+    let mut matches = 0usize;
     for (name, _) in COMMANDS.entries() {
         let name: &str = name;
         if !name.as_bytes().starts_with(word) {
             continue;
         }
+        matches += 1;
         shared = match shared {
             None => Some(name),
             Some(prefix) => Some(common_prefix(prefix, name)),
         };
     }
+    let candidate = shared?;
+    let suffix = if matches == 1 {
+        " ".to_string()
+    } else {
+        String::new()
+    };
+    Some((candidate.to_string(), suffix))
+}
 
-    let word_len = word.len();
-    let Some(candidate) = shared else { return };
-    for &byte in &candidate.as_bytes()[word_len..] {
-        editor.feed(byte);
+/// Complete a path word against the entries of its parent directory.
+///
+/// Returns the full replacement for the word and a trailing separator when
+/// exactly one entry matched: `/` for a directory, a space for a file.
+fn complete_path(word: &str) -> Option<(String, String)> {
+    let (dir_part, base) = match word.rfind('/') {
+        Some(slash) => (&word[..=slash], &word[slash + 1..]),
+        None => ("", word),
+    };
+    let dir = if dir_part.is_empty() { "." } else { dir_part };
+    let show_hidden = base.starts_with('.');
+    let mut shared: Option<String> = None;
+    let mut matches = 0usize;
+    let mut only_is_dir = false;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        if !name.starts_with(base) {
+            continue;
+        }
+        matches += 1;
+        only_is_dir = entry.path().is_dir();
+        shared = Some(match shared {
+            None => name.into_owned(),
+            Some(prefix) => common_prefix(&prefix, &name).to_string(),
+        });
     }
-    editor.render(console);
+    let candidate = shared?;
+    let suffix = if matches == 1 && only_is_dir {
+        "/".to_string()
+    } else if matches == 1 {
+        " ".to_string()
+    } else {
+        String::new()
+    };
+    Some((format!("{}{}", dir_part, candidate), suffix))
 }
 
 /// The longest common prefix of `a` and `b`.
