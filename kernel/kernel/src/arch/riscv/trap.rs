@@ -512,6 +512,18 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                 mscratch,
                 satp,
             );
+            // The faulting instruction, plus the stack the interrupted code was
+            // running on: in M-mode nothing translates, so `ctx.mepc` is the
+            // physical address of the instruction that faulted, and the frame
+            // size added back to `ctx` is the `sp` it was executed with. Both
+            // are needed to tell a bad base register from a bad stack.
+            let faulting = unsafe { core::ptr::read_volatile(ctx.mepc as *const u32) };
+            crate::kearly_println!(
+                "[C#{}] faulting insn=0x{:08x} interrupted sp=0x{:x}",
+                super::current_cpu_id(),
+                faulting,
+                ctx as *const _ as usize + core::mem::size_of::<Context>(),
+            );
             crate::kearly_println!(
                 "[C#{}:0x{:x}] fatal trap: {} (mcause 0x{:x}, mtval 0x{:x}) at pc=0x{:x}, MPP={:x}",
                 super::current_cpu_id(),
