@@ -62,6 +62,7 @@ pub mod sys_mmap;
 pub mod syscall;
 pub mod time;
 pub mod tls;
+pub mod tty;
 pub mod types;
 pub mod unistd;
 
