@@ -181,6 +181,14 @@ pub fn creat(path: *const c_char, mode: libc::mode_t) -> c_int {
 }
 
 /// Close a file descriptor
+pub fn dup2(oldfd: i32, newfd: i32) -> i32 {
+    current_fd!(mut fd_manager, err: -libc::EBADF);
+    match fd_manager.dup2(oldfd, newfd) {
+        Ok(fd) => fd,
+        Err(e) => e.to_errno(),
+    }
+}
+
 pub fn close(fd: i32) -> i32 {
     let file_ops = {
         current_fd!(mut fd_manager, err: -libc::EBADF);
@@ -191,6 +199,12 @@ pub fn close(fd: i32) -> i32 {
         fd_manager.free_fd(fd).ignore_result();
         entry
     };
+
+    // A duplicated descriptor shares the same open file description. Only
+    // the last reference actually closes the underlying inode/device.
+    if Arc::strong_count(&file_ops) > 1 {
+        return 0;
+    }
 
     match file_ops.close() {
         Ok(_) => 0,

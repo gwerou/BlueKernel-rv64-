@@ -64,6 +64,9 @@ mod vfs_syscalls {
     pub fn close(_fd: i32) -> i32 {
         -libc::ENOTSUP
     }
+    pub fn dup2(_oldfd: i32, _newfd: i32) -> i32 {
+        -libc::ENOTSUP
+    }
     pub fn open(_path: *const c_char, _flags: c_int, _mode: mode_t) -> i32 {
         -libc::ENOTSUP
     }
@@ -591,6 +594,11 @@ define_syscall_handler!(open(path: *const c_char, flags: c_int, mode: mode_t) ->
 define_syscall_handler!(
     close(fd: c_int) -> c_int {
         vfs_syscalls::close(fd)
+    }
+);
+define_syscall_handler!(
+    dup2(oldfd: c_int, newfd: c_int) -> c_int {
+        vfs_syscalls::dup2(oldfd, newfd)
     }
 );
 define_syscall_handler!(
@@ -1496,6 +1504,7 @@ syscall_table! {
     (ReallocMem, realloc_mem),
     (Write, write),
     (Close, close),
+    (Dup2, dup2),
     (Read, read),
     (Open, open),
     (Lseek, lseek),

@@ -106,11 +106,42 @@ impl FdManager {
             self.fds.resize(new_fd + 1, None);
         }
 
-        // do dup
-        let file2 = file.dup(close_on_exec)?;
+        // `F_DUPFD` (without `FD_CLOEXEC`) shares the open file description with
+        // the original descriptor, like POSIX `dup`. Keep the old per-`File`
+        // copy only when the new descriptor needs its own `FD_CLOEXEC` flag.
+        let file2 = if close_on_exec { file.dup(true)? } else { file };
         self.fds[new_fd] = Some(file2);
         self.update_next_fd(new_fd);
         Ok(new_fd as c_int)
+    }
+
+    /// Make `newfd` refer to the same open file as `oldfd` (POSIX `dup2`).
+    ///
+    /// Unlike `F_DUPFD`, this names the target slot: it is closed first if it
+    /// was open, and `oldfd == newfd` is a no-op that still validates `oldfd`.
+    pub fn dup2(&mut self, oldfd: c_int, newfd: c_int) -> Result<c_int, Error> {
+        if oldfd < 0 || newfd < 0 || (newfd as usize) >= MAX_FD {
+            return Err(code::EBADF);
+        }
+        let Some(file) = self.get_file_ops(oldfd) else {
+            return Err(code::EBADF);
+        };
+        if oldfd == newfd {
+            return Ok(newfd);
+        }
+        let duplicate: Arc<dyn FileOps> = file;
+        if newfd as usize >= self.fds.len() {
+            self.fds.resize(newfd as usize + 1, None);
+        }
+        if let Some(replaced) = self.fds[newfd as usize].take()
+            && Arc::strong_count(&replaced) == 1
+            && replaced.close().is_err()
+        {
+            warn!("[fd] dup2: closing fd {} failed", newfd);
+        }
+        self.fds[newfd as usize] = Some(duplicate);
+        self.update_next_fd(newfd as usize);
+        Ok(newfd)
     }
 
     /// Free file descriptor

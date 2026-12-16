@@ -88,6 +88,12 @@ pub extern "C" fn dup(fildes: c_int) -> c_int {
     Sys::dup(fildes).syscall_failed()
 }
 
+/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/dup2.html>.
+#[unsafe(no_mangle)]
+pub extern "C" fn dup2(oldfd: c_int, newfd: c_int) -> c_int {
+    Sys::dup2(oldfd, newfd).syscall_failed()
+}
+
 /// See https://pubs.opengroup.org/onlinepubs/9799919799/functions/stat.html
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn stat(file: *const c_char, buf: *mut c_char) -> c_int {

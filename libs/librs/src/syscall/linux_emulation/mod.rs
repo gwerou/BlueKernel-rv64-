@@ -124,6 +124,9 @@ impl Syscall for Sys {
     fn dup(fildes: c_int) -> Result<c_int> {
         to_result(unsafe { bk_syscall!(SYS_DUP, fildes) }).map(|f| f as c_int)
     }
+    fn dup2(oldfd: c_int, newfd: c_int) -> Result<c_int> {
+        Err(Errno(libc::ENOSYS))
+    }
 
     unsafe fn uname(utsname: *mut utsname) -> Result<()> {
         to_result(bk_syscall!(SYS_UNAME, utsname, 0)).map(|_| ())

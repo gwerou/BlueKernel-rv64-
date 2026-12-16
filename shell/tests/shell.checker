@@ -12,7 +12,10 @@
 // COUNT: ^hi; there == 1
 // COUNT: ^made == 1
 // COUNT: ^comp ok == 1
+// COUNT: ^from stdin == 1
 // COUNT: ^moved == 1
+// COUNT: ^first == 1
+// COUNT: ^second == 1
 // COUNT: ^Error: unable to open file 'cdir/b' == 1
 // COUNT: ^gamma == 2
 // SEND-AFTER: user thread exiting with status 0x465041 :: echo alpha\r
@@ -23,9 +26,9 @@
 // SEND-AFTER: ^hi; there :: mkdir cdir; echo "comp ok" > cdir/f; echo made\r
 // SEND-AFTER: ^made :: cat cd\tf\r
 // SEND-AFTER: ^comp ok :: echo moved > cdir/a; mv cdir/a cdir/b; cat cdir/b\r
-// SEND-AFTER: ^moved :: rm cdir/b; cat cdir/b\r
-// SEND-AFTER: ^Error: unable to open file 'cdir/b' :: ec\t gamma\r
-// SEND-AFTER: ^gamma :: \x1b[A\r
+// SEND-AFTER: ^moved :: echo first > cdir/log; echo second >> cdir/log; echo "from stdin" > cdir/g; cat cdir/log; cat < cdir/g\r
+// SEND-AFTER: ^second :: rm cdir/b; cat cdir/b\r
+// SEND-AFTER: ^Error: unable to open file 'cdir/b' :: ec\t gamma\r\x1b[A\r
 //
 // The RV64 `shell` image is a kernel with the shell linked in as its app:
 // `rsrt_std`'s `.bk_app_array` entry becomes a thread in `init_apps`, so the
@@ -40,6 +43,7 @@
 // editor can produce that line); `ec` + TAB must complete the command name;
 // `;` runs two commands from one line; a quoted argument keeps its space and
 // its `;`; `cat cd` + TAB completes the path to the `cdir/` directory it just
-// created; `mv` moves a file and `cat` reads it at the new name; after `rm` the
-// same path fails to open; and the up-arrow must recall the previous command
-// so `gamma` prints a second time.
+// created; `mv` moves a file and `cat` reads it at the new name; `>` creates a
+// file with the redirected output, `>>` appends to it, and `<` feeds a file to
+// `cat` on stdin; after `rm` the old path fails to open; and the up-arrow must
+// recall the previous command so `gamma` prints a second time.

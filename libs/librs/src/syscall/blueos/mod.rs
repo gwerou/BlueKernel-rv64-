@@ -19,10 +19,10 @@ use crate::{
     mqueue::mq_attr,
 };
 use blueos_header::syscalls::NR::{
-    Accept, Bind, Chdir, ClockGetTime, ClockNanoSleep, Close, Connect, FStat, Fcntl, FreeAddrinfo,
-    Ftruncate, GetAddrinfo, GetDents, Getcwd, Getsockopt, Ioctl, Link, Listen, Lseek, Mkdir, Open,
-    Read, Recv, Recvfrom, Recvmsg, Rename, Rmdir, Send, Sendmsg, Sendto, Setsockopt, Shutdown,
-    Socket, Statfs, Unlink, Write,
+    Accept, Bind, Chdir, ClockGetTime, ClockNanoSleep, Close, Connect, Dup2, FStat, Fcntl,
+    FreeAddrinfo, Ftruncate, GetAddrinfo, GetDents, Getcwd, Getsockopt, Ioctl, Link, Listen, Lseek,
+    Mkdir, Open, Read, Recv, Recvfrom, Recvmsg, Rename, Rmdir, Send, Sendmsg, Sendto, Setsockopt,
+    Shutdown, Socket, Statfs, Unlink, Write,
 };
 use blueos_scal::bk_syscall;
 use libc::{
@@ -148,9 +148,12 @@ impl Syscall for Sys {
     fn ftruncate(_fildes: c_int, _length: off_t) -> Result<()> {
         to_result(bk_syscall!(Ftruncate, _fildes, _length) as usize).map(|_| ())
     }
-    fn dup(_fildes: c_int) -> Result<c_int> {
-        // blueos is not valid for this syscall now
-        Err(Errno(-1))
+    fn dup(fildes: c_int) -> Result<c_int> {
+        to_result(bk_syscall!(Fcntl, fildes, libc::F_DUPFD as c_int, 0usize) as usize)
+            .map(|fd| fd as c_int)
+    }
+    fn dup2(oldfd: c_int, newfd: c_int) -> Result<c_int> {
+        to_result(bk_syscall!(Dup2, oldfd, newfd) as usize).map(|fd| fd as c_int)
     }
     unsafe fn uname(_utsname: *mut utsname) -> Result<()> {
         // blueos is not valid for this syscall now

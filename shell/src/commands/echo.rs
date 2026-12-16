@@ -12,23 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{fs::File, io::Write};
-
 pub fn command(args: &[&str]) -> Result<(), String> {
-    if let Some(pos) = args.iter().position(|&x| x == ">") {
-        if pos + 1 >= args.len() {
-            return Err("Missing filename after '>'".to_string());
-        }
-        let content = &args[..pos];
-        let filename = args[pos + 1];
-        let mut file =
-            File::create(filename).map_err(|e| format!("Failed to create file: {}", e))?;
-
-        writeln!(file, "{}", content.join(" "))
-            .map_err(|e| format!("Failed to write to file: {}", e))?;
-    } else {
-        println!("{}", args.join(" "));
-    }
-
+    println!("{}", args.join(" "));
     Ok(())
 }

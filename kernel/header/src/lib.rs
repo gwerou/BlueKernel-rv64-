@@ -104,6 +104,7 @@ pub mod syscalls {
         GetPid,
         GetPpid,
         Wait4,
+        Dup2,
         LastNR,
     }
 }
