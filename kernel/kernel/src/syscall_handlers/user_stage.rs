@@ -1,0 +1,698 @@
+// Copyright (c) 2026 vivo Mobile Communication Co., Ltd.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//       http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! User-memory staging for the native syscall table on RV64.
+//!
+//! The native handlers were written for kernel threads: their `*const`/`*mut`
+//! arguments are dereferenced directly, which is correct when the caller and
+//! the kernel share one address space. RV64 runs the kernel in M-mode, where
+//! `satp` does not apply to a kernel load or store, so the same dereference
+//! from a syscall made by a U-mode thread touches untranslated physical memory
+//! and faults. Every native handler whose argument is a **user** pointer
+//! therefore has to copy through the page walk ([`crate::mm::user_access`])
+//! and hand the VFS or the allocator a kernel buffer.
+//!
+//! [`dispatch`] runs in front of the regular table. A [`ThreadKind::User`]
+//! caller is answered here for the calls that stage, and declined with `None`
+//! for every other number, which then takes the regular handler unchanged.
+//! Kernel threads (including the kernel-app builds of the shell) never enter
+//! the staged arm, so their fast path is untouched.
+//!
+//! The user heap lives in the caller's own address space as well. `AllocMem`
+//! cannot hand out a kernel allocator block: U-mode cannot name that address.
+//! It reserves an anonymous VMA instead, which the user store-fault path and
+//! this file both back with zeroed frames on demand.
+
+use super::{vfs_syscalls, Context, Stat, StatFs};
+use crate::{
+    arch::riscv::mmu::{self, Perms},
+    error,
+    mm::{
+        address_space::AddressSpace, kernel_phys_to_virt, user_access, MemFlags, PhysicalAddress,
+    },
+    scheduler,
+    sync::atomic_wait as futex,
+    thread::ThreadKind,
+    time::Tick,
+};
+use alloc::sync::Arc;
+use blueos_header::syscalls::NR;
+use core::{alloc::Layout, mem::size_of, sync::atomic::AtomicUsize};
+use libc::{c_char, c_int, c_long, c_ulong, c_void, mode_t, size_t, timespec};
+
+/// Page granularity: the unit `AddressSpace` lays mappings down in.
+const PAGE: usize = 4096;
+/// Bytes of user memory staged per transfer for buffer syscalls.
+const STAGE: usize = 256;
+/// Longest path a staged string syscall accepts, terminator included.
+const PATH_MAX: usize = 256;
+/// How many times a user-heap placement retries after losing its hole to a
+/// sibling thread between the scan and the reservation.
+const PLACE_ATTEMPTS: usize = 8;
+/// A user-heap VMA: readable and writable from U-mode, backed on first touch.
+fn heap_flags() -> MemFlags {
+    MemFlags::READ | MemFlags::WRITE | MemFlags::ANONYMOUS
+}
+
+/// Answer `ctx` for a user thread, or return `None` to run the table's own
+/// handler.
+pub(super) fn dispatch(ctx: &Context) -> Option<usize> {
+    if scheduler::current_thread_ref().kind() != ThreadKind::User {
+        return None;
+    }
+    let a = &ctx.args;
+    let nr = ctx.nr;
+    let ret: c_long = match nr {
+        n if n == NR::AllocMem as usize => heap_alloc(a[0], a[1], a[2]),
+        n if n == NR::FreeMem as usize => heap_free(a[0]),
+        n if n == NR::ReallocMem as usize => heap_realloc(a[0], a[1], a[2], a[3]),
+        n if n == NR::Write as usize => {
+            let root = current_root()?;
+            do_write(root, a[0] as c_int, a[1], a[2])
+        }
+        n if n == NR::Read as usize => {
+            let root = current_root()?;
+            do_read(root, a[0] as c_int, a[1], a[2] as size_t)
+        }
+        n if n == NR::Open as usize => {
+            let root = current_root()?;
+            do_open(root, a[0], a[1] as c_int, a[2] as mode_t)
+        }
+        n if n == NR::Stat as usize => {
+            let root = current_root()?;
+            do_stat(root, a[0], a[1])
+        }
+        n if n == NR::FStat as usize => {
+            let root = current_root()?;
+            do_fstat(root, a[0] as c_int, a[1])
+        }
+        n if n == NR::Statfs as usize => {
+            let root = current_root()?;
+            do_statfs(root, a[0], a[1])
+        }
+        n if n == NR::FStatfs as usize => {
+            let root = current_root()?;
+            do_fstatfs(root, a[0] as c_int, a[1])
+        }
+        n if n == NR::Mkdir as usize => {
+            let root = current_root()?;
+            do_mkdir(root, a[0], a[1] as mode_t)
+        }
+        n if n == NR::Rmdir as usize => {
+            let root = current_root()?;
+            do_path_call(root, a[0], vfs_syscalls::rmdir)
+        }
+        n if n == NR::Unlink as usize => {
+            let root = current_root()?;
+            do_path_call(root, a[0], vfs_syscalls::unlink)
+        }
+        n if n == NR::Chdir as usize => {
+            let root = current_root()?;
+            do_path_call(root, a[0], vfs_syscalls::chdir)
+        }
+        n if n == NR::Umount as usize => {
+            let root = current_root()?;
+            do_path_call(root, a[0], vfs_syscalls::umount)
+        }
+        n if n == NR::Link as usize => {
+            let root = current_root()?;
+            do_pair(root, a[0], a[1], vfs_syscalls::link)
+        }
+        n if n == NR::Rename as usize => {
+            let root = current_root()?;
+            do_pair(root, a[0], a[1], vfs_syscalls::rename)
+        }
+        n if n == NR::Mount as usize => {
+            let root = current_root()?;
+            do_mount(root, a[0], a[1], a[2], a[3] as c_ulong)
+        }
+        n if n == NR::GetDents as usize => {
+            let root = current_root()?;
+            do_getdents(root, a[0] as c_int, a[1], a[2])
+        }
+        n if n == NR::Getcwd as usize => {
+            let root = current_root()?;
+            do_getcwd(root, a[0], a[1] as size_t)
+        }
+        n if n == NR::Ioctl as usize => {
+            let root = current_root()?;
+            do_ioctl(root, a[0] as c_int, a[1] as c_ulong, a[2])
+        }
+        n if n == NR::AtomicWait as usize => {
+            let root = current_root()?;
+            do_atomic_wait(root, a[0], a[1], a[2])
+        }
+        n if n == NR::AtomicWake as usize => {
+            let root = current_root()?;
+            do_atomic_wake(root, a[0], a[1])
+        }
+        // `CreateThread` takes a `SpawnArgs` whose hooks the kernel calls as
+        // function pointers; those would have to run in U-mode through a
+        // user-side trampoline this kernel does not have yet. Refuse cleanly
+        // rather than dereferencing the user pointer the native handler
+        // expects to be kernel memory.
+        n if n == NR::CreateThread as usize => -(libc::ENOSYS as c_long),
+        _ => return None,
+    };
+    Some(ret as usize)
+}
+
+/// Root table of the calling thread's process. `None` means the caller is not
+/// attached to an address space after all, and the regular table should run.
+fn current_root() -> Option<usize> {
+    user_access::current_root().ok()
+}
+
+/// The calling thread's address space together with its root table.
+fn current_space() -> Option<(Arc<AddressSpace>, usize)> {
+    let process = scheduler::current_thread_ref().process()?;
+    let space = process.address_space().clone();
+    let root = space.root_address().into_raw();
+    Some((space, root))
+}
+
+fn neg(e: error::Error) -> c_long {
+    e.to_errno() as c_long
+}
+
+/// Round a byte count up to whole pages; a zero-byte request still gets one.
+fn page_round(len: usize) -> Option<usize> {
+    len.max(1)
+        .checked_add(PAGE - 1)
+        .map(|n| n & !(PAGE - 1))
+}
+
+// ---------------------------------------------------------------- user heap
+
+/// Reserve an anonymous user VMA of `size` bytes aligned to `align` and return
+/// its base VA.
+///
+/// Placement scans for a hole and then reserves it under a separate lock
+/// acquisition, so a sibling thread can take the hole in between; `EEXIST` on
+/// an automatic placement therefore means "look again".
+fn reserve_block(space: &AddressSpace, size: usize, align: usize) -> Result<usize, c_long> {
+    let len = page_round(size).ok_or(-(libc::ENOMEM as c_long))?;
+    // A power-of-two `align` below the page size is satisfied by any page, and
+    // `find_free_range` wants an aligned multiple of the page size.
+    let align = align.max(PAGE);
+    for _ in 0..PLACE_ATTEMPTS {
+        let Some(start) = space.find_free_range(len, align) else {
+            return Err(-(libc::ENOMEM as c_long));
+        };
+        let Some(end) = start.checked_add(len) else {
+            return Err(-(libc::ENOMEM as c_long));
+        };
+        match space.reserve(start, end, heap_flags()) {
+            Ok(_) => return Ok(start),
+            Err(e) if e == error::code::EEXIST => continue,
+            Err(e) => return Err(neg(e)),
+        }
+    }
+    Err(-(libc::ENOMEM as c_long))
+}
+
+/// `AllocMem`: reserve pages of the caller's own address space, so the pointer
+/// written back is one U-mode can name. The pages are absent until first
+/// touch; `demand_zero_page` backs each with a zeroed frame then.
+fn heap_alloc(out: usize, size: usize, align: usize) -> c_long {
+    if out == 0 || out & (size_of::<usize>() - 1) != 0 {
+        return -1;
+    }
+    if Layout::from_size_align(size, align).is_err() {
+        return -1;
+    }
+    let Some((space, root)) = current_space() else {
+        return -1;
+    };
+    let start = match reserve_block(&space, size, align) {
+        Ok(start) => start,
+        Err(e) => return e,
+    };
+    if let Err(e) = user_access::copy_to_user(root, out, &start.to_ne_bytes()) {
+        // Nothing was handed out yet: take the reservation back.
+        let _ = space.release_range(start, page_round(size).unwrap_or(PAGE));
+        return neg(e);
+    }
+    0
+}
+
+/// `FreeMem`: drop the VMA the pointer names, returning its frames to the
+/// buddy pool. Only the base of a block is accepted, as for the kernel
+/// allocator.
+fn heap_free(ptr: usize) -> c_long {
+    if ptr == 0 {
+        return 0;
+    }
+    let Some((space, _)) = current_space() else {
+        return -1;
+    };
+    let Some(vma) = space.find_containing(ptr) else {
+        return -1;
+    };
+    if vma.start() != ptr {
+        return -1;
+    }
+    match space.release_range(vma.start(), vma.len()) {
+        Ok(()) => 0,
+        Err(e) => neg(e),
+    }
+}
+
+/// `ReallocMem`. The old block's VMA carries its page-rounded length, so the
+/// usable prefix is known without a size argument: reserve a new block, copy
+/// the prefix, release the old one. `size == 0` frees the old block and hands
+/// back NULL, as `realloc` specifies; a NULL `old` allocates.
+fn heap_realloc(out: usize, old: usize, size: usize, align: usize) -> c_long {
+    if out == 0 || out & (size_of::<usize>() - 1) != 0 {
+        return -1;
+    }
+    if Layout::from_size_align(size, align).is_err() {
+        return -1;
+    }
+    if old == 0 {
+        return heap_alloc(out, size, align);
+    }
+    let Some((space, root)) = current_space() else {
+        return -1;
+    };
+    let Some(vma) = space.find_containing(old) else {
+        return -1;
+    };
+    if vma.start() != old {
+        return -1;
+    }
+    if size == 0 {
+        if let Err(e) = space.release_range(vma.start(), vma.len()) {
+            return neg(e);
+        }
+        return match user_access::copy_to_user(root, out, &0usize.to_ne_bytes()) {
+            Ok(()) => 0,
+            Err(e) => neg(e),
+        };
+    }
+    let old_len = vma.len();
+    let copy_len = old_len.min(size);
+    // Allocate first: a failed reservation must leave `old` untouched.
+    let new = match reserve_block(&space, size, align) {
+        Ok(start) => start,
+        Err(e) => return e,
+    };
+    let new_len = page_round(size).unwrap_or(PAGE);
+    if let Err(e) = copy_user_bytes(&space, root, old, new, copy_len) {
+        let _ = space.release_range(new, new_len);
+        return neg(e);
+    }
+    if let Err(e) = space.release_range(vma.start(), old_len) {
+        let _ = space.release_range(new, new_len);
+        return neg(e);
+    }
+    if let Err(e) = user_access::copy_to_user(root, out, &new.to_ne_bytes()) {
+        let _ = space.release_range(new, new_len);
+        return neg(e);
+    }
+    0
+}
+
+/// Copy `len` bytes between two user ranges of one address space.
+///
+/// `copy_from_user`/`copy_to_user` require a present leaf; the new block's
+/// pages are absent until touched, and the old block's pages may be absent too
+/// when the caller only wrote the first few bytes it grew past. Both ends are
+/// therefore faulted in through [`AddressSpace::demand_page`] first — the same
+/// path a U-mode touch takes.
+fn copy_user_bytes(
+    space: &AddressSpace,
+    root: usize,
+    src: usize,
+    dst: usize,
+    len: usize,
+) -> Result<(), error::Error> {
+    fault_in(space, root, src, len)?;
+    fault_in(space, root, dst, len)?;
+    let mut stage = [0u8; STAGE];
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(STAGE);
+        user_access::copy_from_user(root, &mut stage[..n], src + done)?;
+        user_access::copy_to_user(root, dst + done, &stage[..n])?;
+        done += n;
+    }
+    Ok(())
+}
+
+/// Bring every page of `[va, va + len)` into the page table: an absent page
+/// inside an anonymous VMA is backed with a zeroed frame, any other absent
+/// page is a bad pointer.
+fn fault_in(
+    space: &AddressSpace,
+    root: usize,
+    va: usize,
+    len: usize,
+) -> Result<(), error::Error> {
+    let end = va.checked_add(len).ok_or(error::code::EFAULT)?;
+    let mut page = va & !(PAGE - 1);
+    while page < end {
+        // SAFETY: `root` is the live root table of the caller's own process.
+        if unsafe { mmu::translate(root, page) }.is_none() {
+            let Some(vma) = space.find_containing(page) else {
+                return Err(error::code::EFAULT);
+            };
+            if !vma.flags().contains(MemFlags::ANONYMOUS) || !space.demand_page(page, vma) {
+                return Err(error::code::EFAULT);
+            }
+        }
+        page += PAGE;
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------ path staging
+
+/// Copy a NUL-terminated user string into `buf` and return it as a C string.
+fn stage_path(
+    root: usize,
+    ptr: usize,
+    buf: &mut [u8; PATH_MAX],
+) -> Result<*const c_char, error::Error> {
+    let len = user_access::copy_string_from_user(root, buf, ptr)?;
+    buf[len] = 0;
+    Ok(buf.as_ptr() as *const c_char)
+}
+
+/// A syscall with one path argument and no output.
+fn do_path_call(root: usize, path: usize, call: fn(*const c_char) -> c_int) -> c_long {
+    let mut buf = [0u8; PATH_MAX];
+    let path = match stage_path(root, path, &mut buf) {
+        Ok(p) => p,
+        Err(e) => return neg(e),
+    };
+    call(path) as c_long
+}
+
+/// A syscall with two path arguments.
+fn do_pair(
+    root: usize,
+    oldpath: usize,
+    newpath: usize,
+    call: fn(*const c_char, *const c_char) -> c_int,
+) -> c_long {
+    let mut old_buf = [0u8; PATH_MAX];
+    let mut new_buf = [0u8; PATH_MAX];
+    let old = match stage_path(root, oldpath, &mut old_buf) {
+        Ok(p) => p,
+        Err(e) => return neg(e),
+    };
+    let new = match stage_path(root, newpath, &mut new_buf) {
+        Ok(p) => p,
+        Err(e) => return neg(e),
+    };
+    call(old, new) as c_long
+}
+
+fn do_open(root: usize, path: usize, flags: c_int, mode: mode_t) -> c_long {
+    let mut buf = [0u8; PATH_MAX];
+    let path = match stage_path(root, path, &mut buf) {
+        Ok(p) => p,
+        Err(e) => return neg(e),
+    };
+    vfs_syscalls::open(path, flags, mode) as c_long
+}
+
+fn do_mkdir(root: usize, path: usize, mode: mode_t) -> c_long {
+    let mut buf = [0u8; PATH_MAX];
+    let path = match stage_path(root, path, &mut buf) {
+        Ok(p) => p,
+        Err(e) => return neg(e),
+    };
+    vfs_syscalls::mkdir(path, mode) as c_long
+}
+
+/// `mount` carries three paths; its `_data` argument is ignored by the VFS and
+/// is never staged.
+fn do_mount(
+    root: usize,
+    source: usize,
+    target: usize,
+    fstype: usize,
+    flags: c_ulong,
+) -> c_long {
+    let mut source_buf = [0u8; PATH_MAX];
+    let mut target_buf = [0u8; PATH_MAX];
+    let mut fstype_buf = [0u8; PATH_MAX];
+    let source = match stage_path(root, source, &mut source_buf) {
+        Ok(p) => p,
+        Err(e) => return neg(e),
+    };
+    let target = match stage_path(root, target, &mut target_buf) {
+        Ok(p) => p,
+        Err(e) => return neg(e),
+    };
+    let fstype = match stage_path(root, fstype, &mut fstype_buf) {
+        Ok(p) => p,
+        Err(e) => return neg(e),
+    };
+    vfs_syscalls::mount(source, target, fstype, flags, core::ptr::null()) as c_long
+}
+
+// ---------------------------------------------------------- buffer staging
+
+/// `write`: stage into a kernel buffer in `STAGE`-sized pieces. A short write
+/// is returned as is, so the caller's `write_all` loop owns the remainder.
+fn do_write(root: usize, fd: c_int, buf: usize, size: usize) -> c_long {
+    if size == 0 {
+        return 0;
+    }
+    let count = size.min(STAGE);
+    let mut stage = [0u8; STAGE];
+    if let Err(e) = user_access::copy_from_user(root, &mut stage[..count], buf) {
+        return neg(e);
+    }
+    vfs_syscalls::write(fd, stage.as_ptr(), count) as c_long
+}
+
+/// `read`: read into a kernel buffer, then copy out what the VFS produced.
+fn do_read(root: usize, fd: c_int, buf: usize, size: size_t) -> c_long {
+    if size == 0 {
+        return 0;
+    }
+    let count = size.min(STAGE);
+    let mut stage = [0u8; STAGE];
+    let got = vfs_syscalls::read(fd, stage.as_mut_ptr(), count) as c_long;
+    if got <= 0 {
+        return got;
+    }
+    let got = (got as usize).min(count);
+    if let Err(e) = user_access::copy_to_user(root, buf, &stage[..got]) {
+        return neg(e);
+    }
+    got as c_long
+}
+
+fn do_getdents(root: usize, fd: c_int, buf: usize, size: usize) -> c_long {
+    let count = size.min(STAGE);
+    if count == 0 {
+        return 0;
+    }
+    let mut stage = [0u8; STAGE];
+    let ret = vfs_syscalls::getdents(fd, stage.as_mut_ptr(), count) as c_long;
+    if ret <= 0 {
+        return ret;
+    }
+    let written = (ret as usize).min(count);
+    if let Err(e) = user_access::copy_to_user(root, buf, &stage[..written]) {
+        return neg(e);
+    }
+    ret
+}
+
+/// `getcwd`: the VFS writes the path and its terminator into a kernel buffer.
+fn do_getcwd(root: usize, buf: usize, size: size_t) -> c_long {
+    if buf == 0 || size == 0 {
+        return -(libc::EINVAL as c_long);
+    }
+    let cap = size.min(PATH_MAX);
+    let mut stage = [0u8; PATH_MAX];
+    let ret = vfs_syscalls::getcwd(stage.as_mut_ptr() as *mut c_char, cap) as c_long;
+    if ret < 0 {
+        return ret;
+    }
+    // `getcwd` returns the path length without the terminator and writes the
+    // terminator itself.
+    let len = (ret as usize).min(cap - 1) + 1;
+    if let Err(e) = user_access::copy_to_user(root, buf, &stage[..len]) {
+        return neg(e);
+    }
+    ret
+}
+
+/// Fill a kernel-side `T`, then copy what the call wrote to the caller.
+///
+/// `T` is one of the plain C result structs (`Stat`, `Statfs`); zeroed bytes
+/// are a valid starting value, and a failed call leaves the caller's buffer
+/// untouched, as the native handler did.
+fn out_struct<T>(root: usize, out: usize, call: impl FnOnce(*mut T) -> c_int) -> c_long {
+    let mut stage = core::mem::MaybeUninit::<T>::zeroed();
+    let ret = call(stage.as_mut_ptr());
+    if ret != 0 {
+        return ret as c_long;
+    }
+    // SAFETY: the call succeeded, so it initialized the whole `T`; `T` holds
+    // no pointers and no padding invariants.
+    let bytes = unsafe { core::slice::from_raw_parts(stage.as_ptr() as *const u8, size_of::<T>()) };
+    match user_access::copy_to_user(root, out, bytes) {
+        Ok(()) => 0,
+        Err(e) => neg(e),
+    }
+}
+
+fn do_stat(root: usize, path: usize, out: usize) -> c_long {
+    let mut buf = [0u8; PATH_MAX];
+    let path = match stage_path(root, path, &mut buf) {
+        Ok(p) => p,
+        Err(e) => return neg(e),
+    };
+    out_struct::<Stat>(root, out, |b| vfs_syscalls::stat(path, b))
+}
+
+fn do_fstat(root: usize, fd: c_int, out: usize) -> c_long {
+    out_struct::<Stat>(root, out, |b| vfs_syscalls::fstat(fd, b))
+}
+
+fn do_statfs(root: usize, path: usize, out: usize) -> c_long {
+    let mut buf = [0u8; PATH_MAX];
+    let path = match stage_path(root, path, &mut buf) {
+        Ok(p) => p,
+        Err(e) => return neg(e),
+    };
+    out_struct::<StatFs>(root, out, |b| vfs_syscalls::statfs(path, b))
+}
+
+fn do_fstatfs(root: usize, fd: c_int, out: usize) -> c_long {
+    out_struct::<StatFs>(root, out, |b| vfs_syscalls::fstatfs(fd, b))
+}
+
+/// `ioctl`: only the termios requests take a struct, so only they are staged;
+/// every other request is forwarded with the argument untouched, as the Linux
+/// ABI entry does.
+fn do_ioctl(root: usize, fd: c_int, request: c_ulong, arg: usize) -> c_long {
+    use crate::devices::tty::termios::Termios;
+
+    /// Get the current terminal settings into the argument.
+    const TCGETS: u32 = 0x5401;
+    /// Set the terminal settings from the argument.
+    const TCSETS: u32 = 0x5402;
+    /// As [`TCSETS`], after the output queue drains.
+    const TCSETSW: u32 = 0x5403;
+    /// As [`TCSETSW`], also discarding queued input.
+    const TCSETSF: u32 = 0x5404;
+    /// Words in the stage buffer: `Termios` is 36 bytes, rounded to keep the
+    /// struct's four-byte alignment.
+    const STAGE_WORDS: usize = 10;
+
+    let cmd = request as u32;
+    if !matches!(cmd, TCGETS | TCSETS | TCSETSW | TCSETSF) {
+        return vfs_syscalls::ioctl(fd, request, arg as *mut c_void) as c_long;
+    }
+    if arg == 0 {
+        return -(libc::EINVAL as c_long);
+    }
+    let mut stage = [0u32; STAGE_WORDS];
+    // SAFETY: the word array is valid for writes of its own size, and the
+    // driver only ever sees `size_of::<Termios>()` bytes of it.
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(stage.as_mut_ptr() as *mut u8, size_of::<Termios>())
+    };
+    if cmd != TCGETS
+        && let Err(e) = user_access::copy_from_user(root, bytes, arg)
+    {
+        return neg(e);
+    }
+    let ret = vfs_syscalls::ioctl(fd, request, stage.as_mut_ptr().cast()) as c_long;
+    if ret != 0 {
+        return ret;
+    }
+    if cmd == TCGETS
+        && let Err(e) = user_access::copy_to_user(root, arg, bytes)
+    {
+        return neg(e);
+    }
+    0
+}
+
+// ------------------------------------------------------------- futex staging
+
+/// The kernel's view of an aligned user word, through the page walk.
+fn user_word(root: usize, va: usize) -> Option<&'static AtomicUsize> {
+    if va & (size_of::<usize>() - 1) != 0 {
+        return None;
+    }
+    // SAFETY: `root` is the live root table of the caller's own process.
+    let (phys, perms) = unsafe { mmu::translate(root, va) }?;
+    if !perms.contains(Perms::RO_USER) {
+        return None;
+    }
+    let kaddr = kernel_phys_to_virt(PhysicalAddress::new(phys)).into_raw() as *const AtomicUsize;
+    // SAFETY: the leaf is user-readable, so the word is mapped, and the
+    // page offset is preserved by the translation.
+    Some(unsafe { &*kaddr })
+}
+
+/// `AtomicWait`: the futex word and the optional timeout both come from the
+/// caller's address space.
+fn do_atomic_wait(root: usize, addr: usize, val: usize, timeout: usize) -> c_long {
+    if addr == 0 {
+        return -1;
+    }
+    let Some(atom) = user_word(root, addr) else {
+        return -(libc::EFAULT as c_long);
+    };
+    let timeout = if timeout == 0 {
+        Tick::MAX
+    } else {
+        let mut ts = core::mem::MaybeUninit::<timespec>::zeroed();
+        // SAFETY: a plain C struct; every byte of it is copied from the caller.
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(ts.as_mut_ptr() as *mut u8, size_of::<timespec>())
+        };
+        if let Err(e) = user_access::copy_from_user(root, bytes, timeout) {
+            return neg(e);
+        }
+        // SAFETY: `zeroed` plus a complete copy initializes every field.
+        let ts = unsafe { ts.assume_init() };
+        Tick::from_millis((ts.tv_sec * 1000 + (ts.tv_nsec as i64) / 1_000_000) as u64)
+    };
+    futex::atomic_wait(atom, val, timeout).map_or_else(|e| e.to_errno() as c_long, |_| 0)
+}
+
+/// `AtomicWake`: `count` is an in-out word in the caller's address space.
+fn do_atomic_wake(root: usize, addr: usize, count: usize) -> c_long {
+    if addr == 0 || count == 0 {
+        return -1;
+    }
+    let Some(atom) = user_word(root, addr) else {
+        return -(libc::EFAULT as c_long);
+    };
+    let mut raw = [0u8; size_of::<usize>()];
+    if let Err(e) = user_access::copy_from_user(root, &mut raw, count) {
+        return neg(e);
+    }
+    let how_many = usize::from_ne_bytes(raw);
+    futex::atomic_wake(atom, how_many).map_or_else(
+        |_| -1,
+        |woken| match user_access::copy_to_user(root, count, &woken.to_ne_bytes()) {
+            Ok(()) => 0,
+            Err(e) => neg(e),
+        },
+    )
+}

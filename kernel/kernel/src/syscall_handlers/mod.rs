@@ -282,6 +282,13 @@ pub struct mq_attr {
 macro_rules! syscall_table {
     ($(($nr:tt, $mod:ident),)*) => {
         pub(crate) fn dispatch_syscall(ctx: &Context) -> usize {
+            // A user thread's pointer arguments are user virtual addresses; the
+            // handlers below would dereference them as kernel memory. Those the
+            // rv64 kernel can stage or answer itself are handled here first.
+            #[cfg(all(user_mode, target_arch = "riscv64"))]
+            if let Some(ret) = $crate::syscall_handlers::user_stage::dispatch(ctx) {
+                return ret;
+            }
             match ctx.nr {
                 $(val if val == NR::$nr as usize =>
                     return $crate::syscalls::$mod::handle_context(ctx) as usize,)*
@@ -879,6 +886,15 @@ fn fork_impl() -> core::ffi::c_long {
     }
 }
 
+/// Lower bound on the initial stack of an image started by [`execve_impl`].
+///
+/// `CONFIG_MAIN_THREAD_STACK_SIZE` is sized for a kernel thread; a user
+/// program that keeps line-editing state and formatted output on its stack
+/// (the shell) needs at least this much. The user window below `user_end()`
+/// has room for it.
+#[cfg(all(paging, enable_vfs, user_mode))]
+const USER_EXEC_STACK_SIZE: usize = 64 * 1024;
+
 /// `execve` implementation: replace the current process's image.
 fn execve_impl(
     path: *const c_char,
@@ -994,7 +1010,12 @@ fn execve_impl(
             Ok(a) => Arc::new(a),
             Err(_) => return -(libc::ENOMEM as c_long),
         };
-        let stack_size = blueos_kconfig::CONFIG_MAIN_THREAD_STACK_SIZE as usize;
+        // The config value was sized for a kernel thread; see
+        // `USER_EXEC_STACK_SIZE` for why a user image needs a floor.
+        let stack_size = core::cmp::max(
+            blueos_kconfig::CONFIG_MAIN_THREAD_STACK_SIZE as usize,
+            USER_EXEC_STACK_SIZE,
+        );
         if new_aspace.init_user_stack(stack_size).is_err() {
             return -(libc::ENOMEM as c_long);
         }
@@ -1596,4 +1617,6 @@ pub mod echo;
 #[cfg(syscall_mode = "linux_abi")]
 pub(crate) mod linux_abi;
 pub mod posix_timers;
+#[cfg(all(user_mode, target_arch = "riscv64"))]
+pub(crate) mod user_stage;
 // End syscall modules.

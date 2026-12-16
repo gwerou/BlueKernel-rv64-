@@ -22,8 +22,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::fd::IntoRawFd,
-    thread,
 };
+// The user-mode ELF runs on its main thread; see `main`.
+#[cfg(not(shell_elf_user))]
+use std::thread;
 
 mod commands;
 use commands::COMMANDS;
@@ -36,20 +38,29 @@ use librs::{
 compile_error!("Shell app requires vfs to run. Please enable vfs in Kconfig.");
 
 fn main() {
+    // `CreateThread` is not available to a user-mode ELF yet: the spawn
+    // arguments carry hooks the kernel calls as function pointers, which a
+    // user image cannot hand out. Run the shell on the main thread instead;
+    // `execve` sizes the initial user stack for it.
+    #[cfg(shell_elf_user)]
+    run();
+    #[cfg(not(shell_elf_user))]
     thread::Builder::new()
         .name("shell".to_string())
         .stack_size(65536)
-        .spawn(move || {
-            // Take the console before the greeting goes out: a reader that
-            // starts typing as soon as it sees the banner must already be
-            // talking to a raw, unechoed line rather than the canonical one.
-            let _raw = RawMode::enter(0);
-            println!("Hello, shell!");
-            shell_loop();
-        })
+        .spawn(run)
         .unwrap()
         .join()
         .unwrap();
+}
+
+fn run() {
+    // Take the console before the greeting goes out: a reader that starts
+    // typing as soon as it sees the banner must already be talking to a raw,
+    // unechoed line rather than the canonical one.
+    let _raw = RawMode::enter(0);
+    println!("Hello, shell!");
+    shell_loop();
 }
 
 /// The console as a byte sink: escape sequences go out exactly as written.
