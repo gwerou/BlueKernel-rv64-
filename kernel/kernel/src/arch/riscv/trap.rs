@@ -401,6 +401,16 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
         // signal handler before the process is retired.
         #[cfg(target_arch = "riscv64")]
         _ if mcause & INTERRUPT_MASK == 0 && arch::previous_privilege() == super::MSTATUS_MPP_U => {
+            crate::kearly_println!(
+                "[C#{}:0x{:x}] user fault: {} (cause 0x{:x}, mtval 0x{:x}) at pc=0x{:x} usp=0x{:x}",
+                arch::current_cpu_id(),
+                Thread::id(scheduler::current_thread_ref()),
+                exception_name(mcause & 0x3f),
+                mcause & 0x3f,
+                mtval,
+                ctx.mepc,
+                ctx.mscratch,
+            );
             // --- Demand paging: absent-page fault inside a VMA the kernel can
             // repair. mcause 12 = instruction page fault, 13 = load page
             // fault, 15 = store/AMO page fault (14 is reserved, so a store is
