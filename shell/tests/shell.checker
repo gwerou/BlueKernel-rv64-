@@ -7,11 +7,20 @@
 // COUNT: ^alpha == 1
 // COUNT: BlueOS kernel shell commands: == 1
 // COUNT: ^beta == 1
+// COUNT: ^one == 1
+// COUNT: ^two == 1
+// COUNT: ^hi; there == 1
+// COUNT: ^made == 1
+// COUNT: ^comp ok == 1
 // COUNT: ^gamma == 2
 // SEND-AFTER: user thread exiting with status 0x465041 :: echo alpha\r
 // SEND-AFTER: ^alpha :: help\r
 // SEND-AFTER: BlueOS kernel shell commands: :: echo betaX\x7f\r
-// SEND-AFTER: ^beta :: ec\t gamma\r
+// SEND-AFTER: ^beta :: echo one; echo two\r
+// SEND-AFTER: ^two :: echo "hi; there"\r
+// SEND-AFTER: ^hi; there :: mkdir cdir; echo "comp ok" > cdir/f; echo made\r
+// SEND-AFTER: ^made :: cat cd\tf\r
+// SEND-AFTER: ^comp ok :: ec\t gamma\r
 // SEND-AFTER: ^gamma :: \x1b[A\r
 //
 // The RV64 `shell` image is a kernel with the shell linked in as its app:
@@ -21,8 +30,11 @@
 // smoke cold-started from `/fat/exec_app.elf` is awaited first so its exit
 // logs cannot split the shell's lines.
 //
-// `echo alpha` proves a command runs. The rest drives the raw-mode editor:
-// `echo betaX` followed by DEL must print `beta` (the kernel's canonical
-// discipline would have eaten the DEL itself, so only the user-side editor
-// can produce that line); `ec` + TAB must complete to `echo` and run; and the
-// up-arrow must recall the previous command so `gamma` prints a second time.
+// `echo alpha` proves a command runs. The rest drives the raw-mode editor and
+// the line parser: `echo betaX` followed by DEL must print `beta` (the kernel's
+// canonical discipline would have eaten the DEL itself, so only the user-side
+// editor can produce that line); `ec` + TAB must complete the command name;
+// `;` runs two commands from one line; a quoted argument keeps its space and
+// its `;`; `cat cd` + TAB completes the path to the `cdir/` directory it just
+// created; and the up-arrow must recall the previous command so `gamma` prints
+// a second time.
