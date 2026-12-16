@@ -372,22 +372,40 @@ cbindgen("rust_wrapper") {
 # exit required by the forged first user context. `exe_dst` decouples the
 # runtime name (`/fat/exec_app.elf`) from the build target name.
 if (board == "qemu_virt64_aarch64" || board == "qemu_riscv64") {
+  _user_app_files = [
+    {
+      src = get_label_info(
+                "//kernel/loader/tests/inputs/exec_launcher:exec_launcher",
+                "root_out_dir") + "/bin/exec_launcher"
+
+      # FAT16 requires 8.3 names; `exec_launcher.elf` exceeds the 8-char base.
+      # The launcher is never opened by name from the kernel (it is embedded
+      # via `include_bytes!`), so the on-image name only needs to be unique.
+      dst = "launch.elf"
+    },
+  ]
+  _user_app_deps =
+      [ "//kernel/loader/tests/inputs/exec_launcher:exec_launcher" ]
+
+  # The shell as a standalone user-mode ELF: staged here so a booted image can
+  # `execve("/fat/shell.elf")` instead of only running the loader payloads.
+  if (board == "qemu_riscv64") {
+    _shell_bin =
+        get_label_info("//shell:shell_user", "root_out_dir") + "/bin/shell_user"
+    _user_app_files += [
+      {
+        src = _shell_bin
+        dst = "shell.elf"
+      },
+    ]
+    _user_app_deps += [ "//shell:shell_user" ]
+  }
+
   gen_fat_image("user_app_fat") {
     exe = "//kernel/loader/tests/inputs/exec_app:boot_exec_app"
     exe_dst = "exec_app.elf"
-    files = [
-      {
-        src = get_label_info(
-                  "//kernel/loader/tests/inputs/exec_launcher:exec_launcher",
-                  "root_out_dir") + "/bin/exec_launcher"
-
-        # FAT16 requires 8.3 names; `exec_launcher.elf` exceeds the 8-char base.
-        # The launcher is never opened by name from the kernel (it is embedded
-        # via `include_bytes!`), so the on-image name only needs to be unique.
-        dst = "launch.elf"
-      },
-    ]
-    deps = [ "//kernel/loader/tests/inputs/exec_launcher:exec_launcher" ]
+    files = _user_app_files
+    deps = _user_app_deps
 
     # FAT16 needs >= 4085 data clusters (rust-fatfs derives FatType from the
     # cluster count, ignoring the BPB FilSysType string). At 4096-byte clusters

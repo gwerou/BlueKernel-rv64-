@@ -13,8 +13,10 @@
 # limitations under the License.
 
 import("//build/boards/${board}.gni")
+import("//build/templates/build_template.gni")
 import("//build/templates/reload_autoconf_and_build.gni")
 import("//build/templates/rust.gni")
+import("//build/templates/static_pie_app.gni")
 import("//build/toolchain/blueos.gni")
 import("//kernel/scal/features.gni")
 
@@ -35,6 +37,36 @@ reload_autoconf_and_build("shell") {
     "//build/boards/${board}:kernel_config",
     "//kernel/kconfig:kconfigs",
   ]
+}
+
+# The shell as an ordinary user-mode program: a self-contained static PIE that
+# carries its own librs (and therefore its own libc) and is started on the
+# standard ELF initial stack, exactly like `std_app`. The kernel-app target
+# above keeps `std` services from the in-kernel `rsrt` runtime; this one links
+# `//libs/librs:crt1` and takes the same `fn main` through `__libc_start_main`.
+#
+# `shell_elf_user` selects that build in `src/main.rs` and `enable_vfs` mirrors
+# the `CONFIG_ENABLE_VFS=y` in `app.conf`, which the kernel-app target gets from
+# its generated kconfig rustflags file.
+#
+# The image is staged on the FAT volume as `/fat/shell.elf` (see
+# `//kernel/kernel:user_app_fat`) so the loader can `execve` it at run time.
+if (board == "qemu_riscv64") {
+  static_pie_app("shell_user") {
+    sources = [ "src/main.rs" ]
+    deps = [
+      "//external/rust:phf",
+      "//libs/libc",
+    ]
+    cfgs = [
+      "enable_vfs",
+      "shell_elf_user",
+    ]
+  }
+
+  run_clippy("shell_user_clippy") {
+    deps = [ ":shell_user" ]
+  }
 }
 
 gen_qemu_runner("shell_runner") {

@@ -14,6 +14,9 @@
 
 extern crate libc;
 extern crate librs;
+// The kernel-app build links the BlueOS runtime through `rsrt`; a standalone
+// user-mode ELF gets the same services from its statically linked `librs` copy.
+#[cfg(not(shell_elf_user))]
 extern crate rsrt;
 use std::{
     fs::{self, File, OpenOptions},
