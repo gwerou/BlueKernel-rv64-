@@ -67,7 +67,10 @@ blueos_board("qemu_riscv64") {
     # are serialized on the `console` pool, so running both costs minutes per
     # profile for a second copy of the same coverage. The target is kept for
     # manual runs (`ninja -C out/<profile> //shell:run_shell_check`).
-    _check_all += [ "//shell:run_shell_user_check" ]
+    _check_all += [
+      "//shell:run_shell_user_check",
+      "//shell:run_shell_solo_check",
+    ]
   }
   check_all = filter_exclude(_check_all, [ "//kernel/adapter*" ])
 }

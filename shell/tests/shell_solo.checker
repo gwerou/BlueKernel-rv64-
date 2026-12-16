@@ -1,0 +1,21 @@
+// TOTAL-TIMEOUT: 120
+// NEWLINE-TIMEOUT: 60
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
+// ASSERT-FAIL: user .* — killing process
+// ASSERT-FAIL: execve: loader pipeline failed
+// COUNT: Hello, shell! == 1
+// COUNT: ^alpha == 1
+// COUNT: ^beta == 1
+// COUNT: ^from stdin == 1
+// COUNT: ^one; two == 1
+// SEND-AFTER: Hello, shell! :: echo alpha\r
+// SEND-AFTER: ^alpha :: echo betaQ\x7f\r
+// SEND-AFTER: ^beta :: echo "one; two"\r
+// SEND-AFTER: ^one; two :: echo "from stdin" > /g; cat < /g\r
+//
+// Same commands as `shell_user.checker`, but for the single-file image: the
+// shell is embedded in the kernel ELF and started as the initial user process,
+// with no launcher and no FAT disk attached. `/g` lands on the tmpfs rootfs
+// because there is no `/fat` mount in this configuration.

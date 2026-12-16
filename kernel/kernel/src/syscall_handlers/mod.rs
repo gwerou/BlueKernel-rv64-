@@ -886,15 +886,6 @@ fn fork_impl() -> core::ffi::c_long {
     }
 }
 
-/// Lower bound on the initial stack of an image started by [`execve_impl`].
-///
-/// `CONFIG_MAIN_THREAD_STACK_SIZE` is sized for a kernel thread; a user
-/// program that keeps line-editing state and formatted output on its stack
-/// (the shell) needs at least this much. The user window below `user_end()`
-/// has room for it.
-#[cfg(all(paging, enable_vfs, user_mode))]
-const USER_EXEC_STACK_SIZE: usize = 64 * 1024;
-
 /// `execve` implementation: replace the current process's image.
 fn execve_impl(
     path: *const c_char,
@@ -1011,10 +1002,10 @@ fn execve_impl(
             Err(_) => return -(libc::ENOMEM as c_long),
         };
         // The config value was sized for a kernel thread; see
-        // `USER_EXEC_STACK_SIZE` for why a user image needs a floor.
+        // `boot::MIN_USER_STACK_SIZE` for why a user image needs a floor.
         let stack_size = core::cmp::max(
             blueos_kconfig::CONFIG_MAIN_THREAD_STACK_SIZE as usize,
-            USER_EXEC_STACK_SIZE,
+            crate::boot::MIN_USER_STACK_SIZE,
         );
         if new_aspace.init_user_stack(stack_size).is_err() {
             return -(libc::ENOMEM as c_long);
