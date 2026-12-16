@@ -15,7 +15,9 @@
 extern crate librs;
 extern crate rsrt;
 use std::{
+    fs::OpenOptions,
     io::{self, Read, Write},
+    os::fd::IntoRawFd,
     thread,
 };
 
@@ -135,48 +137,161 @@ fn shell_loop() {
     }
 }
 
+/// A word or an operator produced by [`tokenize`].
+#[derive(Debug, PartialEq, Eq)]
+enum Token {
+    Word(String),
+    Semicolon,
+    RedirectIn,
+    RedirectOut,
+    RedirectAppend,
+}
+
 /// Run one command line; returns `false` when it asked the shell to exit.
 fn run_line(line: &str) -> bool {
-    let words = match tokenize(line) {
-        Ok(words) => words,
+    let tokens = match tokenize(line) {
+        Ok(tokens) => tokens,
         Err(error) => {
             println!("Error: {}", error);
             return true;
         }
     };
-    for command in words.split(|word| word.as_str() == ";") {
-        let Some((cmd, args)) = command.split_first() else {
+    for command in tokens.split(|token| matches!(token, Token::Semicolon)) {
+        if command.is_empty() {
             continue;
-        };
-        if cmd.as_str() == "exit" {
-            return false;
         }
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        match COMMANDS.get(cmd.as_str()) {
-            Some(info) => {
-                if let Err(e) = (info.handler)(&args) {
-                    println!("Error: {}", e);
-                }
-            }
-            None => println!("Unknown command: {}", cmd),
+        if !run_command(command) {
+            return false;
         }
     }
     true
 }
 
-/// Split a command line into words, keeping `;` as its own word so the caller
-/// can run several commands from one entry.
+/// Run one command with its redirections applied to this thread's fds.
+fn run_command(tokens: &[Token]) -> bool {
+    let (words, _redirections) = match apply_redirections(tokens) {
+        Ok(result) => result,
+        Err(error) => {
+            println!("Error: {}", error);
+            return true;
+        }
+    };
+    let Some((cmd, args)) = words.split_first() else {
+        return true;
+    };
+    if cmd.as_str() == "exit" {
+        return false;
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match COMMANDS.get(cmd.as_str()) {
+        Some(info) => {
+            if let Err(e) = (info.handler)(&args) {
+                println!("Error: {}", e);
+            }
+        }
+        None => println!("Unknown command: {}", cmd),
+    }
+    true
+}
+
+/// Fds redirected for one command, restored in reverse order on drop.
+struct Redirections {
+    saved: Vec<(i32, i32)>,
+}
+
+impl Redirections {
+    fn new() -> Self {
+        Self { saved: Vec::new() }
+    }
+}
+
+impl Drop for Redirections {
+    fn drop(&mut self) {
+        for (target, backup) in self.saved.drain(..).rev() {
+            librs::unistd::dup2(backup, target);
+            librs::unistd::close(backup);
+        }
+    }
+}
+
+/// Collect the words of one command and apply its `<`, `>` and `>>` operators.
+///
+/// Each target is opened and installed with `dup2`; the descriptor it replaced
+/// is kept in [`Redirections`] so the prompt regains the console when the
+/// command returns, even on an error path.
+fn apply_redirections(tokens: &[Token]) -> Result<(Vec<String>, Redirections), String> {
+    let mut words = Vec::new();
+    let mut redirections = Redirections::new();
+    let mut iter = tokens.iter();
+    while let Some(token) = iter.next() {
+        match token {
+            Token::Word(word) => words.push(word.clone()),
+            Token::Semicolon => {}
+            Token::RedirectIn | Token::RedirectOut | Token::RedirectAppend => {
+                let Some(Token::Word(path)) = iter.next() else {
+                    return Err("missing file after redirection".to_string());
+                };
+                let target = if matches!(token, Token::RedirectIn) {
+                    0
+                } else {
+                    1
+                };
+                let mut options = OpenOptions::new();
+                match token {
+                    Token::RedirectIn => {
+                        options.read(true);
+                    }
+                    Token::RedirectOut => {
+                        options.write(true).create(true).truncate(true);
+                    }
+                    _ => {
+                        options.write(true).create(true).append(true);
+                    }
+                }
+                let file = options
+                    .open(path)
+                    .map_err(|e| format!("cannot open '{}': {}", path, e))?;
+                let fd = file.into_raw_fd();
+                let backup = librs::unistd::dup(target);
+                if backup < 0 {
+                    librs::unistd::close(fd);
+                    return Err(format!("cannot save descriptor {}: {}", target, backup));
+                }
+                if librs::unistd::dup2(fd, target) < 0 {
+                    librs::unistd::close(backup);
+                    librs::unistd::close(fd);
+                    return Err(format!(
+                        "cannot redirect descriptor {} to '{}'",
+                        target, path
+                    ));
+                }
+                librs::unistd::close(fd);
+                redirections.saved.push((target, backup));
+            }
+        }
+    }
+    Ok((words, redirections))
+}
+
+/// Split a command line into words and operators.
 ///
 /// Whitespace separates words. Single quotes keep every character literal,
 /// double quotes allow `\"`, `\\`, `\$` and ``\` `` escapes, and a backslash
-/// outside quotes makes the next character literal. A `#` at the start of a
-/// word starts a comment that runs to the end of the line.
-fn tokenize(input: &str) -> Result<Vec<String>, String> {
-    let mut words = Vec::new();
+/// outside quotes makes the next character literal. Outside quotes `;` splits
+/// commands, `<`/`>`/`>>` redirect, and a `#` at the start of a word starts a
+/// comment that runs to the end of the line.
+fn tokenize(input: &str) -> Result<Vec<Token>, String> {
+    let mut tokens = Vec::new();
     let mut word = String::new();
     let mut in_word = false;
     let mut quote: Option<char> = None;
-    let mut chars = input.chars();
+    let mut chars = input.chars().peekable();
+    let push_word = |tokens: &mut Vec<Token>, word: &mut String, in_word: &mut bool| {
+        if *in_word {
+            tokens.push(Token::Word(core::mem::take(word)));
+            *in_word = false;
+        }
+    };
     while let Some(c) = chars.next() {
         match quote {
             Some('\'') => {
@@ -216,17 +331,24 @@ fn tokenize(input: &str) -> Result<Vec<String>, String> {
                 },
                 '#' if !in_word => break,
                 ';' => {
-                    if in_word {
-                        words.push(core::mem::take(&mut word));
-                        in_word = false;
+                    push_word(&mut tokens, &mut word, &mut in_word);
+                    tokens.push(Token::Semicolon);
+                }
+                '<' => {
+                    push_word(&mut tokens, &mut word, &mut in_word);
+                    tokens.push(Token::RedirectIn);
+                }
+                '>' => {
+                    push_word(&mut tokens, &mut word, &mut in_word);
+                    if chars.peek() == Some(&'>') {
+                        chars.next();
+                        tokens.push(Token::RedirectAppend);
+                    } else {
+                        tokens.push(Token::RedirectOut);
                     }
-                    words.push(";".to_string());
                 }
                 c if c.is_whitespace() => {
-                    if in_word {
-                        words.push(core::mem::take(&mut word));
-                        in_word = false;
-                    }
+                    push_word(&mut tokens, &mut word, &mut in_word);
                 }
                 _ => {
                     word.push(c);
@@ -238,10 +360,8 @@ fn tokenize(input: &str) -> Result<Vec<String>, String> {
     if quote.is_some() {
         return Err("unterminated quote".to_string());
     }
-    if in_word {
-        words.push(word);
-    }
-    Ok(words)
+    push_word(&mut tokens, &mut word, &mut in_word);
+    Ok(tokens)
 }
 
 /// Complete the word before the cursor and redraw.

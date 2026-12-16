@@ -14,12 +14,18 @@
 
 use std::{
     fs::File,
-    io::{BufRead, BufReader},
+    io::{self, BufRead, BufReader},
 };
 
 pub fn command(args: &[&str]) -> Result<(), String> {
     if args.is_empty() {
-        return Err("Usage: cat [<path> [<path> [<path> ...]]]".to_string());
+        for line in io::stdin().lines() {
+            println!(
+                "{}",
+                line.map_err(|e| format!("reading stdin failed: {}", e))?
+            );
+        }
+        return Ok(());
     }
     for filename in args {
         let file = File::open(filename)

@@ -57,6 +57,7 @@ pub trait Syscall {
     fn fsync(fildes: c_int) -> Result<()>;
     fn ftruncate(fildes: c_int, length: off_t) -> Result<()>;
     fn dup(fildes: c_int) -> Result<c_int>;
+    fn dup2(oldfd: c_int, newfd: c_int) -> Result<c_int>;
     unsafe fn uname(utsname: *mut utsname) -> Result<()>;
     fn link(path1: CStr, path2: CStr) -> Result<()>;
     fn mkdir(path: CStr, mode: mode_t) -> Result<()>;
