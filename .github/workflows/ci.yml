@@ -176,7 +176,7 @@ jobs:
       # analysed offline against the exact binary that produced it.
       - name: List build outputs
         if: always() && matrix.build_type == 'release' && matrix.syscall_mode == 'swi'
-        run: ls -la "out/${BOARD}.${BUILD_TYPE}.${SYSCALL_MODE}" | head -60
+        run: ls -la "out/${BOARD}.${BUILD_TYPE}.${SYSCALL_MODE}/bin" | head -60
         env:
           BOARD: ${{ matrix.board }}
           BUILD_TYPE: ${{ matrix.build_type }}
@@ -187,8 +187,8 @@ jobs:
         with:
           name: qemu-elf-swi
           path: |
-            out/qemu_riscv64.release.swi/kernel_image
-            out/qemu_riscv64.release.swi/*.elf
+            out/qemu_riscv64.release.swi/bin/kernel_image
+            out/qemu_riscv64.release.swi/bin/shell_user*
           compression-level: 0
           retention-days: 1
           if-no-files-found: warn
