@@ -273,6 +273,61 @@ build_rust("kernel_image") {
   rustflags = [ "-Clink-arg=-Wl,-u,_start" ]
 }
 
+# Single-file qemu_riscv64 image: the user-mode shell ELF is embedded into the
+# kernel via `include_bytes!` (`SHELL_ELF_PATH`, cfg `embedded_shell`) and
+# started as the initial user process, so one ELF boots straight to the shell
+# with no disk attached (the board's block storage policy becomes `Optional`
+# under that cfg). The regular `blueos` / `kernel_image` targets are untouched:
+# they still embed `exec_launcher` and require the FAT image.
+_embedded_shell_enabled = board == "qemu_riscv64" && syscall_mode != "linux_abi"
+if (_embedded_shell_enabled) {
+  _shell_elf_label = "//shell:shell_user"
+  _shell_elf_path =
+      get_label_info(_shell_elf_label, "root_out_dir") + "/bin/shell_user"
+
+  build_rust("blueos_shell") {
+    crate_name = "blueos"
+    crate_type = "rlib"
+    sources = [ "src/lib.rs" ]
+    edition = "2024"
+    proc_macro_deps = [
+      "//external/rust:delegate",
+      "//external/rust:num-derive",
+      "//external/rust:paste",
+      "//kernel/macro:blueos_macro",
+    ]
+    rustenv = [
+      "TARGET_BOARD=${board}",
+      "SHELL_ELF_PATH=" + rebase_path(_shell_elf_path),
+    ]
+    cfgs = _kernel_default_cfgs + [ "embedded_shell" ]
+    deps = _shared_deps + [ _shell_elf_label ]
+    inputs = [ _shell_elf_path ]
+    public_deps = board_deps
+    public_deps += [ "//kernel/kconfig:generate_rustflags_file" ]
+    public_configs += [
+      "//kernel/kconfig:kconfigs",
+      "//build/boards/${board}:kernel_config",
+    ]
+  }
+
+  build_rust("kernel_image_shell") {
+    crate_type = "bin"
+    sources = [ "src/kernel_image.rs" ]
+    edition = "2024"
+    rustenv = [ "TARGET_BOARD=${board}" ]
+    cfgs = _kernel_default_cfgs + [ "embedded_shell" ]
+    deps = [ ":blueos_shell" ]
+    public_deps = board_deps
+    configs += [
+      "//kernel/kconfig:kconfigs",
+      "//build/boards/${board}:kernel_config",
+    ]
+    linker_script = default_linker_script
+    rustflags = [ "-Clink-arg=-Wl,-u,_start" ]
+  }
+}
+
 if (defined(qemu_exe) && qemu_exe != "") {
   gen_qemu_runner("kernel_runner") {
     img = ":kernel_image"

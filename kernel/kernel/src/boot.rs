@@ -374,11 +374,22 @@ pub(crate) fn run_init_array() {
 /// `ECALL_FROM_U`, cause 8).
 #[cfg(all(user_mode, not(test), target_arch = "aarch64"))]
 static LAUNCHER_ELF: &[u8] = include_bytes!(env!("LAUNCHER_ELF_PATH"));
+// Single-file image: the shell user ELF is linked into the kernel instead of
+// being read from the FAT image, so no launcher or block device is needed.
 #[cfg(all(
     user_mode,
     not(test),
     target_arch = "riscv64",
-    not(syscall_mode = "linux_abi")
+    not(syscall_mode = "linux_abi"),
+    embedded_shell
+))]
+static LAUNCHER_ELF: &[u8] = include_bytes!(env!("SHELL_ELF_PATH"));
+#[cfg(all(
+    user_mode,
+    not(test),
+    target_arch = "riscv64",
+    not(syscall_mode = "linux_abi"),
+    not(embedded_shell)
 ))]
 static LAUNCHER_ELF: &[u8] = include_bytes!(env!("LAUNCHER_ELF_PATH"));
 #[cfg(all(
@@ -396,7 +407,16 @@ const LAUNCHER_ARGV0: &[u8] = b"exec_launcher";
     user_mode,
     not(test),
     target_arch = "riscv64",
-    not(syscall_mode = "linux_abi")
+    not(syscall_mode = "linux_abi"),
+    embedded_shell
+))]
+const LAUNCHER_ARGV0: &[u8] = b"shell";
+#[cfg(all(
+    user_mode,
+    not(test),
+    target_arch = "riscv64",
+    not(syscall_mode = "linux_abi"),
+    not(embedded_shell)
 ))]
 const LAUNCHER_ARGV0: &[u8] = b"exec_launcher";
 #[cfg(all(
@@ -420,6 +440,16 @@ const LAUNCHER_ARGV0: &[u8] = b"exec_app";
 /// Every failure is logged and skipped (no panic): a missing image or a stack
 /// shortage must not abort the kernel bring-up that already started the
 /// scheduler-bound kernel threads in [`init_apps`].
+/// Lower bound on the initial user stack of an embedded user image (and of
+/// images started by `execve_impl`, which shares this floor).
+///
+/// `CONFIG_MAIN_THREAD_STACK_SIZE` is sized for a kernel thread; a user
+/// program that keeps line-editing state and formatted output on its stack
+/// (the shell) needs at least this much. The user window below `user_end()`
+/// has room for it.
+#[cfg(user_mode)]
+pub(crate) const MIN_USER_STACK_SIZE: usize = 64 * 1024;
+
 #[cfg(all(
     user_mode,
     not(test),
@@ -446,7 +476,10 @@ fn init_user_app() {
 
     // Prepare the initial user stack: backing pages, then the argc/argv/envp/auxv
     // startup frame. The returned SP is the 16-byte-aligned first EL0 SP.
-    let stack_size = blueos_kconfig::CONFIG_MAIN_THREAD_STACK_SIZE as usize;
+    let stack_size = core::cmp::max(
+        blueos_kconfig::CONFIG_MAIN_THREAD_STACK_SIZE as usize,
+        MIN_USER_STACK_SIZE,
+    );
     if let Err(err) = aspace.init_user_stack(stack_size) {
         log::warn!("init_user_app: init_user_stack failed: {}", err);
         return;

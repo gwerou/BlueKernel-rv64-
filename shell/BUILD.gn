@@ -144,4 +144,19 @@ if (board == "qemu_riscv64" && syscall_mode != "linux_abi") {
     runner = ":shell_user_runner"
     checker = "tests/shell_user.checker"
   }
+
+  # Single-file image: the kernel carries `shell_user` inside its own ELF and
+  # boots with no disk attached, so this runner attaches no block image at all.
+  gen_qemu_runner("shell_solo_runner") {
+    img = "//kernel/kernel:kernel_image_shell"
+    qemu = "$qemu_exe"
+    machine = "$qemu_machine"
+    qemu_args = qemu_extra_args
+    net_args = qemu_net_args
+  }
+
+  run_qemu_check("run_shell_solo_check") {
+    runner = ":shell_solo_runner"
+    checker = "tests/shell_solo.checker"
+  }
 }
