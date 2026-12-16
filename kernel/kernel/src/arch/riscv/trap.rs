@@ -221,27 +221,8 @@ fn handle_ecall_switch(from: &Context, ra: usize) -> usize {
     debug_assert!(!hook_ptr.is_null());
     let hook = unsafe { &mut *hook_ptr };
     let next_saved_sp = scheduler::spin_until_ready_to_run(unsafe { hook.next_thread() });
-    check_resume_sp("handle_ecall_switch", next_saved_sp);
     let old_sp = from as *const _ as usize;
     switch_stack_with_hook(hook, old_sp, next_saved_sp, ra, handle_switch)
-}
-
-/// A thread's saved stack pointer must always be a kernel address.
-///
-/// Resuming a thread moves `sp` to the value recorded here before entering any
-/// Rust code, so a user-space value would put the switch handler's own frame in
-/// user memory — where, running in M-mode, the first store to it faults and
-/// takes the kernel down with an access fault that names no cause.
-#[inline]
-fn check_resume_sp(where_: &str, sp: usize) {
-    if sp < 0x4000_0000 {
-        crate::kearly_println!(
-            "[C#{}] {} resuming with a non-kernel sp=0x{:x}",
-            super::current_cpu_id(),
-            where_,
-            sp
-        );
-    }
 }
 
 #[inline(never)]
@@ -341,7 +322,6 @@ fn might_switch_context(from: &Context, ra: usize) -> usize {
         debug_assert_eq!(res, Ok(()));
     };
     let next_saved_sp = scheduler::spin_until_ready_to_run(unsafe { hook.next_thread() });
-    check_resume_sp("might_switch_context", next_saved_sp);
     switch_stack_with_hook(&mut hook, old_sp, next_saved_sp, ra, handle_switch)
 }
 
@@ -421,16 +401,6 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
         // signal handler before the process is retired.
         #[cfg(target_arch = "riscv64")]
         _ if mcause & INTERRUPT_MASK == 0 && arch::previous_privilege() == super::MSTATUS_MPP_U => {
-            crate::kearly_println!(
-                "[C#{}:0x{:x}] user fault: {} (cause 0x{:x}, mtval 0x{:x}) at pc=0x{:x} usp=0x{:x}",
-                arch::current_cpu_id(),
-                Thread::id(scheduler::current_thread_ref()),
-                exception_name(mcause & 0x3f),
-                mcause & 0x3f,
-                mtval,
-                ctx.mepc,
-                ctx.mscratch,
-            );
             // --- Demand paging: absent-page fault inside a VMA the kernel can
             // repair. mcause 12 = instruction page fault, 13 = load page
             // fault, 15 = store/AMO page fault (14 is reserved, so a store is
@@ -512,76 +482,6 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                 core::arch::asm!("csrr {}, mstatus", out(reg) mstatus,
                                  options(nostack, nomem))
             };
-            // The registers a trap that reached M-mode by accident leaves
-            // behind: a kernel running on a user stack shows up as `sp` inside
-            // the user range, and `mscratch == 0` says the entry swap found no
-            // kernel stack to switch to. Without them a `store/AMO access
-            // fault` below a user `sp` reads as a mystery in a CI log.
-            let (sp, mscratch, satp): (usize, usize, usize);
-            unsafe {
-                core::arch::asm!("mv {}, sp", out(reg) sp, options(nostack, nomem));
-                core::arch::asm!("csrr {}, mscratch", out(reg) mscratch,
-                                 options(nostack, nomem));
-                core::arch::asm!("csrr {}, satp", out(reg) satp,
-                                 options(nostack, nomem));
-            };
-            crate::kearly_println!(
-                "[C#{}] trap context: sp=0x{:x} mscratch=0x{:x} satp=0x{:x}",
-                super::current_cpu_id(),
-                sp,
-                mscratch,
-                satp,
-            );
-            // The faulting instruction, plus the stack the interrupted code was
-            // running on: in M-mode nothing translates, so `ctx.mepc` is the
-            // physical address of the instruction that faulted, and the frame
-            // size added back to `ctx` is the `sp` it was executed with. Both
-            // are needed to tell a bad base register from a bad stack.
-            let faulting = unsafe { core::ptr::read_volatile(ctx.mepc as *const u32) };
-            // Which kernel function contains `pc`: absolute addresses alone say
-            // nothing without the map, but a delta from a known entry point is
-            // enough to name the function from the source.
-            macro_rules! delta {
-                ($($f:expr => $name:literal),* $(,)?) => {
-                    $(
-                        let base = $f as *const () as usize;
-                        if ctx.mepc >= base && ctx.mepc - base < 0x8000 {
-                            crate::kearly_println!("  pc is {} +{:#x}", $name, ctx.mepc - base);
-                        }
-                    )*
-                };
-            }
-            delta!(
-                trap_entry => "trap_entry",
-                handle_trap => "handle_trap",
-                handle_ecall => "handle_ecall",
-                handle_ecall_switch => "handle_ecall_switch",
-                might_switch_context => "might_switch_context",
-                handle_switch => "handle_switch",
-                crate::irq::leave_irq => "leave_irq",
-                crate::irq::enter_irq => "enter_irq",
-                crate::process::try_inject_signal => "try_inject_signal",
-                crate::mm::user_access::copy_to_user => "copy_to_user",
-            );
-            crate::kearly_println!(
-                "[C#{}] frame: ra=0x{:x} fp=0x{:x} a0=0x{:x} a1=0x{:x} a2=0x{:x} \
-                 mscratch=0x{:x} mstatus=0x{:x} x8insn=0x{:04x}",
-                super::current_cpu_id(),
-                ctx.ra,
-                ctx.fp,
-                ctx.a0,
-                ctx.a1,
-                ctx.a2,
-                ctx.mscratch,
-                ctx.mstatus,
-                (faulting >> 16) as u16,
-            );
-            crate::kearly_println!(
-                "[C#{}] faulting insn=0x{:08x} interrupted sp=0x{:x}",
-                super::current_cpu_id(),
-                faulting,
-                ctx as *const _ as usize + core::mem::size_of::<Context>(),
-            );
             crate::kearly_println!(
                 "[C#{}:0x{:x}] fatal trap: {} (mcause 0x{:x}, mtval 0x{:x}) at pc=0x{:x}, MPP={:x}",
                 super::current_cpu_id(),

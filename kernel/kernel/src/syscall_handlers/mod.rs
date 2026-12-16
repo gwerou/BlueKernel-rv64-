@@ -1069,22 +1069,6 @@ fn execve_impl(
         let frame = arch::Context::current_el0_svc_frame();
         unsafe { &mut *frame }.replace_current_user_image(pc, sp);
 
-        // The frame the returning `mret` reads is chosen by the trap handler,
-        // not by this call. Print what was patched and where, so a return that
-        // lands without the new `mscratch` can be told apart from one that
-        // never reads this frame at all.
-        #[cfg(target_arch = "riscv64")]
-        {
-            let patched = unsafe { &*frame };
-            log::info!(
-                "execve: context at {:#x} mepc={:#x} mscratch={:#x} mstatus={:#x}",
-                frame as usize,
-                patched.mepc,
-                patched.mscratch,
-                patched.mstatus
-            );
-        }
-
         // --- 6. Close close-on-exec file descriptors -----------------------
         #[cfg(enable_vfs)]
         {
@@ -1102,7 +1086,6 @@ fn execve_impl(
         // table is reclaimed. On SMP this drop would need a TLB shootdown of
         // any core that had loaded it — handled by the address-space reclaim
         // path, not here.
-        log::info!("execve: new image at pc={:#x} sp={:#x}", pc, sp);
         0
     }
 }

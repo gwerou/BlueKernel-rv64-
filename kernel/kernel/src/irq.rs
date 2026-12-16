@@ -282,24 +282,6 @@ pub extern "C" fn enter_irq() -> usize {
 }
 
 pub extern "C" fn leave_irq() -> usize {
-    // The trap-return path calls this after it loaded the frame pointer it
-    // means to restore, so `sp` here is the stack the resumed context will run
-    // on. A value outside the kernel window means the resumed pointer was a
-    // user address, and the `call` that got us here already pushed the return
-    // address into user memory — in M-mode, where nothing translates it. Print
-    // only that case: a healthy trap would otherwise log on every interrupt.
-    #[cfg(target_arch = "riscv64")]
-    {
-        let sp: usize;
-        unsafe { core::arch::asm!("mv {}, sp", out(reg) sp, options(nostack, nomem)) };
-        if sp < 0x4000_0000 {
-            crate::kearly_println!(
-                "[C#{}] leave_irq on a non-kernel sp=0x{:x}",
-                crate::arch::current_cpu_id(),
-                sp
-            );
-        }
-    }
     let _dig = DisableInterruptGuard::new();
     #[cfg(procfs)]
     unsafe {
