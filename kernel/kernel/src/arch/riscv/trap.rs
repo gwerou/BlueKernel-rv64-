@@ -221,8 +221,27 @@ fn handle_ecall_switch(from: &Context, ra: usize) -> usize {
     debug_assert!(!hook_ptr.is_null());
     let hook = unsafe { &mut *hook_ptr };
     let next_saved_sp = scheduler::spin_until_ready_to_run(unsafe { hook.next_thread() });
+    check_resume_sp("handle_ecall_switch", next_saved_sp);
     let old_sp = from as *const _ as usize;
     switch_stack_with_hook(hook, old_sp, next_saved_sp, ra, handle_switch)
+}
+
+/// A thread's saved stack pointer must always be a kernel address.
+///
+/// Resuming a thread moves `sp` to the value recorded here before entering any
+/// Rust code, so a user-space value would put the switch handler's own frame in
+/// user memory — where, running in M-mode, the first store to it faults and
+/// takes the kernel down with an access fault that names no cause.
+#[inline]
+fn check_resume_sp(where_: &str, sp: usize) {
+    if sp < 0x4000_0000 {
+        crate::kearly_println!(
+            "[C#{}] {} resuming with a non-kernel sp=0x{:x}",
+            super::current_cpu_id(),
+            where_,
+            sp
+        );
+    }
 }
 
 #[inline(never)]
@@ -322,6 +341,7 @@ fn might_switch_context(from: &Context, ra: usize) -> usize {
         debug_assert_eq!(res, Ok(()));
     };
     let next_saved_sp = scheduler::spin_until_ready_to_run(unsafe { hook.next_thread() });
+    check_resume_sp("might_switch_context", next_saved_sp);
     switch_stack_with_hook(&mut hook, old_sp, next_saved_sp, ra, handle_switch)
 }
 
