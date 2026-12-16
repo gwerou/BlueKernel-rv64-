@@ -564,6 +564,19 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                 crate::mm::user_access::copy_to_user => "copy_to_user",
             );
             crate::kearly_println!(
+                "[C#{}] frame: ra=0x{:x} fp=0x{:x} a0=0x{:x} a1=0x{:x} a2=0x{:x} \
+                 mscratch=0x{:x} mstatus=0x{:x} x8insn=0x{:04x}",
+                super::current_cpu_id(),
+                ctx.ra,
+                ctx.fp,
+                ctx.a0,
+                ctx.a1,
+                ctx.a2,
+                ctx.mscratch,
+                ctx.mstatus,
+                (faulting >> 16) as u16,
+            );
+            crate::kearly_println!(
                 "[C#{}] faulting insn=0x{:08x} interrupted sp=0x{:x}",
                 super::current_cpu_id(),
                 faulting,
