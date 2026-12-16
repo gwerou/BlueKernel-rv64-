@@ -12,6 +12,8 @@
 // COUNT: ^hi; there == 1
 // COUNT: ^made == 1
 // COUNT: ^comp ok == 1
+// COUNT: ^moved == 1
+// COUNT: ^Error: unable to open file 'cdir/b' == 1
 // COUNT: ^gamma == 2
 // SEND-AFTER: user thread exiting with status 0x465041 :: echo alpha\r
 // SEND-AFTER: ^alpha :: help\r
@@ -20,7 +22,9 @@
 // SEND-AFTER: ^two :: echo "hi; there"\r
 // SEND-AFTER: ^hi; there :: mkdir cdir; echo "comp ok" > cdir/f; echo made\r
 // SEND-AFTER: ^made :: cat cd\tf\r
-// SEND-AFTER: ^comp ok :: ec\t gamma\r
+// SEND-AFTER: ^comp ok :: echo moved > cdir/a; mv cdir/a cdir/b; cat cdir/b\r
+// SEND-AFTER: ^moved :: rm cdir/b; cat cdir/b\r
+// SEND-AFTER: ^Error: unable to open file 'cdir/b' :: ec\t gamma\r
 // SEND-AFTER: ^gamma :: \x1b[A\r
 //
 // The RV64 `shell` image is a kernel with the shell linked in as its app:
@@ -36,5 +40,6 @@
 // editor can produce that line); `ec` + TAB must complete the command name;
 // `;` runs two commands from one line; a quoted argument keeps its space and
 // its `;`; `cat cd` + TAB completes the path to the `cdir/` directory it just
-// created; and the up-arrow must recall the previous command so `gamma` prints
-// a second time.
+// created; `mv` moves a file and `cat` reads it at the new name; after `rm` the
+// same path fails to open; and the up-arrow must recall the previous command
+// so `gamma` prints a second time.

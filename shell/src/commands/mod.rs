@@ -24,9 +24,11 @@ pub mod help;
 pub mod ls;
 pub mod mkdir;
 pub mod mount;
+pub mod mv;
 pub mod printf;
 pub mod ps;
 pub mod pwd;
+pub mod rm;
 pub mod rmdir;
 pub mod touch;
 pub mod truncate;
@@ -89,6 +91,14 @@ pub static COMMANDS: Map<&'static str, CommandInfo> = phf_map! {
     "pwd" => CommandInfo {
         handler: pwd::command,
         description: "Print the current working directory",
+    },
+    "mv" => CommandInfo {
+        handler: mv::command,
+        description: "Move or rename a file, usage: mv <source> <destination>",
+    },
+    "rm" => CommandInfo {
+        handler: rm::command,
+        description: "Remove files, usage: rm <path1> <path2> ...",
     },
     "rmdir" => CommandInfo {
         handler: rmdir::command,
