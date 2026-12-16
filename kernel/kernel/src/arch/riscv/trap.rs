@@ -482,20 +482,6 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                 core::arch::asm!("csrr {}, mstatus", out(reg) mstatus,
                                  options(nostack, nomem))
             };
-            crate::kearly_println!(
-                "[C#{}:0x{:x}] fatal trap: {} (mcause 0x{:x}, mtval 0x{:x}) at pc=0x{:x}, MPP={:x}",
-                super::current_cpu_id(),
-                Thread::id(t),
-                if mcause & INTERRUPT_MASK != 0 {
-                    "interrupt"
-                } else {
-                    exception_name(mcause & 0x3f)
-                },
-                mcause,
-                mtval,
-                ctx.mepc,
-                (mstatus & super::MSTATUS_MPP_MASK) >> 11,
-            );
             // The registers a trap that reached M-mode by accident leaves
             // behind: a kernel running on a user stack shows up as `sp` inside
             // the user range, and `mscratch == 0` says the entry swap found no
@@ -515,6 +501,20 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                 sp,
                 mscratch,
                 satp,
+            );
+            crate::kearly_println!(
+                "[C#{}:0x{:x}] fatal trap: {} (mcause 0x{:x}, mtval 0x{:x}) at pc=0x{:x}, MPP={:x}",
+                super::current_cpu_id(),
+                Thread::id(t),
+                if mcause & INTERRUPT_MASK != 0 {
+                    "interrupt"
+                } else {
+                    exception_name(mcause & 0x3f)
+                },
+                mcause,
+                mtval,
+                ctx.mepc,
+                (mstatus & super::MSTATUS_MPP_MASK) >> 11,
             );
             // A fault that reaches here is either taken in M-mode (a kernel
             // defect) or an interrupt without a handler. Unknown U-mode
