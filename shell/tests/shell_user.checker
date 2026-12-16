@@ -1,0 +1,29 @@
+
+// TOTAL-TIMEOUT: 300
+// NEWLINE-TIMEOUT: 120
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: user .* — killing process
+// COUNT: execve: replacing image with /fat/shell.elf == 1
+// COUNT: Hello, shell! == 1
+// COUNT: ^alpha == 1
+// COUNT: ^beta == 1
+// COUNT: ^from stdin == 1
+// COUNT: ^one == 1
+// COUNT: ^two == 1
+// SEND-AFTER: Hello, shell! :: echo alpha\r
+// SEND-AFTER: ^alpha :: echo betaQ\x7f\r
+// SEND-AFTER: ^beta :: echo "one; two"\r
+// SEND-AFTER: ^two :: echo "from stdin" > g; cat < g\r
+//
+// The `shell_user` image carries `/fat/shell.elf` and no `/fat/exec_app.elf`:
+// the embedded launcher's first `execve` fails with ENOENT and the second one
+// replaces pid 1 with the shell, so every command below runs in an ordinary
+// user process instead of the kernel app thread the `run_shell_check` image
+// boots. `execve: replacing image with /fat/shell.elf` is the kernel's own
+// record that the swap happened.
+//
+// `echo alpha` proves a command runs; `echo betaQ` followed by DEL proves the
+// raw-mode editor is still driven from userspace (a canonical discipline would
+// have eaten the DEL); `;` inside quotes stays one argument; `<` feeds the file
+// back through `cat` on stdin.
