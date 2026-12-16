@@ -380,6 +380,12 @@ class DirectiveParser(object):
     def parse(self, filename):
         with open(filename) as f:
             for line in f:
+                # A blank line is layout, not the end of the directive block.
+                # Breaking on one silently disabled every directive below it,
+                # which left `total_timeout` at its "never" default and turned
+                # one hung guest into a job that only the job timeout ended.
+                if not line.strip():
+                    continue
                 m = CHECK_FAIL.match(line)
                 if m:
                     self.checker.add_check_fail(re.compile(m.group(1)))
