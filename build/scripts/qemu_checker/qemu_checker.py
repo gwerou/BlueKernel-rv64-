@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import os
+import signal
 import sys
 import re
 import subprocess
@@ -247,13 +248,42 @@ class Checker(object):
         except asyncio.TimeoutError:
             pass
 
+    async def stop(self, process):
+        """Stop QEMU and reap it without ever blocking the build.
+
+        The runner script `exec`s QEMU, so the child pid is the emulator and
+        the emulator holds the write end of our stdout pipe. A `SIGKILL` that
+        cannot be delivered (a wedged emulator, a stalled pipe) used to leave
+        `communicate()` waiting on an EOF that never came, which turned a
+        failed check into a job that only the 90 minute job timeout could end.
+        The session is terminated as a group, and the drain is bounded: the
+        verdict has already been decided at this point, so a guest that refuses
+        to die must not be able to suppress it.
+        """
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        try:
+            async with asyncio.timeout(30):
+                await process.communicate()
+        except (asyncio.TimeoutError, ProcessLookupError):
+            LOGGER.error('QEMU did not exit after SIGKILL; leaving it behind')
+
     async def go(self):
+        # `start_new_session` gives the check its own process group so a
+        # timeout can tear down everything the runner started, not just the
+        # leader.
         process = await asyncio.create_subprocess_exec(
             self.script,
             cwd=self.test_dir,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT)
+            stderr=subprocess.STDOUT,
+            start_new_session=True)
         succ = False
         try:
             async with asyncio.timeout(delay=self.total_timeout):
@@ -299,25 +329,18 @@ class Checker(object):
             LOGGER.error('Check Timeout')
             self.timed_out = True
             succ = False
-        try:
-            process.kill()
-        except Exception:
-            pass
-        finally:
-            # Drain piped output so a paused StreamReader cannot prevent the
-            # subprocess transport from closing after QEMU has been killed.
-            await process.communicate()
+        # Decide and report before touching the emulator: a check that has
+        # already failed must leave its verdict in the log even if QEMU turns
+        # out to be unkillable.
         LOGGER.info('Successful lines:')
         for line in self.succ_lines:
             LOGGER.info(line.strip())
         LOGGER.info('Failed lines:')
         for line in self.fail_lines:
             LOGGER.info(line.strip())
-        if succ:
-            LOGGER.info('Passed check')
-            return 0
-        LOGGER.info('Failed check')
-        return -1
+        LOGGER.info('Passed check' if succ else 'Failed check')
+        await self.stop(process)
+        return 0 if succ else -1
 
 
 CHECK_FAIL = re.compile(r'^//\s*CHECK-FAIL:\s*(.*)$')
