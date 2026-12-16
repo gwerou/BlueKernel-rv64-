@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+extern crate libc;
 extern crate librs;
 extern crate rsrt;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Write},
     os::fd::IntoRawFd,
     thread,
 };
@@ -94,19 +95,62 @@ impl Drop for RawMode {
     }
 }
 
+/// Where the shell keeps its command history between boots. The FAT volume
+/// is persistent on `qemu_riscv64`; boards without one fall back to the
+/// current directory.
+fn history_path() -> &'static str {
+    if fs::metadata("/fat")
+        .map(|meta| meta.is_dir())
+        .unwrap_or(false)
+    {
+        "/fat/shell_history.txt"
+    } else {
+        ".shell_history"
+    }
+}
+
+fn load_history(editor: &mut Editor) {
+    let Ok(contents) = fs::read_to_string(history_path()) else {
+        return;
+    };
+    for line in contents.lines() {
+        editor.push_history(line.as_bytes());
+    }
+}
+
+fn record_history(line: &str) {
+    if line.is_empty() {
+        return;
+    }
+    let path = history_path();
+    if let Ok(contents) = fs::read_to_string(path)
+        && contents.lines().last() == Some(line)
+    {
+        return;
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{}", line);
+    }
+}
+
 fn shell_loop() {
     let mut editor = Editor::new();
+    load_history(&mut editor);
     let mut console = Console;
-    let mut stdin = io::stdin();
     'session: loop {
         let _ = console.write_bytes(b"> ");
         let mut byte = [0u8; 1];
         loop {
-            match stdin.read(&mut byte) {
-                Ok(0) => break 'session,
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break 'session,
+            let n = unsafe { libc::read(0, byte.as_mut_ptr().cast::<libc::c_void>(), byte.len()) };
+            if n == 0 {
+                break 'session;
+            }
+            if n < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break 'session;
             }
             match editor.feed(byte[0]) {
                 Event::Idle => {}
@@ -127,6 +171,7 @@ fn shell_loop() {
                     let _ = console.write_bytes(b"\r\n");
                     let line = String::from_utf8_lossy(editor.line()).into_owned();
                     editor.reset();
+                    record_history(&line);
                     if !run_line(&line) {
                         break 'session;
                     }

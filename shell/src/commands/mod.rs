@@ -19,6 +19,7 @@ pub mod cmp;
 pub mod cp;
 pub mod dealloc;
 pub mod echo;
+pub mod exit;
 pub mod free;
 pub mod help;
 pub mod ls;
@@ -62,7 +63,7 @@ pub static COMMANDS: Map<&'static str, CommandInfo> = phf_map! {
     },
     "echo" => CommandInfo {
         handler: echo::command,
-        description: "Write arguments to the standard output, usage: echo [parameters...] / [>] [file]",
+        description: "Write arguments to the standard output, usage: echo [parameters...]",
     },
     "free" => CommandInfo {
         handler: free::command,
@@ -119,6 +120,10 @@ pub static COMMANDS: Map<&'static str, CommandInfo> = phf_map! {
     "umount" => CommandInfo {
         handler: umount::command,
         description: "Unmount filesystems, usage: umout <path>",
+    },
+    "exit" => CommandInfo {
+        handler: exit::command,
+        description: "Exit the shell",
     },
     "alloc" => CommandInfo {
         handler: crate::commands::alloc::command,

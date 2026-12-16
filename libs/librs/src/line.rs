@@ -162,6 +162,39 @@ impl Editor {
         self.cursor
     }
 
+    /// Number of lines kept in the history ring.
+    pub fn history_count(&self) -> usize {
+        self.history_count
+    }
+
+    /// History entry `index` in chronological order (0 is the oldest).
+    pub fn history_line(&self, index: usize) -> Option<&[u8]> {
+        if index >= self.history_count {
+            return None;
+        }
+        Some(self.history_entry(self.history_count - 1 - index))
+    }
+
+    /// Add `line` to the history ring without editing the current line.
+    ///
+    /// Used to restore a previously saved history; consecutive duplicates
+    /// are skipped just like [`Editor::remember`] does for submissions.
+    pub fn push_history(&mut self, line: &[u8]) {
+        if line.is_empty() || line.len() > MAX_LINE {
+            return;
+        }
+        if self.history_count > 0 && self.history_entry(0) == line {
+            return;
+        }
+        let slot = self.history_next;
+        self.history[slot][..line.len()].copy_from_slice(line);
+        self.history_len[slot] = line.len();
+        self.history_next = (slot + 1) % MAX_HISTORY;
+        if self.history_count < MAX_HISTORY {
+            self.history_count += 1;
+        }
+    }
+
     /// Forget the current line and any history walk.
     ///
     /// Call this after consuming a submitted line, or after `Ctrl-C`, so the

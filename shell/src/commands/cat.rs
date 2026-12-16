@@ -14,17 +14,12 @@
 
 use std::{
     fs::File,
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Write},
 };
 
 pub fn command(args: &[&str]) -> Result<(), String> {
     if args.is_empty() {
-        for line in io::stdin().lines() {
-            println!(
-                "{}",
-                line.map_err(|e| format!("reading stdin failed: {}", e))?
-            );
-        }
+        copy_stdin()?;
         return Ok(());
     }
     for filename in args {
@@ -39,4 +34,30 @@ pub fn command(args: &[&str]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Copy descriptor 0 to stdout without going through `std::io::stdin`'s
+/// buffered reader, whose read-ahead would otherwise leak bytes across a
+/// shell redirection into the next command.
+fn copy_stdin() -> Result<(), String> {
+    let mut buf = [0u8; 256];
+    loop {
+        let n = unsafe { libc::read(0, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+        if n > 0 {
+            io::stdout()
+                .write_all(&buf[..n as usize])
+                .map_err(|e| format!("writing stdout failed: {}", e))?;
+        } else if n == 0 {
+            break;
+        } else {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("reading stdin failed: {}", error));
+        }
+    }
+    io::stdout()
+        .flush()
+        .map_err(|e| format!("writing stdout failed: {}", e))
 }
