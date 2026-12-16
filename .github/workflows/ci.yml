@@ -172,6 +172,17 @@ jobs:
             --board "$BOARD" \
             --build-type "$BUILD_TYPE" \
             --syscall-mode "$SYSCALL_MODE"
+      # TEMPORARY: the release.swi kernel image, so a failing check can be
+      # analysed offline against the exact binary that produced it.
+      - name: Upload kernel image
+        if: always() && matrix.build_type == 'release' && matrix.syscall_mode == 'swi'
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-elf-swi
+          path: out/qemu_riscv64.release.swi/qemu.elf
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: warn
   miri:
     name: MIRI check
     needs: resolve-dependencies
