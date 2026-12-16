@@ -188,9 +188,7 @@ fn neg(e: error::Error) -> c_long {
 
 /// Round a byte count up to whole pages; a zero-byte request still gets one.
 fn page_round(len: usize) -> Option<usize> {
-    len.max(1)
-        .checked_add(PAGE - 1)
-        .map(|n| n & !(PAGE - 1))
+    len.max(1).checked_add(PAGE - 1).map(|n| n & !(PAGE - 1))
 }
 
 // ---------------------------------------------------------------- user heap
@@ -354,12 +352,7 @@ fn copy_user_bytes(
 /// Bring every page of `[va, va + len)` into the page table: an absent page
 /// inside an anonymous VMA is backed with a zeroed frame, any other absent
 /// page is a bad pointer.
-fn fault_in(
-    space: &AddressSpace,
-    root: usize,
-    va: usize,
-    len: usize,
-) -> Result<(), error::Error> {
+fn fault_in(space: &AddressSpace, root: usize, va: usize, len: usize) -> Result<(), error::Error> {
     let end = va.checked_add(len).ok_or(error::code::EFAULT)?;
     let mut page = va & !(PAGE - 1);
     while page < end {
@@ -440,13 +433,7 @@ fn do_mkdir(root: usize, path: usize, mode: mode_t) -> c_long {
 
 /// `mount` carries three paths; its `_data` argument is ignored by the VFS and
 /// is never staged.
-fn do_mount(
-    root: usize,
-    source: usize,
-    target: usize,
-    fstype: usize,
-    flags: c_ulong,
-) -> c_long {
+fn do_mount(root: usize, source: usize, target: usize, fstype: usize, flags: c_ulong) -> c_long {
     let mut source_buf = [0u8; PATH_MAX];
     let mut target_buf = [0u8; PATH_MAX];
     let mut fstype_buf = [0u8; PATH_MAX];
