@@ -496,6 +496,26 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                 ctx.mepc,
                 (mstatus & super::MSTATUS_MPP_MASK) >> 11,
             );
+            // The registers a trap that reached M-mode by accident leaves
+            // behind: a kernel running on a user stack shows up as `sp` inside
+            // the user range, and `mscratch == 0` says the entry swap found no
+            // kernel stack to switch to. Without them a `store/AMO access
+            // fault` below a user `sp` reads as a mystery in a CI log.
+            let (sp, mscratch, satp): (usize, usize, usize);
+            unsafe {
+                core::arch::asm!("mv {}, sp", out(reg) sp, options(nostack, nomem));
+                core::arch::asm!("csrr {}, mscratch", out(reg) mscratch,
+                                 options(nostack, nomem));
+                core::arch::asm!("csrr {}, satp", out(reg) satp,
+                                 options(nostack, nomem));
+            };
+            crate::kearly_println!(
+                "[C#{}] trap context: sp=0x{:x} mscratch=0x{:x} satp=0x{:x}",
+                super::current_cpu_id(),
+                sp,
+                mscratch,
+                satp,
+            );
             // A fault that reaches here is either taken in M-mode (a kernel
             // defect) or an interrupt without a handler. Unknown U-mode
             // synchronous exceptions were retired by the arm above.
