@@ -15,7 +15,7 @@
 extern crate librs;
 extern crate rsrt;
 use std::{
-    fs::OpenOptions,
+    fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::fd::IntoRawFd,
     thread,
@@ -142,6 +142,7 @@ fn shell_loop() {
 enum Token {
     Word(String),
     Semicolon,
+    Pipe,
     RedirectIn,
     RedirectOut,
     RedirectAppend,
@@ -167,9 +168,58 @@ fn run_line(line: &str) -> bool {
     true
 }
 
-/// Run one command with its redirections applied to this thread's fds.
+/// Run one command (possibly a pipeline) with its redirections applied to
+/// this thread's fds.
 fn run_command(tokens: &[Token]) -> bool {
-    let (words, _redirections) = match apply_redirections(tokens) {
+    let stages: Vec<&[Token]> = tokens.split(|token| matches!(token, Token::Pipe)).collect();
+    if stages.iter().any(|stage| stage.is_empty()) {
+        println!("Error: missing command in pipeline");
+        return true;
+    }
+    if stages.len() == 1 {
+        return run_stage(stages[0], None, None);
+    }
+
+    let mut temp_files = TempFiles { paths: Vec::new() };
+    let last = stages.len() - 1;
+    let mut input_path: Option<String> = None;
+    for (index, stage) in stages.iter().enumerate() {
+        let output_path = if index < last {
+            let path = format!(".bk_shell_pipe_{}", index);
+            if let Err(error) = File::create(&path) {
+                println!("Error: cannot create pipeline buffer '{}': {}", path, error);
+                return true;
+            }
+            temp_files.paths.push(path.clone());
+            Some(path)
+        } else {
+            None
+        };
+        if !run_stage(stage, input_path.as_deref(), output_path.as_deref()) {
+            return false;
+        }
+        input_path = output_path;
+    }
+    true
+}
+
+/// Temporary files backing the stages of a synchronous pipeline.
+struct TempFiles {
+    paths: Vec<String>,
+}
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Run one pipeline stage, wiring its stdin/stdout to the previous/next stage
+/// unless the stage itself has an explicit `<`/`>`/`>>` for that descriptor.
+fn run_stage(tokens: &[Token], pipe_in: Option<&str>, pipe_out: Option<&str>) -> bool {
+    let (words, _redirections) = match apply_redirections(tokens, pipe_in, pipe_out) {
         Ok(result) => result,
         Err(error) => {
             println!("Error: {}", error);
@@ -214,19 +264,26 @@ impl Drop for Redirections {
     }
 }
 
-/// Collect the words of one command and apply its `<`, `>` and `>>` operators.
+/// Collect the words of one pipeline stage and apply its `<`, `>` and `>>`
+/// operators plus any pipeline wiring.
 ///
 /// Each target is opened and installed with `dup2`; the descriptor it replaced
 /// is kept in [`Redirections`] so the prompt regains the console when the
-/// command returns, even on an error path.
-fn apply_redirections(tokens: &[Token]) -> Result<(Vec<String>, Redirections), String> {
+/// stage returns, even on an error path.
+fn apply_redirections(
+    tokens: &[Token],
+    pipe_in: Option<&str>,
+    pipe_out: Option<&str>,
+) -> Result<(Vec<String>, Redirections), String> {
     let mut words = Vec::new();
     let mut redirections = Redirections::new();
+    let mut has_stdin = false;
+    let mut has_stdout = false;
     let mut iter = tokens.iter();
     while let Some(token) = iter.next() {
         match token {
             Token::Word(word) => words.push(word.clone()),
-            Token::Semicolon => {}
+            Token::Semicolon | Token::Pipe => {}
             Token::RedirectIn | Token::RedirectOut | Token::RedirectAppend => {
                 let Some(Token::Word(path)) = iter.next() else {
                     return Err("missing file after redirection".to_string());
@@ -239,38 +296,61 @@ fn apply_redirections(tokens: &[Token]) -> Result<(Vec<String>, Redirections), S
                 let mut options = OpenOptions::new();
                 match token {
                     Token::RedirectIn => {
+                        has_stdin = true;
                         options.read(true);
                     }
                     Token::RedirectOut => {
+                        has_stdout = true;
                         options.write(true).create(true).truncate(true);
                     }
                     _ => {
+                        has_stdout = true;
                         options.write(true).create(true).append(true);
                     }
                 }
-                let file = options
-                    .open(path)
-                    .map_err(|e| format!("cannot open '{}': {}", path, e))?;
-                let fd = file.into_raw_fd();
-                let backup = librs::unistd::dup(target);
-                if backup < 0 {
-                    librs::unistd::close(fd);
-                    return Err(format!("cannot save descriptor {}: {}", target, backup));
-                }
-                if librs::unistd::dup2(fd, target) < 0 {
-                    librs::unistd::close(backup);
-                    librs::unistd::close(fd);
-                    return Err(format!(
-                        "cannot redirect descriptor {} to '{}'",
-                        target, path
-                    ));
-                }
-                librs::unistd::close(fd);
-                redirections.saved.push((target, backup));
+                install_redirection(&mut redirections, &mut options, target, path)?;
             }
         }
     }
+    if !has_stdin && let Some(path) = pipe_in {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        install_redirection(&mut redirections, &mut options, 0, path)?;
+    }
+    if !has_stdout && let Some(path) = pipe_out {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        install_redirection(&mut redirections, &mut options, 1, path)?;
+    }
     Ok((words, redirections))
+}
+
+fn install_redirection(
+    redirections: &mut Redirections,
+    options: &mut OpenOptions,
+    target: i32,
+    path: &str,
+) -> Result<(), String> {
+    let file = options
+        .open(path)
+        .map_err(|e| format!("cannot open '{}': {}", path, e))?;
+    let fd = file.into_raw_fd();
+    let backup = librs::unistd::dup(target);
+    if backup < 0 {
+        librs::unistd::close(fd);
+        return Err(format!("cannot save descriptor {}: {}", target, backup));
+    }
+    if librs::unistd::dup2(fd, target) < 0 {
+        librs::unistd::close(backup);
+        librs::unistd::close(fd);
+        return Err(format!(
+            "cannot redirect descriptor {} to '{}'",
+            target, path
+        ));
+    }
+    librs::unistd::close(fd);
+    redirections.saved.push((target, backup));
+    Ok(())
 }
 
 /// Split a command line into words and operators.
@@ -278,8 +358,8 @@ fn apply_redirections(tokens: &[Token]) -> Result<(Vec<String>, Redirections), S
 /// Whitespace separates words. Single quotes keep every character literal,
 /// double quotes allow `\"`, `\\`, `\$` and ``\` `` escapes, and a backslash
 /// outside quotes makes the next character literal. Outside quotes `;` splits
-/// commands, `<`/`>`/`>>` redirect, and a `#` at the start of a word starts a
-/// comment that runs to the end of the line.
+/// commands, `|` separates pipeline stages, `<`/`>`/`>>` redirect, and a `#`
+/// at the start of a word starts a comment that runs to the end of the line.
 fn tokenize(input: &str) -> Result<Vec<Token>, String> {
     let mut tokens = Vec::new();
     let mut word = String::new();
@@ -333,6 +413,10 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 ';' => {
                     push_word(&mut tokens, &mut word, &mut in_word);
                     tokens.push(Token::Semicolon);
+                }
+                '|' => {
+                    push_word(&mut tokens, &mut word, &mut in_word);
+                    tokens.push(Token::Pipe);
                 }
                 '<' => {
                     push_word(&mut tokens, &mut word, &mut in_word);
