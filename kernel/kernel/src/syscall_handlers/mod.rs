@@ -1036,9 +1036,11 @@ fn execve_impl(
 
         // --- 5. Commit: swap address space + overwrite saved context -------
         let _irq = crate::support::DisableInterruptGuard::new();
+        crate::kearly_println!("[execve] m1 irq off");
         // Capture the new root PA before `new_aspace` is moved into the process.
         let new_aspace_root = new_aspace.root_address();
         let _old_aspace = proc.replace_address_space(new_aspace);
+        crate::kearly_println!("[execve] m2 address space replaced");
 
         #[cfg(target_arch = "riscv64")]
         let frame = current.initial_context_ptr();
@@ -1047,6 +1049,7 @@ fn execve_impl(
         #[cfg(target_arch = "aarch64")]
         let frame = arch::Context::current_el0_svc_frame();
         unsafe { &mut *frame }.replace_current_user_image(pc, sp);
+        crate::kearly_println!("[execve] m3 frame patched");
 
         // The frame the returning `mret` reads is chosen by the trap handler,
         // not by this call. Print what was patched and where, so a return that
@@ -1068,13 +1071,16 @@ fn execve_impl(
         #[cfg(enable_vfs)]
         {
             proc.fd_manager().irqsave_lock().close_cloexec_fds();
+        crate::kearly_println!("[execve] m4 cloexec closed");
         }
 
         // Keep the startup mappings live until address-space ownership is available.
         core::mem::forget(loaded);
+        crate::kearly_println!("[execve] m5 loader forgotten");
 
         // --- 7. Activate the NEW address space for the eret return ---------
         arch::switch_user_address_space(Some(old_root), Some(new_aspace_root));
+        crate::kearly_println!("[execve] m6 satp switched");
 
         // `old_aspace` drops here (after the irqsave guard releases): its Arc
         // refcount falls, and with no sibling threads holding it the old page
@@ -1082,6 +1088,7 @@ fn execve_impl(
         // any core that had loaded it — handled by the address-space reclaim
         // path, not here.
         log::info!("execve: new image at pc={:#x} sp={:#x}", pc, sp);
+        crate::kearly_println!("[execve] m7 logged, returning");
         0
     }
 }
