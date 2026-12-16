@@ -1,4 +1,3 @@
-
 // TOTAL-TIMEOUT: 420
 // ASSERT-SUCC: Done kernel unittests
 // ASSERT-FAIL: Oops:
