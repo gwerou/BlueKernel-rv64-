@@ -1,0 +1,28 @@
+// TOTAL-TIMEOUT: 300
+// NEWLINE-TIMEOUT: 120
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: user .* — killing process
+// COUNT: user thread exiting with status 0x465041 == 1
+// COUNT: ^alpha == 1
+// COUNT: BlueOS kernel shell commands: == 1
+// COUNT: ^beta == 1
+// COUNT: ^gamma == 2
+// SEND-AFTER: user thread exiting with status 0x465041 :: echo alpha\r
+// SEND-AFTER: ^alpha :: help\r
+// SEND-AFTER: BlueOS kernel shell commands: :: echo betaX\x7f\r
+// SEND-AFTER: ^beta :: ec\t gamma\r
+// SEND-AFTER: ^gamma :: \x1b[A\r
+//
+// The RV64 `shell` image is a kernel with the shell linked in as its app:
+// `rsrt_std`'s `.bk_app_array` entry becomes a thread in `init_apps`, so the
+// prompt comes up without a FAT execve. The image is booted with the populated
+// `user_app_fat` because the FAT mount is required on this board, and the fork
+// smoke cold-started from `/fat/exec_app.elf` is awaited first so its exit
+// logs cannot split the shell's lines.
+//
+// `echo alpha` proves a command runs. The rest drives the raw-mode editor:
+// `echo betaX` followed by DEL must print `beta` (the kernel's canonical
+// discipline would have eaten the DEL itself, so only the user-side editor
+// can produce that line); `ec` + TAB must complete to `echo` and run; and the
+// up-arrow must recall the previous command so `gamma` prints a second time.

@@ -328,11 +328,25 @@ COUNT = re.compile(r'^//\s*COUNT:\s*(.*?)\s*==\s*(\d+)\s*$')
 SUCCEED_ON_COUNTS = re.compile(r'^//\s*SUCCEED-ON-COUNTS\s*$')
 # `// SEND-AFTER: <line regex> :: <text>` — the text is written to QEMU's stdin
 # after the first line matching the regex. Under `-nographic` that stdin is the
-# guest's serial line, so the text is what a terminal would type; `\n` and `\r`
-# are unescaped, and a terminal sends CR, not LF, when Enter is pressed.
+# guest's serial line, so the text is what a terminal would type; `\r`, `\n`,
+# `\t`, `\\` and `\xHH` are unescaped, and a terminal sends CR, not LF, when
+# Enter is pressed.
 SEND_AFTER = re.compile(r'^//\s*SEND-AFTER:\s*(.*?)\s*::\s*(.*?)\s*$')
+_SEND_ESCAPE = re.compile(r'\\(r|n|t|\\|x([0-9a-fA-F]{2}))')
 NEWLINE_TIMEOUT = re.compile(r'^//\s*NEWLINE-TIMEOUT:\s*(\d+)$')
 TOTAL_TIMEOUT = re.compile(r'^//\s*TOTAL-TIMEOUT:\s*(\d+)$')
+
+
+def unescape_send_text(text):
+    """Decode the byte escapes a SEND-AFTER payload types at the guest."""
+    named = {'r': '\r', 'n': '\n', 't': '\t', '\\': '\\'}
+
+    def replace(match):
+        if match.group(1) in named:
+            return named[match.group(1)]
+        return chr(int(match.group(2), 16))
+
+    return _SEND_ESCAPE.sub(replace, text)
 
 
 class DirectiveParser(object):
@@ -366,9 +380,8 @@ class DirectiveParser(object):
                     continue
                 m = SEND_AFTER.match(line)
                 if m:
-                    self.checker.add_send(
-                        re.compile(m.group(1)),
-                        m.group(2).replace('\\r', '\r').replace('\\n', '\n'))
+                    self.checker.add_send(re.compile(m.group(1)),
+                                          unescape_send_text(m.group(2)))
                     continue
                 if SUCCEED_ON_COUNTS.match(line):
                     self.checker.set_succeed_on_counts(True)

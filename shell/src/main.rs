@@ -34,6 +34,10 @@ fn main() {
         .name("shell".to_string())
         .stack_size(65536)
         .spawn(move || {
+            // Take the console before the greeting goes out: a reader that
+            // starts typing as soon as it sees the banner must already be
+            // talking to a raw, unechoed line rather than the canonical one.
+            let _raw = RawMode::enter(0);
             println!("Hello, shell!");
             shell_loop();
         })
@@ -89,7 +93,6 @@ impl Drop for RawMode {
 }
 
 fn shell_loop() {
-    let _raw = RawMode::enter(0);
     let mut editor = Editor::new();
     let mut console = Console;
     let mut stdin = io::stdin();

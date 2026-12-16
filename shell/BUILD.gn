@@ -16,6 +16,7 @@ import("//build/boards/${board}.gni")
 import("//build/templates/reload_autoconf_and_build.gni")
 import("//build/templates/rust.gni")
 import("//build/toolchain/blueos.gni")
+import("//kernel/scal/features.gni")
 
 reload_autoconf_and_build("shell") {
   app_conf = [ "app.conf" ]
@@ -44,4 +45,25 @@ gen_qemu_runner("shell_runner") {
   net_args = qemu_net_args
   block_img = "shell_block.img"
   block_args = qemu_block_args
+}
+
+# On RV64 the FAT mount is required, so the shell image can only boot with a
+# populated filesystem attached, and that same image cold-starts its user-mode
+# payload from the disk. Boot it with `user_app_fat` and drive the prompt and
+# the raw-mode editor from a QEMU check instead of only compiling it.
+if (board == "qemu_riscv64" && syscall_mode != "linux_abi") {
+  gen_qemu_runner("shell_fat_runner") {
+    img = ":shell"
+    qemu = "$qemu_exe"
+    machine = "$qemu_machine"
+    qemu_args = qemu_extra_args
+    net_args = qemu_net_args
+    prebuilt_block_img = "//kernel/kernel:user_app_fat"
+    block_args = qemu_block_args
+  }
+
+  run_qemu_check("run_shell_check") {
+    runner = ":shell_fat_runner"
+    checker = "tests/shell.checker"
+  }
 }
