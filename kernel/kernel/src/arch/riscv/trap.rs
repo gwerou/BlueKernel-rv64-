@@ -518,6 +518,31 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
             // size added back to `ctx` is the `sp` it was executed with. Both
             // are needed to tell a bad base register from a bad stack.
             let faulting = unsafe { core::ptr::read_volatile(ctx.mepc as *const u32) };
+            // Which kernel function contains `pc`: absolute addresses alone say
+            // nothing without the map, but a delta from a known entry point is
+            // enough to name the function from the source.
+            macro_rules! delta {
+                ($($f:expr => $name:literal),* $(,)?) => {
+                    $(
+                        let base = $f as usize;
+                        if ctx.mepc >= base && ctx.mepc - base < 0x8000 {
+                            crate::kearly_println!("  pc is {} +{:#x}", $name, ctx.mepc - base);
+                        }
+                    )*
+                };
+            }
+            delta!(
+                trap_entry => "trap_entry",
+                handle_trap => "handle_trap",
+                handle_ecall => "handle_ecall",
+                handle_ecall_switch => "handle_ecall_switch",
+                might_switch_context => "might_switch_context",
+                handle_switch => "handle_switch",
+                crate::irq::leave_irq => "leave_irq",
+                crate::irq::enter_irq => "enter_irq",
+                crate::process::try_inject_signal => "try_inject_signal",
+                crate::mm::user_access::copy_to_user => "copy_to_user",
+            );
             crate::kearly_println!(
                 "[C#{}] faulting insn=0x{:08x} interrupted sp=0x{:x}",
                 super::current_cpu_id(),
