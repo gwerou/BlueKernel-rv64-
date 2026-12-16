@@ -10,12 +10,11 @@
 // COUNT: ^alpha == 1
 // COUNT: ^beta == 1
 // COUNT: ^from stdin == 1
-// COUNT: ^one == 1
-// COUNT: ^two == 1
+// COUNT: ^one; two == 1
 // SEND-AFTER: Hello, shell! :: echo alpha\r
 // SEND-AFTER: ^alpha :: echo betaQ\x7f\r
 // SEND-AFTER: ^beta :: echo "one; two"\r
-// SEND-AFTER: ^two :: echo "from stdin" > g; cat < g\r
+// SEND-AFTER: ^one; two :: echo "from stdin" > /fat/g; cat < /fat/g\r
 //
 // The `shell_user` image carries `/fat/shell.elf` and no `/fat/exec_app.elf`:
 // the embedded launcher's first `execve` fails with ENOENT and the second one
@@ -30,5 +29,6 @@
 //
 // `echo alpha` proves a command runs; `echo betaQ` followed by DEL proves the
 // raw-mode editor is still driven from userspace (a canonical discipline would
-// have eaten the DEL); `;` inside quotes stays one argument; `<` feeds the file
+// have eaten the DEL); `;` inside quotes stays one argument, so the reply is a
+// single `one; two` line; `<` feeds a file under `/fat` (the writable volume)
 // back through `cat` on stdin.
