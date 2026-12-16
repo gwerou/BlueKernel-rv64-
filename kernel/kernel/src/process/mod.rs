@@ -190,18 +190,17 @@ pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
             core::mem::size_of::<crate::arch::riscv::Context>(),
         )
     };
-    let delivered = crate::mm::user_access::copy_to_user(
+    let written = crate::mm::user_access::copy_to_user(
         root,
         frame_addr + core::mem::offset_of!(SignalFrame, ctx),
         ctx_bytes,
-    )
-    .is_ok() && crate::mm::user_access::copy_to_user(
+    );
+    let signo_written = crate::mm::user_access::copy_to_user(
         root,
         frame_addr + core::mem::offset_of!(SignalFrame, signo),
         &signo.to_ne_bytes(),
-    )
-    .is_ok();
-    if !delivered {
+    );
+    if written.is_err() || signo_written.is_err() {
         // The user stack will not take the frame. Leave `ctx` alone so the
         // fault that asked for the signal remains the reported cause.
         return false;
