@@ -60,7 +60,10 @@ blueos_board("qemu_riscv64") {
     "//kernel/kernel:run_framebuffer_check",
   ]
   if (syscall_mode != "linux_abi") {
-    _check_all += [ "//shell:run_shell_check" ]
+    _check_all += [
+      "//shell:run_shell_check",
+      "//shell:run_shell_user_check",
+    ]
   }
   check_all = filter_exclude(_check_all, [ "//kernel/adapter*" ])
 }

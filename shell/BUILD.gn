@@ -98,4 +98,30 @@ if (board == "qemu_riscv64" && syscall_mode != "linux_abi") {
     runner = ":shell_fat_runner"
     checker = "tests/shell.checker"
   }
+
+  # The same shell, but booted the way a program is supposed to be booted: the
+  # kernel image carries no application, and the embedded launcher falls back
+  # from the missing `/fat/exec_app.elf` to `/fat/shell.elf`, so pid 1 becomes
+  # the shell in user mode with `/dev/console` on fds 0/1/2. `fork`/`execve`
+  # are usable from here; they are refused for the kernel-app shell above.
+  gen_fat_image("shell_user_fat") {
+    exe = ":shell_user"
+    exe_dst = "shell.elf"
+    size = "32MiB"
+  }
+
+  gen_qemu_runner("shell_user_runner") {
+    img = "//kernel/kernel:kernel_image"
+    qemu = "$qemu_exe"
+    machine = "$qemu_machine"
+    qemu_args = qemu_extra_args
+    net_args = qemu_net_args
+    prebuilt_block_img = ":shell_user_fat"
+    block_args = qemu_block_args
+  }
+
+  run_qemu_check("run_shell_user_check") {
+    runner = ":shell_user_runner"
+    checker = "tests/shell_user.checker"
+  }
 }
