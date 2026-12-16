@@ -1,9 +1,11 @@
 
-// TOTAL-TIMEOUT: 300
-// NEWLINE-TIMEOUT: 120
+// TOTAL-TIMEOUT: 120
+// NEWLINE-TIMEOUT: 60
 // SUCCEED-ON-COUNTS
 // ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
 // ASSERT-FAIL: user .* — killing process
+// ASSERT-FAIL: execve: loader pipeline failed
 // COUNT: execve: replacing image with /fat/shell.elf == 1
 // COUNT: Hello, shell! == 1
 // COUNT: ^alpha == 1
@@ -22,6 +24,10 @@
 // user process instead of the kernel app thread the `run_shell_check` image
 // boots. `execve: replacing image with /fat/shell.elf` is the kernel's own
 // record that the swap happened.
+//
+// A trap, a loader failure or a retired user process ends the check at once:
+// those are kernel-side verdicts, and waiting for the prompt to appear after
+// one of them would only turn a bug into a timeout.
 //
 // `echo alpha` proves a command runs; `echo betaQ` followed by DEL proves the
 // raw-mode editor is still driven from userspace (a canonical discipline would
