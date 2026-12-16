@@ -1,6 +1,11 @@
-// TOTAL-TIMEOUT: 180
+
+// TOTAL-TIMEOUT: 420
 // ASSERT-SUCC: Done kernel unittests
 // ASSERT-FAIL: Oops:
 // Shared QEMU CI hosts also compile the rest of `check_all` in parallel; the
 // guest can be starved of host CPU for well over a minute before it prints its
 // first line, so the cap only guards against a hung guest, not slow hardware.
+// The `dsc` profile runs the same 397 tests far slower than `swi` does (340
+// tests in 175s observed, against 7s for the whole suite there), so the old
+// 180s cap cut a suite that was still making progress. Completion is asserted
+// by the success line above, so a longer cap costs nothing on a healthy guest.
