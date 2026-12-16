@@ -544,7 +544,7 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
             macro_rules! delta {
                 ($($f:expr => $name:literal),* $(,)?) => {
                     $(
-                        let base = $f as usize;
+                        let base = $f as *const () as usize;
                         if ctx.mepc >= base && ctx.mepc - base < 0x8000 {
                             crate::kearly_println!("  pc is {} +{:#x}", $name, ctx.mepc - base);
                         }
