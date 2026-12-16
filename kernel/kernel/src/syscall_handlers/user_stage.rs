@@ -186,6 +186,14 @@ fn neg(e: error::Error) -> c_long {
     e.to_errno() as c_long
 }
 
+/// Give back a reservation that was never published to user code. Best effort:
+/// there is no caller to report a walk-back failure to.
+fn abandon(space: &AddressSpace, start: usize, len: usize) {
+    if space.release_range(start, len).is_err() {
+        log::warn!("user heap: failed to release [0x{:x}, +0x{:x})", start, len);
+    }
+}
+
 /// Round a byte count up to whole pages; a zero-byte request still gets one.
 fn page_round(len: usize) -> Option<usize> {
     len.max(1).checked_add(PAGE - 1).map(|n| n & !(PAGE - 1))
@@ -239,7 +247,7 @@ fn heap_alloc(out: usize, size: usize, align: usize) -> c_long {
     };
     if let Err(e) = user_access::copy_to_user(root, out, &start.to_ne_bytes()) {
         // Nothing was handed out yet: take the reservation back.
-        let _ = space.release_range(start, page_round(size).unwrap_or(PAGE));
+        abandon(&space, start, page_round(size).unwrap_or(PAGE));
         return neg(e);
     }
     0
@@ -308,15 +316,15 @@ fn heap_realloc(out: usize, old: usize, size: usize, align: usize) -> c_long {
     };
     let new_len = page_round(size).unwrap_or(PAGE);
     if let Err(e) = copy_user_bytes(&space, root, old, new, copy_len) {
-        let _ = space.release_range(new, new_len);
+        abandon(&space, new, new_len);
         return neg(e);
     }
     if let Err(e) = space.release_range(vma.start(), old_len) {
-        let _ = space.release_range(new, new_len);
+        abandon(&space, new, new_len);
         return neg(e);
     }
     if let Err(e) = user_access::copy_to_user(root, out, &new.to_ne_bytes()) {
-        let _ = space.release_range(new, new_len);
+        abandon(&space, new, new_len);
         return neg(e);
     }
     0
