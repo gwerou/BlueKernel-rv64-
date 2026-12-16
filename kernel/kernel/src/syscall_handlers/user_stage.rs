@@ -48,8 +48,8 @@ use crate::{
 };
 use alloc::sync::Arc;
 use blueos_header::syscalls::NR;
-use core::{alloc::Layout, mem::size_of, sync::atomic::AtomicUsize};
-use libc::{c_char, c_int, c_long, c_ulong, c_void, mode_t, size_t, timespec};
+use core::{alloc::Layout, ffi::c_ulong, mem::size_of, sync::atomic::AtomicUsize};
+use libc::{c_char, c_int, c_long, c_void, mode_t, size_t, timespec};
 
 /// Page granularity: the unit `AddressSpace` lays mappings down in.
 const PAGE: usize = 4096;
