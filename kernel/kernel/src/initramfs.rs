@@ -24,11 +24,7 @@
 
 use crate::{
     error::{code, Error},
-    vfs::{
-        dcache::Dcache,
-        inode_mode::{mode_t, InodeFileType, InodeMode},
-        path, FileOps,
-    },
+    vfs::{path, Dcache, FileOps, InodeFileType, InodeMode},
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
 use log::warn;
@@ -160,7 +156,7 @@ fn install(name: &str, mode: u32, data: &[u8]) -> Result<(), Error> {
             let file = path::open_path(
                 &full_path,
                 libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
-                perms as mode_t,
+                perms,
             )?;
             let mut written = 0usize;
             while written < data.len() {

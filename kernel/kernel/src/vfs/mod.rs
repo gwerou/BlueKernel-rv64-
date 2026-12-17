@@ -53,6 +53,11 @@ pub use file::{AccessMode, File, FileOps};
 pub use path::open_path;
 #[cfg(enable_net)]
 pub use sockfs::{alloc_sock_fd, free_sock_fd, get_sock_by_fd, sock_attach_to_fd};
+#[cfg(embedded_initramfs)]
+pub(crate) use {
+    dcache::Dcache,
+    inode_mode::{InodeFileType, InodeMode},
+};
 
 #[cfg(fatfs)]
 fn should_skip_fatfs_mount(policy: crate::boards::BlockStoragePolicy, error: Error) -> bool {
