@@ -430,6 +430,11 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
 impl<F: FrameAllocator> Drop for AddressSpaceState<F> {
     fn drop(&mut self) {
         if let Some(layout) = self.user_stack.take() {
+            log::info!(
+                "aspace drop: release stack 0x{:x}+0x{:x}",
+                layout.bottom(),
+                layout.size()
+            );
             // SAFETY: state destruction has exclusive access, the recorded
             // interval owns all its backing, and tables have never been active.
             unsafe {
@@ -439,6 +444,7 @@ impl<F: FrameAllocator> Drop for AddressSpaceState<F> {
                     || {},
                 );
             }
+            log::info!("aspace drop: stack released");
         }
     }
 }
