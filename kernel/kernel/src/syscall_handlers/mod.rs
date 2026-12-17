@@ -1008,6 +1008,8 @@ fn execve_impl(
         if new_aspace.init_user_stack(stack_size).is_err() {
             return -(libc::ENOMEM as c_long);
         }
+        #[cfg(target_arch = "riscv64")]
+        new_aspace.trace_table_health("execve-new-stack");
 
         let old_root = proc.address_space().root_address();
         let loaded = match load_user_elf(reader, &new_aspace, Some(old_root)) {
@@ -1020,6 +1022,8 @@ fn execve_impl(
 
         let pc = loaded.entry().get() as usize;
         log::info!("execve: image loaded, entry=0x{:x}", pc);
+        #[cfg(target_arch = "riscv64")]
+        new_aspace.trace_table_health("execve-new-loaded");
 
         // --- 4. Build the ELF startup stack frame (argc/argv/envp/auxv) ----
         //
@@ -1045,6 +1049,8 @@ fn execve_impl(
         };
         let sp = start.sp();
         log::info!("execve: stack built sp=0x{:x}, swapping aspace", sp);
+        #[cfg(target_arch = "riscv64")]
+        new_aspace.trace_table_health("execve-new-ready");
 
         // --- 5. Commit: swap address space + overwrite saved context -------
         let _irq = crate::support::DisableInterruptGuard::new();
@@ -1078,6 +1084,8 @@ fn execve_impl(
         );
 
         log::info!("execve: dropping old aspace");
+        #[cfg(target_arch = "riscv64")]
+        _old_aspace.trace_table_health("execve-old-before-drop");
         drop(_old_aspace);
         log::info!("execve: old aspace dropped");
         0
