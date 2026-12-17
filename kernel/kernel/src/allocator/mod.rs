@@ -34,13 +34,13 @@ use core::{alloc::GlobalAlloc, ptr};
 pub(crate) mod trace {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    const SLOTS: usize = 1024;
+    const SLOTS: usize = 2048;
     static RING: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
     #[inline]
     fn interesting(addr: usize) -> bool {
-        (0x81000000..0x81200000).contains(&addr)
+        (0x81000000..0x81a00000).contains(&addr)
     }
 
     #[inline]
