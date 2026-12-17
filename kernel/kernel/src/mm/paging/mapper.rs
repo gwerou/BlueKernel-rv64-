@@ -336,9 +336,19 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             if self.leaf_entry(va).is_some() {
                 return Err("owned range already mapped");
             }
-            let src_entry = src_mapper
-                .leaf_entry(va)
-                .ok_or("source range is not fully populated")?;
+            let src_entry = match src_mapper.leaf_entry(va) {
+                Some(entry) => entry,
+                None => {
+                    // RV64 backs anonymous VMAs with demand-zero pages: a page
+                    // the parent has not touched yet has no leaf there, so the
+                    // child must leave it absent too. Each side then faults in
+                    // its own zero frame independently.
+                    #[cfg(all(paging, target_arch = "riscv64"))]
+                    continue;
+                    #[cfg(not(all(paging, target_arch = "riscv64")))]
+                    return Err("source range is not fully populated");
+                }
+            };
             // The VMA records the reservation's initial flags only. Loader
             // segments are reprotected afterwards, so derive each destination
             // page's permissions from the live source PTE; using the VMA flags
