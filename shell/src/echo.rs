@@ -35,6 +35,8 @@ pub unsafe extern "C" fn main(
     argv: *const *const c_char,
     _envp: *const *const c_char,
 ) -> c_int {
+    let marker = b"ext-echo: main\n";
+    let _ = librs::unistd::write(1, marker.as_ptr(), marker.len());
     for index in 1..argc {
         if index > 1 {
             write_all(1, b" ");
