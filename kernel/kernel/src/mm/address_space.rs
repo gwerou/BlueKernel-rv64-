@@ -921,7 +921,13 @@ impl AddressSpace {
                         )
                     },
                 };
-                if mapped.is_err() {
+                if let Err(reason) = mapped {
+                    log::warn!(
+                        "fork: duplicate range 0x{:x}+0x{:x} failed: {}",
+                        start,
+                        len,
+                        reason
+                    );
                     state.vmas.remove(&start);
                     return Err(error::code::ENOMEM);
                 }
