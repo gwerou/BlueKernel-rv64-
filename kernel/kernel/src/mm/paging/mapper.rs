@@ -458,6 +458,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
     ) {
         let start = virt.into_raw();
         let end = start.checked_add(len).expect("owned range overflow");
+        log::info!("rel: start 0x{:x}+0x{:x}", start, len);
         for va in (start..end).step_by(P::PAGE_SIZE) {
             if let Some(slot) = self.existing_slot(va) {
                 let entry = unsafe { slot.read() };
@@ -469,6 +470,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             }
         }
         synchronize();
+        log::info!("rel: cleared");
         for va in (start..end).step_by(P::PAGE_SIZE) {
             if let Some(slot) = self.existing_slot(va) {
                 let entry = unsafe { slot.read() };
@@ -500,6 +502,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                 }
             }
         }
+        log::info!("rel: data done");
         // Disconnect empty tables but keep their storage until walk-cache
         // invalidation completes. The retired page's first word stores a PFN
         // link with invalid descriptor bits, never a writable live mapping.
@@ -512,6 +515,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             }
             va += (span - (va & (span - 1))).min(end - va);
         }
+        log::info!("rel: pruned retired=0x{:x}", retired);
         if retired != 0 {
             synchronize();
             while retired != 0 {
@@ -527,6 +531,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                 }
             }
         }
+        log::info!("rel: done");
     }
 
     unsafe fn prune_empty_path(&mut self, va: usize, retired: &mut usize) {
