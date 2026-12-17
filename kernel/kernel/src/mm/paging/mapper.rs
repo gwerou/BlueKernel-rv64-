@@ -458,7 +458,6 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
     ) {
         let start = virt.into_raw();
         let end = start.checked_add(len).expect("owned range overflow");
-        log::info!("rel: start 0x{:x}+0x{:x}", start, len);
         for va in (start..end).step_by(P::PAGE_SIZE) {
             if let Some(slot) = self.existing_slot(va) {
                 let entry = unsafe { slot.read() };
@@ -470,7 +469,6 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             }
         }
         synchronize();
-        log::info!("rel: cleared");
         let mut freed_count = 0usize;
         for va in (start..end).step_by(P::PAGE_SIZE) {
             if let Some(slot) = self.existing_slot(va) {
@@ -507,7 +505,6 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                 }
             }
         }
-        log::info!("rel: data done freed={}", freed_count);
         // Disconnect empty tables but keep their storage until walk-cache
         // invalidation completes. The retired page's first word stores a PFN
         // link with invalid descriptor bits, never a writable live mapping.
@@ -520,7 +517,6 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             }
             va += (span - (va & (span - 1))).min(end - va);
         }
-        log::info!("rel: pruned retired=0x{:x}", retired);
         if retired != 0 {
             synchronize();
             while retired != 0 {
@@ -536,7 +532,6 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                 }
             }
         }
-        log::info!("rel: done");
     }
 
     unsafe fn prune_empty_path(&mut self, va: usize, retired: &mut usize) {
@@ -557,12 +552,25 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         for level in (1..=depth).rev() {
             let ptr =
                 kernel_phys_to_virt(PhysicalAddress::new(tables[level])).into_raw() as *mut usize;
-            let nonempty = unsafe {
-                core::slice::from_raw_parts(ptr, P::PAGE_SIZE / size_of::<usize>())
-                    .iter()
-                    .any(|e| *e != 0)
-            };
-            if nonempty {
+            let entries_slice =
+                unsafe { core::slice::from_raw_parts(ptr, P::PAGE_SIZE / size_of::<usize>()) };
+            let mut shown = 0;
+            let mut count = 0;
+            for (i, e) in entries_slice.iter().enumerate() {
+                if *e != 0 {
+                    count += 1;
+                    if level == 2 && shown < 3 {
+                        log::info!(
+                            "prune: level=2 table=0x{:x} idx={} entry=0x{:x}",
+                            tables[level],
+                            i,
+                            *e
+                        );
+                        shown += 1;
+                    }
+                }
+            }
+            if count != 0 {
                 break;
             }
             unsafe {
@@ -750,7 +758,20 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                 // (an AArch64 block or an Sv39 megapage) maps data, and the
                 // frame it names is not a table: recursing into it would free
                 // whatever its contents happen to look like.
-                if let Some(child) = Self::next_table(unsafe { entries.add(index).read() }) {
+                let raw = unsafe { entries.add(index).read() };
+                if let Some(child) = Self::next_table(raw) {
+                    #[cfg(all(paging, target_arch = "riscv64"))]
+                    if crate::allocator::BUDDY_ALLOC.phys_to_pfn(child).is_none() {
+                        log::info!(
+                            "reltab: BAD level={} table=0x{:x} idx={} raw=0x{:x} child=0x{:x}",
+                            level,
+                            table,
+                            index,
+                            raw,
+                            child
+                        );
+                        continue;
+                    }
                     unsafe { self.release_table(child, level + 1) };
                 }
             }

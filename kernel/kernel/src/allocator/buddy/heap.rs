@@ -293,7 +293,7 @@ impl BuddyHeap {
         unsafe { self.allocator.irqsave_lock().free_pages_pfn(pfn, order) };
     }
 
-    pub(in crate::allocator) fn phys_to_pfn(&self, phys_addr: usize) -> Option<usize> {
+    pub(crate) fn phys_to_pfn(&self, phys_addr: usize) -> Option<usize> {
         self.translation().phys_to_pfn(phys_addr)
     }
 
