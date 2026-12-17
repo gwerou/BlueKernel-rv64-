@@ -621,6 +621,7 @@ define_syscall_handler!(
 );
 
 define_syscall_handler!(exit_thread(status: c_int) -> c_long {
+    log::info!("exit_thread: status={}", status);
     scheduler::current_thread_ref().set_exit_code(status as u32);
     scheduler::retire_me();
     -1

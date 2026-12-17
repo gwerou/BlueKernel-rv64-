@@ -36,7 +36,7 @@ pub unsafe extern "C" fn main(
     _envp: *const *const c_char,
 ) -> c_int {
     let marker = b"ext-echo: main\n";
-    let _ = librs::unistd::write(1, marker.as_ptr(), marker.len());
+    let _ = librs::unistd::write(2, marker.as_ptr(), marker.len());
     for index in 1..argc {
         if index > 1 {
             write_all(1, b" ");
@@ -48,6 +48,8 @@ pub unsafe extern "C" fn main(
         }
     }
     write_all(1, b"\n");
+    let done = b"ext-echo: exiting\n";
+    let _ = librs::unistd::write(2, done.as_ptr(), done.len());
     // Leave through ExitThread rather than returning into the librs exit
     // path: `ApplicationBeginExit` only knows threads of the kernel's
     // loader-owned application group, and a forked child is not a member.
