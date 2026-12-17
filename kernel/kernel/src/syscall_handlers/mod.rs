@@ -944,6 +944,7 @@ fn execve_impl(
             Ok(s) => String::from(s),
             Err(_) => return -(libc::EINVAL as c_long),
         };
+        log::info!("execve: replacing image with {}", path_str);
 
         // A NULL array is an empty one, which is what a caller that only cares
         // about the path passes.
