@@ -283,9 +283,8 @@ build_rust("kernel_image") {
 # entry in the `initramfs` action below; the kernel side does not change.
 # The regular `blueos` / `kernel_image` targets are untouched: they still
 # embed `exec_launcher` and require the FAT image.
-_embedded_initramfs_enabled =
-    board == "qemu_riscv64" && syscall_mode != "linux_abi"
-if (_embedded_initramfs_enabled) {
+_initramfs_enabled = board == "qemu_riscv64" && syscall_mode != "linux_abi"
+if (_initramfs_enabled) {
   _shell_elf_label = "//shell:shell_user"
   _shell_elf_path =
       get_label_info(_shell_elf_label, "root_out_dir") + "/bin/shell_user"

@@ -80,7 +80,8 @@ def collect_entries(args):
     for raw_arc, host in args.file:
         name = normalize(raw_arc)
         if name is None:
-            raise ValueError(f"cannot place a file at the archive root: {raw_arc!r}")
+            raise ValueError(
+                f"cannot place a file at the archive root: {raw_arc!r}")
         st = os.stat(host)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"not a regular file: {host}")
@@ -130,7 +131,9 @@ def build_archive(entries):
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         description="Pack a Linux newc cpio initramfs archive")
-    parser.add_argument("--output", required=True, help="archive path to write")
+    parser.add_argument("--output",
+                        required=True,
+                        help="archive path to write")
     parser.add_argument("--dir",
                         action="append",
                         default=[],
