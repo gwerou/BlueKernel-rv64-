@@ -215,7 +215,11 @@ impl BuddyHeap {
 
     pub(crate) fn alloc_pages_phys_addr(&self, order: usize) -> Option<usize> {
         let frame = self.allocator.irqsave_lock().alloc_pages(order)?;
-        self.translation().pfn_to_phys(frame.pfn())
+        let phys = self.translation().pfn_to_phys(frame.pfn())?;
+        if (0x81000000..0x81200000).contains(&phys) {
+            log::info!("buddy: alloc phys=0x{:x} order={}", phys, order);
+        }
+        Some(phys)
     }
 
     pub(in crate::allocator) fn alloc_pages_pfn(&self, order: usize) -> Option<usize> {
@@ -248,6 +252,9 @@ impl BuddyHeap {
         let pfn = self
             .phys_to_pfn(phys_addr)
             .expect("invalid physical address passed to buddy free");
+        if (0x81000000..0x81200000).contains(&phys_addr) {
+            log::info!("buddy: free phys=0x{:x} order={}", phys_addr, order);
+        }
         unsafe { self.allocator.irqsave_lock().free_pages_pfn(pfn, order) };
     }
 
@@ -290,6 +297,11 @@ impl BuddyHeap {
     /// `order` must match its allocation order, and the block must be released
     /// exactly once.
     pub(in crate::allocator) unsafe fn free_pages_pfn(&self, pfn: usize, order: usize) {
+        if let Some(phys) = self.translation().pfn_to_phys(pfn)
+            && (0x81000000..0x81200000).contains(&phys)
+        {
+            log::info!("buddy: free_pfn phys=0x{:x} order={}", phys, order);
+        }
         unsafe { self.allocator.irqsave_lock().free_pages_pfn(pfn, order) };
     }
 
