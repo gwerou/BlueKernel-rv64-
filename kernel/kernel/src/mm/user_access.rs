@@ -220,7 +220,7 @@ fn resolve_demand_page(root: usize, va: usize) -> bool {
         if !(vma.flags().contains(crate::mm::MemFlags::ANONYMOUS) || vma.backing().is_device()) {
             return false;
         }
-        return aspace.demand_page(va, vma);
+        aspace.demand_page(va, vma)
     }
     #[cfg(not(all(paging, target_arch = "riscv64")))]
     {
