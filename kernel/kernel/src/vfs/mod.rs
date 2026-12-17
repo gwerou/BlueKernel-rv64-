@@ -24,7 +24,7 @@ use crate::{
 };
 use log::debug;
 
-mod dcache;
+pub(crate) mod dcache;
 mod devfs;
 pub mod dirent;
 #[cfg(rootfs_ext4)]
@@ -35,7 +35,7 @@ pub mod fd_manager;
 mod file;
 mod fs;
 mod inode;
-mod inode_mode;
+pub(crate) mod inode_mode;
 mod mount;
 pub mod path;
 #[cfg(procfs)]
@@ -53,11 +53,6 @@ pub use file::{AccessMode, File, FileOps};
 pub use path::open_path;
 #[cfg(enable_net)]
 pub use sockfs::{alloc_sock_fd, free_sock_fd, get_sock_by_fd, sock_attach_to_fd};
-#[cfg(embedded_initramfs)]
-pub(crate) use {
-    dcache::Dcache,
-    inode_mode::{InodeFileType, InodeMode},
-};
 
 #[cfg(fatfs)]
 fn should_skip_fatfs_mount(policy: crate::boards::BlockStoragePolicy, error: Error) -> bool {
