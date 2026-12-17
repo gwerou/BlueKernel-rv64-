@@ -204,6 +204,7 @@ fn resolve_cow_page(root: usize, va: usize) {
 /// was never touched (typically freshly extended heap after `fork`) has a VMA
 /// but no leaf yet, so `translate` returns `None`.
 fn resolve_demand_page(root: usize, va: usize) -> bool {
+    log::info!("demand: enter va=0x{:x} root=0x{:x}", va, root);
     #[cfg(all(paging, target_arch = "riscv64"))]
     {
         let thread = crate::scheduler::current_thread_ref();
@@ -220,7 +221,9 @@ fn resolve_demand_page(root: usize, va: usize) -> bool {
         if !(vma.flags().contains(crate::mm::MemFlags::ANONYMOUS) || vma.backing().is_device()) {
             return false;
         }
-        aspace.demand_page(va, vma)
+        let r = aspace.demand_page(va, vma);
+        log::info!("demand: va=0x{:x} -> {}", va, r);
+        r
     }
     #[cfg(not(all(paging, target_arch = "riscv64")))]
     {
