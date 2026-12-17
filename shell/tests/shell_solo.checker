@@ -10,13 +10,26 @@
 // COUNT: ^beta == 1
 // COUNT: ^from stdin == 1
 // COUNT: ^one; two == 1
+// COUNT: ^ext-path from bin == 1
+// COUNT: ^via-bin == 1
+// COUNT: ^via-pipe == 1
 // SEND-AFTER: Hello, shell! :: echo alpha\r
 // SEND-AFTER: ^alpha :: echo betaQ\x7f\r
 // SEND-AFTER: ^beta :: echo "one; two"\r
 // SEND-AFTER: ^one; two :: echo "from stdin" > /g; cat < /g\r
+// SEND-AFTER: ^from stdin :: /bin/ext-echo ext-path from bin\r
+// SEND-AFTER: ^ext-path from bin :: ext-echo via-bin > /h; cat /h\r
+// SEND-AFTER: ^via-bin :: echo ignored | /bin/ext-echo via-pipe\r
 //
 // Same commands as `shell_user.checker`, but for the single-file image: the
 // kernel carries the shell in its built-in initramfs, unpacks it into the
 // tmpfs root and starts `/init` from that filesystem as the first user
 // process, with no launcher and no FAT disk attached. `/g` lands on the tmpfs
 // rootfs because there is no `/fat` mount in this configuration.
+//
+// The last three commands exercise external programs from `/bin`:
+// `/bin/ext-echo` runs through `fork` → `execve` → `wait4`, a bare `ext-echo`
+// is resolved through the built-in `/bin` search path and runs with its stdout
+// redirected into `/h`, and an external program in a pipeline picks up the
+// stage wiring from the parent's descriptor table. The name is not `echo` so
+// the bare-word case cannot be satisfied by the shell's own builtin.

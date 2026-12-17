@@ -87,6 +87,33 @@ if (board == "qemu_riscv64") {
   run_clippy("shell_user_clippy") {
     deps = [ ":shell_user" ]
   }
+
+  # A tiny external program shipped in the initramfs as `/bin/ext-echo`, so the
+  # shell's `fork`/`execve`/`wait4` path can be exercised on the single-file
+  # image. Same fixed-window ET_EXEC layout as `shell_user`.
+  build_rust("echo_user") {
+    crate_type = "bin"
+    sources = [ "src/echo.rs" ]
+    cfgs = [ "shell_elf_user" ]
+    deps = [
+      "//kernel/header:blueos_header",
+      "//kernel/scal:blueos_scal_swi",
+      "//libs/libc",
+      "//libs/librs:crt1",
+      "//libs/librs:librs_swi",
+    ]
+    configs += [ "//build/boards/${board}:app_config" ]
+    linker_script = "link.x"
+    rustflags = [
+      "-Cpanic=abort",
+      "-Crelocation-model=static",
+      "-Clink-arg=-Wl,-static",
+      "-Clink-arg=-Wl,--no-pie",
+      "-Clink-arg=-nostartfiles",
+      "-Clink-arg=-Wl,-u,_start",
+      "-Clink-arg=-Wl,-e,_start",
+    ]
+  }
 }
 
 gen_qemu_runner("shell_runner") {

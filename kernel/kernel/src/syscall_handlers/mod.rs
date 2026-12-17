@@ -738,20 +738,18 @@ fn waitpid_impl(pid: c_int, status_ptr: *mut c_int, _options: c_int) -> core::ff
         match child.state() {
             ProcessState::Zombie => {
                 let code = child.exit_code().unwrap_or(0);
-                // TODO(user pointer bounce): validate status_ptr against
-                // the current process's address space before writing.
-                // A bare *ptr = v here traps if the user page is not
-                // present in the current page table (forked parent/child
-                // share no mappings by default and demand-paged pages may
-                // not have faulted in yet). Skip the write for now — the
-                // return pid is enough for the checker.
-                // if !status_ptr.is_null() {
-                //     unsafe {
-                //         *status_ptr = (code as c_int) << 8;
-                //     }
-                // }
-                let _ = code;
-                let _ = status_ptr;
+                // The user pointer is a description, not an address: on RV64
+                // the kernel runs untranslated, so write through the caller's
+                // page table walk rather than dereferencing `status_ptr`.
+                if !status_ptr.is_null() {
+                    let root = caller.address_space().root_address().into_raw();
+                    let status = ((code as c_int) << 8).to_ne_bytes();
+                    if let Err(e) =
+                        crate::mm::user_access::copy_to_user(root, status_ptr as usize, &status)
+                    {
+                        return (e.to_errno() as i64).wrapping_neg();
+                    }
+                }
                 let _ = ProcessManager::get().reap_zombie(child_pid);
                 return pid as i64;
             }
