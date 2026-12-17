@@ -29,6 +29,59 @@ use crate::{
 use alloc::alloc::Layout;
 use core::{alloc::GlobalAlloc, ptr};
 
+/// Lock-free ring recording page allocator events for a debugging range.
+#[cfg(all(paging, target_arch = "riscv64"))]
+pub(crate) mod trace {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    const SLOTS: usize = 1024;
+    static RING: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    #[inline]
+    fn interesting(addr: usize) -> bool {
+        (0x81000000..0x81200000).contains(&addr)
+    }
+
+    #[inline]
+    pub(crate) fn record(op: usize, addr: usize) {
+        if !interesting(addr) {
+            return;
+        }
+        let slot = NEXT.fetch_add(1, Ordering::Relaxed) & (SLOTS - 1);
+        RING[slot].store(
+            (op << 60) | (addr & 0x0fff_ffff_ffff_ffff),
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(crate) fn dump(tag: &str) {
+        let next = NEXT.load(Ordering::Relaxed);
+        let start = next.saturating_sub(SLOTS);
+        for seq in start..next {
+            let raw = RING[seq & (SLOTS - 1)].load(Ordering::Relaxed);
+            if raw == 0 {
+                continue;
+            }
+            let op = raw >> 60;
+            let addr = raw & 0x0fff_ffff_ffff_ffff;
+            let name = match op {
+                1 => "buddy-alloc",
+                2 => "buddy-free",
+                3 => "table-alloc",
+                4 => "data-alloc",
+                5 => "table-free",
+                6 => "data-free",
+                7 => "heap-alloc",
+                8 => "heap-free",
+                9 => "prune-free",
+                _ => "?",
+            };
+            log::info!("ring[{}]: {} 0x{:x}", tag, name, addr);
+        }
+    }
+}
+
 // Raw heap implementations are in the allocator_crate.
 // This module only contains SpinLock wrappers and the GlobalAlloc impl.
 
@@ -97,6 +150,8 @@ unsafe impl GlobalAlloc for KernelAllocator {
                 return BUDDY_ALLOC
                     .alloc_pages_phys_addr(order)
                     .map_or(ptr::null_mut(), |addr| {
+                        #[cfg(target_arch = "riscv64")]
+                        trace::record(7, addr);
                         kernel_phys_to_virt(PhysicalAddress::new(addr)).into_raw() as *mut u8
                     });
             }
@@ -114,6 +169,8 @@ unsafe impl GlobalAlloc for KernelAllocator {
             if size > BUDDY_THRESHOLD {
                 let order = order_of_size(size);
                 let phys_addr = kernel_virt_to_phys(VirtualAddress::new(ptr as usize)).into_raw();
+                #[cfg(target_arch = "riscv64")]
+                trace::record(8, phys_addr);
                 unsafe { BUDDY_ALLOC.free_pages_phys_addr(phys_addr, order) };
                 return;
             }
