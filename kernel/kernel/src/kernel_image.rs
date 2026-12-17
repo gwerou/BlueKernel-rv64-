@@ -23,7 +23,9 @@ extern crate blueos;
 static ALLOCATOR: blueos::allocator::KernelAllocator = blueos::allocator::KernelAllocator;
 
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    blueos::kearly_println!("PANIC: {}", info);
+    blueos::kearly_println!("PANIC msg: {}", info.message());
     loop {
         core::hint::spin_loop();
     }
