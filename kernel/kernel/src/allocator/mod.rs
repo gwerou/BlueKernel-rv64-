@@ -75,6 +75,7 @@ pub(crate) mod trace {
                 7 => "heap-alloc",
                 8 => "heap-free",
                 9 => "prune-free",
+                10 => "stack-alloc",
                 _ => "?",
             };
             log::info!("ring[{}]: {} 0x{:x}", tag, name, addr);
