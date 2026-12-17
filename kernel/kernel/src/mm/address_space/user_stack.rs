@@ -446,6 +446,11 @@ impl<F: FrameAllocator> Drop for AddressSpaceState<F> {
             }
             log::info!("aspace drop: stack released");
         }
+        let n = self.vmas.len();
+        log::info!("aspace drop: taking vmas n={}", n);
+        let vmas = core::mem::take(&mut self.vmas);
+        drop(vmas);
+        log::info!("aspace drop: vmas dropped");
     }
 }
 
