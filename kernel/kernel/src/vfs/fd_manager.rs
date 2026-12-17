@@ -130,6 +130,13 @@ impl FdManager {
             return Ok(newfd);
         }
         let duplicate: Arc<dyn FileOps> = file;
+        // POSIX `dup2` never carries close-on-exec onto the new descriptor.
+        // This VFS keeps FD_CLOEXEC in the shared open-file flags, so clear
+        // it there: otherwise a program that opened its stdout redirection
+        // with O_CLOEXEC would lose fd 1 on the next `execve`.
+        if duplicate.flags().contains(OpenFlags::O_CLOEXEC) {
+            duplicate.set_flags(duplicate.flags() & !OpenFlags::O_CLOEXEC);
+        }
         if newfd as usize >= self.fds.len() {
             self.fds.resize(newfd as usize + 1, None);
         }
