@@ -160,13 +160,10 @@ impl Stack {
         if storage.base().is_null() {
             return None;
         }
-        let stack = Self {
+        Some(Self {
             storage,
             usable_len: size,
-        };
-        #[cfg(all(paging, target_arch = "riscv64"))]
-        crate::allocator::trace::record(10, stack.base() as usize);
-        Some(stack)
+        })
     }
 
     pub const fn new() -> Self {

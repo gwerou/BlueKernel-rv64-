@@ -587,10 +587,11 @@ realloc_mem(output: *mut *mut c_void, old: *mut c_void, size: usize, align: usiz
 
 define_syscall_handler!(
 write(fd: i32, buf: *const u8, size: usize) -> c_long {
-    log::info!("write: enter fd={} size={}", fd, size);
-    let r = unsafe { vfs_syscalls::write(fd, buf, size) as c_long };
-    log::info!("write: exit fd={} r={}", fd, r);
-    r
+    unsafe {
+        vfs_syscalls::write(
+        fd,
+        buf, size) as c_long
+    }
 });
 
 define_syscall_handler!(open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
@@ -620,7 +621,6 @@ define_syscall_handler!(
 );
 
 define_syscall_handler!(exit_thread(status: c_int) -> c_long {
-    log::info!("exit_thread: status={}", status);
     scheduler::current_thread_ref().set_exit_code(status as u32);
     scheduler::retire_me();
     -1
@@ -944,7 +944,6 @@ fn execve_impl(
             Ok(s) => String::from(s),
             Err(_) => return -(libc::EINVAL as c_long),
         };
-        log::info!("execve: replacing image with {}", path_str);
 
         // A NULL array is an empty one, which is what a caller that only cares
         // about the path passes.
@@ -1008,8 +1007,6 @@ fn execve_impl(
         if new_aspace.init_user_stack(stack_size).is_err() {
             return -(libc::ENOMEM as c_long);
         }
-        #[cfg(target_arch = "riscv64")]
-        new_aspace.trace_table_health("execve-new-stack");
 
         let old_root = proc.address_space().root_address();
         let loaded = match load_user_elf(reader, &new_aspace, Some(old_root)) {
@@ -1021,9 +1018,6 @@ fn execve_impl(
         };
 
         let pc = loaded.entry().get() as usize;
-        log::info!("execve: image loaded, entry=0x{:x}", pc);
-        #[cfg(target_arch = "riscv64")]
-        new_aspace.trace_table_health("execve-new-loaded");
 
         // --- 4. Build the ELF startup stack frame (argc/argv/envp/auxv) ----
         //
@@ -1048,9 +1042,6 @@ fn execve_impl(
             }
         };
         let sp = start.sp();
-        log::info!("execve: stack built sp=0x{:x}, swapping aspace", sp);
-        #[cfg(target_arch = "riscv64")]
-        new_aspace.trace_table_health("execve-new-ready");
 
         // --- 5. Commit: swap address space + overwrite saved context -------
         let _irq = crate::support::DisableInterruptGuard::new();
@@ -1077,17 +1068,12 @@ fn execve_impl(
 
         // --- 7. Activate the NEW address space for the eret return ---------
         arch::switch_user_address_space(Some(old_root), Some(new_aspace_root));
-        log::info!(
-            "execve: aspace switched, returning to user pc=0x{:x} sp=0x{:x}",
-            pc,
-            sp
-        );
 
-        log::info!("execve: dropping old aspace");
-        #[cfg(target_arch = "riscv64")]
-        _old_aspace.trace_table_health("execve-old-before-drop");
-        drop(_old_aspace);
-        log::info!("execve: old aspace dropped");
+        // `old_aspace` drops here (after the irqsave guard releases): its Arc
+        // refcount falls, and with no sibling threads holding it the old page
+        // table is reclaimed. On SMP this drop would need a TLB shootdown of
+        // any core that had loaded it — handled by the address-space reclaim
+        // path, not here.
         0
     }
 }

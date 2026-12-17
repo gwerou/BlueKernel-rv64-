@@ -94,7 +94,6 @@ if (board == "qemu_riscv64") {
   build_rust("echo_user") {
     crate_type = "bin"
     sources = [ "src/echo.rs" ]
-    cfgs = [ "shell_elf_user" ]
     configs += [ "//build/boards/${board}:app_config" ]
     linker_script = "link.x"
     rustflags = [
