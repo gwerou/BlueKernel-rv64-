@@ -326,7 +326,9 @@ impl ProcessManager {
     /// Allocate a PID and register a forked child of `parent`.
     pub fn fork_process(&self, parent: &Arc<Process>) -> Result<Arc<Process>, Error> {
         let pid = self.alloc_pid();
-        let process = Process::fork(pid, parent)?;
+        let process = Process::fork(pid, parent).inspect_err(|e| {
+            log::warn!("fork_process: Process::fork failed: {:?}", e);
+        })?;
         let inserted = self.table.insert(process);
         parent.add_child(inserted.pid(), Arc::downgrade(&inserted));
         Ok(inserted)
