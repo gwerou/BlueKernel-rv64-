@@ -155,8 +155,20 @@ fn for_each_user_chunk(
             resolve_cow_page(root, current);
             translated = unsafe { mmu::translate(root, current) };
         }
-        let (phys, perms) = translated.ok_or(error::code::EFAULT)?;
+        let (phys, perms) = match translated {
+            Some(entry) => entry,
+            None => {
+                log::warn!("user_access: EFAULT va=0x{:x} not mapped", current);
+                return Err(error::code::EFAULT);
+            }
+        };
         if !perms.contains(required) {
+            log::warn!(
+                "user_access: EFAULT va=0x{:x} perms={:?} required={:?}",
+                current,
+                perms,
+                required
+            );
             return Err(error::code::EFAULT);
         }
         let kaddr = kernel_phys_to_virt(PhysicalAddress::new(phys)).into_raw();
@@ -172,9 +184,16 @@ fn for_each_user_chunk(
 fn resolve_cow_page(root: usize, va: usize) {
     let satp = unsafe { mmu::read_satp() };
     if satp == 0 || mmu::satp_root(satp) != root {
+        log::warn!(
+            "user_access: no COW resolve for va=0x{:x}: satp=0x{:x} root=0x{:x}",
+            va,
+            satp,
+            root
+        );
         return;
     }
-    let _ = crate::mm::cow::try_handle_user_store_fault(va);
+    let ok = crate::mm::cow::try_handle_user_store_fault(va);
+    log::warn!("user_access: COW resolve va=0x{:x} -> {}", va, ok);
 }
 
 #[cfg(test)]
