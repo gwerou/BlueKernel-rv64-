@@ -1071,7 +1071,11 @@ fn execve_impl(
 
         // --- 7. Activate the NEW address space for the eret return ---------
         arch::switch_user_address_space(Some(old_root), Some(new_aspace_root));
-        log::info!("execve: aspace switched, returning to user pc=0x{:x} sp=0x{:x}", pc, sp);
+        log::info!(
+            "execve: aspace switched, returning to user pc=0x{:x} sp=0x{:x}",
+            pc,
+            sp
+        );
 
         // `old_aspace` drops here (after the irqsave guard releases): its Arc
         // refcount falls, and with no sibling threads holding it the old page
