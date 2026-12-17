@@ -89,13 +89,6 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             .alloc_frame()
             .ok_or("out of page-table frames")?
             .into_raw();
-        #[cfg(all(paging, target_arch = "riscv64"))]
-        {
-            crate::allocator::trace::record(3, addr);
-            if self.root_addr != 0 && addr == self.root_addr {
-                log::info!("ALLOCDUP: table allocation returned root 0x{:x}", addr);
-            }
-        }
         if addr & (P::PAGE_SIZE - 1) != 0 || addr >= (1usize << P::PHYS_ADDR_BITS) {
             // SAFETY: the unpublished allocation has no users.
             unsafe { self.allocator.free_frame(PhysicalAddress::new(addr)) }
@@ -284,16 +277,6 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                     .allocator
                     .alloc_frame()
                     .ok_or("out of backing frames")?;
-                #[cfg(all(paging, target_arch = "riscv64"))]
-                crate::allocator::trace::record(4, frame.into_raw());
-                #[cfg(all(paging, target_arch = "riscv64"))]
-                if frame.into_raw() == self.root_addr {
-                    log::info!(
-                        "ALLOCDUP: data frame equals root 0x{:x} va=0x{:x}",
-                        self.root_addr,
-                        va
-                    );
-                }
                 if init == FrameInit::Zeroed {
                     let ptr = kernel_phys_to_virt(frame).into_raw() as *mut u8;
                     unsafe {
@@ -486,7 +469,6 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             }
         }
         synchronize();
-        let mut freed_count = 0usize;
         for va in (start..end).step_by(P::PAGE_SIZE) {
             if let Some(slot) = self.existing_slot(va) {
                 let entry = unsafe { slot.read() };
@@ -509,12 +491,6 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                         slot.write(0);
                     }
                     if should_free {
-                        freed_count += 1;
-                        if start >= 0x3fffff0000 && freed_count <= 4 {
-                            log::info!("rel: freeing frame 0x{:x} va=0x{:x}", frame, va);
-                        }
-                        #[cfg(all(paging, target_arch = "riscv64"))]
-                        crate::allocator::trace::record(6, frame);
                         unsafe {
                             self.allocator
                                 .free_frame(PhysicalAddress::new(frame))
@@ -544,8 +520,6 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                     (kernel_phys_to_virt(PhysicalAddress::new(frame)).into_raw() as *const usize)
                         .read()
                 };
-                #[cfg(all(paging, target_arch = "riscv64"))]
-                crate::allocator::trace::record(9, frame);
                 unsafe {
                     self.allocator
                         .free_frame(PhysicalAddress::new(frame))
@@ -573,25 +547,12 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         for level in (1..=depth).rev() {
             let ptr =
                 kernel_phys_to_virt(PhysicalAddress::new(tables[level])).into_raw() as *mut usize;
-            let entries_slice =
-                unsafe { core::slice::from_raw_parts(ptr, P::PAGE_SIZE / size_of::<usize>()) };
-            let mut shown = 0;
-            let mut count = 0;
-            for (i, e) in entries_slice.iter().enumerate() {
-                if *e != 0 {
-                    count += 1;
-                    if level == 2 && shown < 3 {
-                        log::info!(
-                            "prune: level=2 table=0x{:x} idx={} entry=0x{:x}",
-                            tables[level],
-                            i,
-                            *e
-                        );
-                        shown += 1;
-                    }
-                }
-            }
-            if count != 0 {
+            let nonempty = unsafe {
+                core::slice::from_raw_parts(ptr, P::PAGE_SIZE / size_of::<usize>())
+                    .iter()
+                    .any(|e| *e != 0)
+            };
+            if nonempty {
                 break;
             }
             unsafe {
@@ -762,103 +723,15 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
 impl<F: FrameAllocator, P: PageFormat> Drop for PageMapper<F, P> {
     fn drop(&mut self) {
         if self.owns_tables {
-            #[cfg(all(paging, target_arch = "riscv64"))]
-            self.trace_table_health("mapper-drop");
             // SAFETY: these tables have not been published to hardware. Only
             // child tables are released; leaf backing belongs to the caller.
-            unsafe {
-                let mut path = [usize::MAX; 4];
-                self.release_table_traced(self.root_addr, 0, &mut path)
-            };
+            unsafe { self.release_table(self.root_addr, 0) };
         }
     }
 }
 
 impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
-    /// Diagnostic: log malformed intermediate table entries reachable from
-    /// this mapper's root. `tag` identifies the call site in CI logs.
-    #[cfg(all(paging, target_arch = "riscv64"))]
-    pub(crate) fn trace_table_health(&self, tag: &str) {
-        let mut shown = 0usize;
-        let mut bad = 0usize;
-        let root = self.root_addr;
-        let count = P::PAGE_SIZE / size_of::<usize>();
-        unsafe {
-            let root_ptr =
-                kernel_phys_to_virt(PhysicalAddress::new(root)).into_raw() as *const usize;
-            for i0 in 0..count {
-                let e0 = root_ptr.add(i0).read();
-                let Some(l1) = Self::next_table(e0) else {
-                    continue;
-                };
-                if crate::allocator::BUDDY_ALLOC.phys_to_pfn(l1).is_none() {
-                    bad += 1;
-                    if shown < 8 {
-                        log::info!(
-                            "health[{}]: BAD root=0x{:x} path=[{}] raw=0x{:x} child=0x{:x}",
-                            tag,
-                            root,
-                            i0,
-                            e0,
-                            l1
-                        );
-                        shown += 1;
-                    }
-                    continue;
-                }
-                let l1_ptr =
-                    kernel_phys_to_virt(PhysicalAddress::new(l1)).into_raw() as *const usize;
-                for i1 in 0..count {
-                    let e1 = l1_ptr.add(i1).read();
-                    let Some(l2) = Self::next_table(e1) else {
-                        continue;
-                    };
-                    if crate::allocator::BUDDY_ALLOC.phys_to_pfn(l2).is_none() {
-                        bad += 1;
-                        if shown < 8 {
-                            log::info!(
-                                "health[{}]: BAD root=0x{:x} path=[{},{}] raw=0x{:x} child=0x{:x}",
-                                tag,
-                                root,
-                                i0,
-                                i1,
-                                e1,
-                                l2
-                            );
-                            shown += 1;
-                        }
-                        continue;
-                    }
-                    let l2_ptr =
-                        kernel_phys_to_virt(PhysicalAddress::new(l2)).into_raw() as *const usize;
-                    for i2 in 0..count {
-                        let e2 = l2_ptr.add(i2).read();
-                        if P::is_valid(e2) && !P::is_leaf(e2) {
-                            bad += 1;
-                            if shown < 8 {
-                                log::info!(
-                                    "health[{}]: BAD-LEAF root=0x{:x} path=[{},{},{}] raw=0x{:x}",
-                                    tag,
-                                    root,
-                                    i0,
-                                    i1,
-                                    i2,
-                                    e2
-                                );
-                                shown += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        log::info!("health[{}]: root=0x{:x} bad={}", tag, root, bad);
-        if bad > 0 {
-            crate::allocator::trace::dump(tag);
-        }
-    }
-
-    unsafe fn release_table_traced(&mut self, table: usize, level: u8, path: &mut [usize; 4]) {
+    unsafe fn release_table(&mut self, table: usize, level: u8) {
         if level + 1 < P::LEVELS {
             let entries =
                 kernel_phys_to_virt(PhysicalAddress::new(table)).into_raw() as *const usize;
@@ -867,39 +740,9 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                 // (an AArch64 block or an Sv39 megapage) maps data, and the
                 // frame it names is not a table: recursing into it would free
                 // whatever its contents happen to look like.
-                let raw = unsafe { entries.add(index).read() };
-                if let Some(child) = Self::next_table(raw) {
-                    let depth = level as usize;
-                    #[cfg(all(paging, target_arch = "riscv64"))]
-                    if crate::allocator::BUDDY_ALLOC.phys_to_pfn(child).is_none() {
-                        let ctx = &path[..depth.min(4)];
-                        log::info!(
-                            "reltab: BAD ctx={:?} level={} table=0x{:x} idx={} raw=0x{:x} child=0x{:x}",
-                            ctx,
-                            level,
-                            table,
-                            index,
-                            raw,
-                            child
-                        );
-                        continue;
-                    }
-                    if depth < 4 {
-                        path[depth] = index;
-                    }
-                    unsafe { self.release_table_traced(child, level + 1, path) };
+                if let Some(child) = Self::next_table(unsafe { entries.add(index).read() }) {
+                    unsafe { self.release_table(child, level + 1) };
                 }
-            }
-        }
-        #[cfg(all(paging, target_arch = "riscv64"))]
-        {
-            crate::allocator::trace::record(5, table);
-            if table == self.root_addr && level != 0 {
-                log::info!(
-                    "FREEROOT: release_table freeing root 0x{:x} at level={}",
-                    table,
-                    level
-                );
             }
         }
         unsafe { self.allocator.free_frame(PhysicalAddress::new(table)) }

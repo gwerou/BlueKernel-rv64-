@@ -282,13 +282,6 @@ impl AddressSpace {
         self.state.irqsave_lock().mapper.root_address()
     }
 
-    /// Diagnostic: log malformed intermediate page-table entries reachable
-    /// from this address space's root. `tag` identifies the call site.
-    #[cfg(all(paging, target_arch = "riscv64"))]
-    pub fn trace_table_health(&self, tag: &str) {
-        self.state.irqsave_lock().mapper.trace_table_health(tag);
-    }
-
     /// Allocate a fixed-size initial user stack at the user address limit.
     ///
     /// The usable size must be a nonzero page multiple. One additional lower
@@ -865,8 +858,6 @@ impl AddressSpace {
     #[cfg(paging)]
     pub fn duplicate_from(&self, parent: &AddressSpace) -> Result<(), error::Error> {
         let parent_state = parent.state.irqsave_lock();
-        #[cfg(all(paging, target_arch = "riscv64"))]
-        parent_state.mapper.trace_table_health("fork-parent-start");
         let parent_mapper = &parent_state.mapper;
         let parent_stack = parent_state.user_stack;
 
@@ -930,13 +921,7 @@ impl AddressSpace {
                         )
                     },
                 };
-                if let Err(reason) = mapped {
-                    log::warn!(
-                        "fork: duplicate range 0x{:x}+0x{:x} failed: {}",
-                        start,
-                        len,
-                        reason
-                    );
+                if mapped.is_err() {
                     state.vmas.remove(&start);
                     return Err(error::code::ENOMEM);
                 }
@@ -986,11 +971,6 @@ impl AddressSpace {
         // Inherit the user-stack layout so the child resumes on a copied stack.
         if let Some(stack) = parent_stack {
             self.state.irqsave_lock().user_stack = Some(stack);
-        }
-        #[cfg(all(paging, target_arch = "riscv64"))]
-        {
-            self.trace_table_health("fork-child");
-            parent.trace_table_health("fork-parent-end");
         }
         Ok(())
     }

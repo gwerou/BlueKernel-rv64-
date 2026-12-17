@@ -94,7 +94,6 @@ core::arch::global_asm!(
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ext_echo_main(argc: usize, argv: *const *const c_char) -> ! {
-    write_all(2, b"ext-echo: main\n");
     for index in 1..argc {
         if index > 1 {
             write_all(1, b" ");
@@ -105,7 +104,6 @@ unsafe extern "C" fn ext_echo_main(argc: usize, argv: *const *const c_char) -> !
         }
     }
     write_all(1, b"\n");
-    write_all(2, b"ext-echo: exiting\n");
     unsafe { raw_syscall(NR_EXIT_THREAD, 0, 0, 0) };
     loop {}
 }

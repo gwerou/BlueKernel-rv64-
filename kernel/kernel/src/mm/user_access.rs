@@ -158,20 +158,8 @@ fn for_each_user_chunk(
             resolve_cow_page(root, current);
             translated = unsafe { mmu::translate(root, current) };
         }
-        let (phys, perms) = match translated {
-            Some(entry) => entry,
-            None => {
-                log::warn!("user_access: EFAULT va=0x{:x} not mapped", current);
-                return Err(error::code::EFAULT);
-            }
-        };
+        let (phys, perms) = translated.ok_or(error::code::EFAULT)?;
         if !perms.contains(required) {
-            log::warn!(
-                "user_access: EFAULT va=0x{:x} perms={:?} required={:?}",
-                current,
-                perms,
-                required
-            );
             return Err(error::code::EFAULT);
         }
         let kaddr = kernel_phys_to_virt(PhysicalAddress::new(phys)).into_raw();
@@ -187,16 +175,9 @@ fn for_each_user_chunk(
 fn resolve_cow_page(root: usize, va: usize) {
     let satp = unsafe { mmu::read_satp() };
     if satp == 0 || mmu::satp_root(satp) != root {
-        log::warn!(
-            "user_access: no COW resolve for va=0x{:x}: satp=0x{:x} root=0x{:x}",
-            va,
-            satp,
-            root
-        );
         return;
     }
-    let ok = crate::mm::cow::try_handle_user_store_fault(va);
-    log::warn!("user_access: COW resolve va=0x{:x} -> {}", va, ok);
+    let _ = crate::mm::cow::try_handle_user_store_fault(va);
 }
 
 /// Fault in an anonymous or device page of the calling process before a kernel
@@ -204,7 +185,6 @@ fn resolve_cow_page(root: usize, va: usize) {
 /// was never touched (typically freshly extended heap after `fork`) has a VMA
 /// but no leaf yet, so `translate` returns `None`.
 fn resolve_demand_page(root: usize, va: usize) -> bool {
-    log::info!("demand: enter va=0x{:x} root=0x{:x}", va, root);
     #[cfg(all(paging, target_arch = "riscv64"))]
     {
         let thread = crate::scheduler::current_thread_ref();
@@ -221,9 +201,7 @@ fn resolve_demand_page(root: usize, va: usize) -> bool {
         if !(vma.flags().contains(crate::mm::MemFlags::ANONYMOUS) || vma.backing().is_device()) {
             return false;
         }
-        let r = aspace.demand_page(va, vma);
-        log::info!("demand: va=0x{:x} -> {}", va, r);
-        r
+        aspace.demand_page(va, vma)
     }
     #[cfg(not(all(paging, target_arch = "riscv64")))]
     {
