@@ -90,8 +90,11 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             .ok_or("out of page-table frames")?
             .into_raw();
         #[cfg(all(paging, target_arch = "riscv64"))]
-        if self.root_addr != 0 && addr == self.root_addr {
-            log::info!("ALLOCDUP: table allocation returned root 0x{:x}", addr);
+        {
+            crate::allocator::trace::record(3, addr);
+            if self.root_addr != 0 && addr == self.root_addr {
+                log::info!("ALLOCDUP: table allocation returned root 0x{:x}", addr);
+            }
         }
         if addr & (P::PAGE_SIZE - 1) != 0 || addr >= (1usize << P::PHYS_ADDR_BITS) {
             // SAFETY: the unpublished allocation has no users.
@@ -281,6 +284,8 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                     .allocator
                     .alloc_frame()
                     .ok_or("out of backing frames")?;
+                #[cfg(all(paging, target_arch = "riscv64"))]
+                crate::allocator::trace::record(4, frame.into_raw());
                 #[cfg(all(paging, target_arch = "riscv64"))]
                 if frame.into_raw() == self.root_addr {
                     log::info!(
@@ -508,6 +513,8 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                         if start >= 0x3fffff0000 && freed_count <= 4 {
                             log::info!("rel: freeing frame 0x{:x} va=0x{:x}", frame, va);
                         }
+                        #[cfg(all(paging, target_arch = "riscv64"))]
+                        crate::allocator::trace::record(6, frame);
                         unsafe {
                             self.allocator
                                 .free_frame(PhysicalAddress::new(frame))
@@ -537,6 +544,8 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                     (kernel_phys_to_virt(PhysicalAddress::new(frame)).into_raw() as *const usize)
                         .read()
                 };
+                #[cfg(all(paging, target_arch = "riscv64"))]
+                crate::allocator::trace::record(9, frame);
                 unsafe {
                     self.allocator
                         .free_frame(PhysicalAddress::new(frame))
@@ -844,6 +853,9 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             }
         }
         log::info!("health[{}]: root=0x{:x} bad={}", tag, root, bad);
+        if bad > 0 {
+            crate::allocator::trace::dump(tag);
+        }
     }
 
     unsafe fn release_table_traced(&mut self, table: usize, level: u8, path: &mut [usize; 4]) {
@@ -880,12 +892,15 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             }
         }
         #[cfg(all(paging, target_arch = "riscv64"))]
-        if table == self.root_addr && level != 0 {
-            log::info!(
-                "FREEROOT: release_table freeing root 0x{:x} at level={}",
-                table,
-                level
-            );
+        {
+            crate::allocator::trace::record(5, table);
+            if table == self.root_addr && level != 0 {
+                log::info!(
+                    "FREEROOT: release_table freeing root 0x{:x} at level={}",
+                    table,
+                    level
+                );
+            }
         }
         unsafe { self.allocator.free_frame(PhysicalAddress::new(table)) }
             .expect("invalid page-table frame during cleanup");
