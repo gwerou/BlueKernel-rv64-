@@ -23,9 +23,9 @@
 //! A transfer is all-or-nothing: an unmapped page, a leaf without the `U` bit,
 //! or one missing the permission the direction needs fails with `EFAULT`
 //! before the caller's data is returned. Pages that `fork` write-protected for
-//! copy-on-write carry no `W` leaf, so [`copy_to_user`] reports `EFAULT` rather
-//! than modifying a frame that is still shared — driving the COW fault first is
-//! the caller's job.
+//! copy-on-write carry no `W` leaf; a kernel store into such a page of the
+//! current process first drives the same COW resolution the user-store fault
+//! handler uses, so syscalls that fill user buffers keep working after fork.
 
 use crate::{
     arch::riscv::mmu::{self, Perms},
@@ -144,7 +144,18 @@ fn for_each_user_chunk(
         let offset_in_page = current & (PAGE_SIZE - 1);
         let chunk = cmp::min(PAGE_SIZE - offset_in_page, len - done);
         // SAFETY: `root` is a live root table supplied by the caller.
-        let (phys, perms) = unsafe { mmu::translate(root, current) }.ok_or(error::code::EFAULT)?;
+        let mut translated = unsafe { mmu::translate(root, current) };
+        if write
+            && let Some((_, perms)) = translated
+            && !perms.contains(Perms::WRITE)
+        {
+            // A page that `fork` left with the COW-cleared W bit is still a
+            // legitimate destination for a kernel copy once it is resolved;
+            // the user-store fault handler never sees this store.
+            resolve_cow_page(root, current);
+            translated = unsafe { mmu::translate(root, current) };
+        }
+        let (phys, perms) = translated.ok_or(error::code::EFAULT)?;
         if !perms.contains(required) {
             return Err(error::code::EFAULT);
         }
@@ -153,6 +164,17 @@ fn for_each_user_chunk(
         done += chunk;
     }
     Ok(())
+}
+
+/// Resolve a fork-protected page of the calling process before writing into
+/// it from the kernel. `try_handle_user_store_fault` acts on the active user
+/// root, so it is only invoked when that root is the space being copied to.
+fn resolve_cow_page(root: usize, va: usize) {
+    let satp = unsafe { mmu::read_satp() };
+    if satp == 0 || mmu::satp_root(satp) != root {
+        return;
+    }
+    let _ = crate::mm::cow::try_handle_user_store_fault(va);
 }
 
 #[cfg(test)]
