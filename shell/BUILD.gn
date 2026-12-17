@@ -95,13 +95,6 @@ if (board == "qemu_riscv64") {
     crate_type = "bin"
     sources = [ "src/echo.rs" ]
     cfgs = [ "shell_elf_user" ]
-    deps = [
-      "//kernel/header:blueos_header",
-      "//kernel/scal:blueos_scal_swi",
-      "//libs/libc",
-      "//libs/librs:crt1",
-      "//libs/librs:librs_swi",
-    ]
     configs += [ "//build/boards/${board}:app_config" ]
     linker_script = "link.x"
     rustflags = [
