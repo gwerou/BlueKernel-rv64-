@@ -301,8 +301,8 @@ if (_initramfs_enabled) {
       _echo_elf_path,
     ]
     deps = [
-      _shell_elf_label,
       _echo_elf_label,
+      _shell_elf_label,
     ]
     args = [
       "--output",
