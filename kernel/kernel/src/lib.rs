@@ -82,6 +82,9 @@ pub mod types;
 #[cfg(enable_vfs)]
 pub mod vfs;
 
+#[cfg(all(enable_vfs, embedded_initramfs))]
+mod initramfs;
+
 pub use syscall_handlers as syscalls;
 pub(crate) mod signal;
 

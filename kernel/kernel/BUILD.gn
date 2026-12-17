@@ -273,19 +273,40 @@ build_rust("kernel_image") {
   rustflags = [ "-Clink-arg=-Wl,-u,_start" ]
 }
 
-# Single-file qemu_riscv64 image: the user-mode shell ELF is embedded into the
-# kernel via `include_bytes!` (`SHELL_ELF_PATH`, cfg `embedded_shell`) and
-# started as the initial user process, so one ELF boots straight to the shell
+# Single-file qemu_riscv64 image: a built-in initramfs (Linux `newc` cpio)
+# carrying the system programs is embedded into the kernel via
+# `include_bytes!` (`INITRAMFS_CPIO_PATH`, cfg `embedded_initramfs`). At boot
+# the archive is unpacked into the tmpfs root and `/init` is started from that
+# filesystem as the first user process, so one ELF boots straight to the shell
 # with no disk attached (the board's block storage policy becomes `Optional`
-# under that cfg). The regular `blueos` / `kernel_image` targets are untouched:
-# they still embed `exec_launcher` and require the FAT image.
-_embedded_shell_enabled = board == "qemu_riscv64" && syscall_mode != "linux_abi"
-if (_embedded_shell_enabled) {
+# under that cfg). Adding another system component later is one more `--file`
+# entry in the `initramfs` action below; the kernel side does not change.
+# The regular `blueos` / `kernel_image` targets are untouched: they still
+# embed `exec_launcher` and require the FAT image.
+_embedded_initramfs_enabled =
+    board == "qemu_riscv64" && syscall_mode != "linux_abi"
+if (_embedded_initramfs_enabled) {
   _shell_elf_label = "//shell:shell_user"
   _shell_elf_path =
       get_label_info(_shell_elf_label, "root_out_dir") + "/bin/shell_user"
 
-  build_rust("blueos_shell") {
+  _initramfs_out = "${target_gen_dir}/initramfs.cpio"
+  action("initramfs") {
+    script = "//build/scripts/gen_initramfs.py"
+    outputs = [ _initramfs_out ]
+    inputs = [ _shell_elf_path ]
+    deps = [ _shell_elf_label ]
+    args = [
+             "--output",
+             rebase_path(_initramfs_out),
+             "--dir",
+             "/bin",
+             "--file",
+             "/init=" + rebase_path(_shell_elf_path),
+           ]
+  }
+
+  build_rust("blueos_initramfs") {
     crate_name = "blueos"
     crate_type = "rlib"
     sources = [ "src/lib.rs" ]
@@ -298,11 +319,11 @@ if (_embedded_shell_enabled) {
     ]
     rustenv = [
       "TARGET_BOARD=${board}",
-      "SHELL_ELF_PATH=" + rebase_path(_shell_elf_path),
+      "INITRAMFS_CPIO_PATH=" + rebase_path(_initramfs_out),
     ]
-    cfgs = _kernel_default_cfgs + [ "embedded_shell" ]
-    deps = _shared_deps + [ _shell_elf_label ]
-    inputs = [ _shell_elf_path ]
+    cfgs = _kernel_default_cfgs + [ "embedded_initramfs" ]
+    deps = _shared_deps + [ ":initramfs" ]
+    inputs = [ _initramfs_out ]
     public_deps = board_deps
     public_deps += [ "//kernel/kconfig:generate_rustflags_file" ]
     public_configs += [
@@ -311,13 +332,13 @@ if (_embedded_shell_enabled) {
     ]
   }
 
-  build_rust("kernel_image_shell") {
+  build_rust("kernel_image_initramfs") {
     crate_type = "bin"
     sources = [ "src/kernel_image.rs" ]
     edition = "2024"
     rustenv = [ "TARGET_BOARD=${board}" ]
-    cfgs = _kernel_default_cfgs + [ "embedded_shell" ]
-    deps = [ ":blueos_shell" ]
+    cfgs = _kernel_default_cfgs + [ "embedded_initramfs" ]
+    deps = [ ":blueos_initramfs" ]
     public_deps = board_deps
     configs += [
       "//kernel/kconfig:kconfigs",
