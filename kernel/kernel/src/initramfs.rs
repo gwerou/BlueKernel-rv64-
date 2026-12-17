@@ -24,7 +24,11 @@
 
 use crate::{
     error::{code, Error},
-    vfs::{path, Dcache, FileOps, InodeFileType, InodeMode},
+    vfs::{
+        dcache::Dcache,
+        inode_mode::{InodeFileType, InodeMode},
+        path, FileOps,
+    },
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
 use log::warn;
