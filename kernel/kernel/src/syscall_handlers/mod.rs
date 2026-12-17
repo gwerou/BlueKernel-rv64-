@@ -1019,6 +1019,7 @@ fn execve_impl(
         };
 
         let pc = loaded.entry().get() as usize;
+        log::info!("execve: image loaded, entry=0x{:x}", pc);
 
         // --- 4. Build the ELF startup stack frame (argc/argv/envp/auxv) ----
         //
@@ -1043,6 +1044,7 @@ fn execve_impl(
             }
         };
         let sp = start.sp();
+        log::info!("execve: stack built sp=0x{:x}, swapping aspace", sp);
 
         // --- 5. Commit: swap address space + overwrite saved context -------
         let _irq = crate::support::DisableInterruptGuard::new();
@@ -1069,6 +1071,7 @@ fn execve_impl(
 
         // --- 7. Activate the NEW address space for the eret return ---------
         arch::switch_user_address_space(Some(old_root), Some(new_aspace_root));
+        log::info!("execve: aspace switched, returning to user pc=0x{:x} sp=0x{:x}", pc, sp);
 
         // `old_aspace` drops here (after the irqsave guard releases): its Arc
         // refcount falls, and with no sibling threads holding it the old page
