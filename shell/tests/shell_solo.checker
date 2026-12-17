@@ -16,6 +16,7 @@
 // SEND-AFTER: ^one; two :: echo "from stdin" > /g; cat < /g\r
 //
 // Same commands as `shell_user.checker`, but for the single-file image: the
-// shell is embedded in the kernel ELF and started as the initial user process,
-// with no launcher and no FAT disk attached. `/g` lands on the tmpfs rootfs
-// because there is no `/fat` mount in this configuration.
+// kernel carries the shell in its built-in initramfs, unpacks it into the
+// tmpfs root and starts `/init` from that filesystem as the first user
+// process, with no launcher and no FAT disk attached. `/g` lands on the tmpfs
+// rootfs because there is no `/fat` mount in this configuration.

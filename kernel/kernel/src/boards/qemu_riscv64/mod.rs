@@ -266,15 +266,16 @@ pub const BLOCK_STORAGE_DEVICE_NAME: &str = "virt-storage";
 #[cfg(fatfs)]
 pub const BLOCK_STORAGE_MOUNT_POINT: &str = "fat";
 
-/// The `embedded_shell` image carries its user ELF inside the kernel and is
-/// meant to boot without any disk attached, so a missing block device is a
-/// valid configuration there. Other variants still require the image.
+/// The `embedded_initramfs` image carries its user programs in the built-in
+/// initramfs and is meant to boot without any disk attached, so a missing
+/// block device is a valid configuration there. Other variants still require
+/// the image.
 pub const BLOCK_STORAGE_POLICY: crate::boards::BlockStoragePolicy = {
-    #[cfg(embedded_shell)]
+    #[cfg(embedded_initramfs)]
     {
         crate::boards::BlockStoragePolicy::Optional
     }
-    #[cfg(not(embedded_shell))]
+    #[cfg(not(embedded_initramfs))]
     {
         crate::boards::BlockStoragePolicy::Required
     }

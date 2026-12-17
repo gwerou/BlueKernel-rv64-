@@ -323,6 +323,10 @@ pub(crate) fn init_vfs() {
         if let Err(err) = vfs::vfs_init() {
             panic!("{}", err);
         };
+        // Materialize the built-in initramfs into the tmpfs root before any
+        // user process exists, so `/init` is an ordinary file in the VFS.
+        #[cfg(embedded_initramfs)]
+        crate::initramfs::unpack();
         INIT_VFS_DONE = true;
     }
 }
@@ -374,22 +378,14 @@ pub(crate) fn run_init_array() {
 /// `ECALL_FROM_U`, cause 8).
 #[cfg(all(user_mode, not(test), target_arch = "aarch64"))]
 static LAUNCHER_ELF: &[u8] = include_bytes!(env!("LAUNCHER_ELF_PATH"));
-// Single-file image: the shell user ELF is linked into the kernel instead of
-// being read from the FAT image, so no launcher or block device is needed.
+// The `embedded_initramfs` image carries no launcher: its first user program
+// comes from the built-in initramfs (see `crate::initramfs`).
 #[cfg(all(
     user_mode,
     not(test),
     target_arch = "riscv64",
     not(syscall_mode = "linux_abi"),
-    embedded_shell
-))]
-static LAUNCHER_ELF: &[u8] = include_bytes!(env!("SHELL_ELF_PATH"));
-#[cfg(all(
-    user_mode,
-    not(test),
-    target_arch = "riscv64",
-    not(syscall_mode = "linux_abi"),
-    not(embedded_shell)
+    not(embedded_initramfs)
 ))]
 static LAUNCHER_ELF: &[u8] = include_bytes!(env!("LAUNCHER_ELF_PATH"));
 #[cfg(all(
@@ -408,15 +404,7 @@ const LAUNCHER_ARGV0: &[u8] = b"exec_launcher";
     not(test),
     target_arch = "riscv64",
     not(syscall_mode = "linux_abi"),
-    embedded_shell
-))]
-const LAUNCHER_ARGV0: &[u8] = b"shell";
-#[cfg(all(
-    user_mode,
-    not(test),
-    target_arch = "riscv64",
-    not(syscall_mode = "linux_abi"),
-    not(embedded_shell)
+    not(embedded_initramfs)
 ))]
 const LAUNCHER_ARGV0: &[u8] = b"exec_launcher";
 #[cfg(all(
@@ -426,6 +414,16 @@ const LAUNCHER_ARGV0: &[u8] = b"exec_launcher";
     syscall_mode = "linux_abi"
 ))]
 const LAUNCHER_ARGV0: &[u8] = b"exec_app";
+
+/// Lower bound on the initial user stack of the first user image (and of
+/// images started by `execve_impl`, which shares this floor).
+///
+/// `CONFIG_MAIN_THREAD_STACK_SIZE` is sized for a kernel thread; a user
+/// program that keeps line-editing state and formatted output on its stack
+/// (the shell) needs at least this much. The user window below `user_end()`
+/// has room for it.
+#[cfg(user_mode)]
+pub(crate) const MIN_USER_STACK_SIZE: usize = 64 * 1024;
 
 /// Spawn the first user-mode process end to end.
 ///
@@ -440,30 +438,64 @@ const LAUNCHER_ARGV0: &[u8] = b"exec_app";
 /// Every failure is logged and skipped (no panic): a missing image or a stack
 /// shortage must not abort the kernel bring-up that already started the
 /// scheduler-bound kernel threads in [`init_apps`].
-/// Lower bound on the initial user stack of an embedded user image (and of
-/// images started by `execve_impl`, which shares this floor).
-///
-/// `CONFIG_MAIN_THREAD_STACK_SIZE` is sized for a kernel thread; a user
-/// program that keeps line-editing state and formatted output on its stack
-/// (the shell) needs at least this much. The user window below `user_end()`
-/// has room for it.
-#[cfg(user_mode)]
-pub(crate) const MIN_USER_STACK_SIZE: usize = 64 * 1024;
+#[cfg(all(
+    user_mode,
+    not(test),
+    any(target_arch = "aarch64", target_arch = "riscv64"),
+    not(embedded_initramfs)
+))]
+#[inline(never)]
+fn init_user_app() {
+    use crate::loader::adapters::SliceElfReader;
 
+    // Feed the embedded launcher/exec_app bytes to the loader pipeline. The
+    // slice reader issues positional reads over the in-image `.rodata` bytes —
+    // no VFS, no virtio, no full-image heap buffer; the bytes flow reader →
+    // loader's 512-byte scratch → user pages.
+    spawn_first_user(SliceElfReader::new(LAUNCHER_ELF), LAUNCHER_ARGV0);
+}
+
+/// Start the first user program from the built-in initramfs.
+///
+/// `initramfs::unpack` has already materialized the archive into the tmpfs
+/// root, so `/init` is opened as an ordinary VFS file and read positionally by
+/// the loader adapter — the same path `execve` uses for any program on a
+/// filesystem.
+#[cfg(all(embedded_initramfs, user_mode, not(test), target_arch = "riscv64"))]
+#[inline(never)]
+fn init_user_app() {
+    use crate::loader::adapters::VfsElfReader;
+
+    let path = crate::initramfs::INIT_PATH;
+    let file = match vfs::open_path(path, libc::O_RDONLY, 0) {
+        Ok(file) => file,
+        Err(err) => {
+            log::warn!("init_user_app: open {} failed: {}", path, err);
+            return;
+        }
+    };
+    let reader = match VfsElfReader::new(file) {
+        Ok(reader) => reader,
+        Err(err) => {
+            log::warn!("init_user_app: {} is not a loadable ELF: {:?}", path, err);
+            return;
+        }
+    };
+    spawn_first_user(reader, crate::initramfs::INIT_ARGV0);
+}
+
+/// Load `reader`'s ELF image into the first user process's address space and
+/// start it.
 #[cfg(all(
     user_mode,
     not(test),
     any(target_arch = "aarch64", target_arch = "riscv64")
 ))]
 #[inline(never)]
-fn init_user_app() {
-    use crate::{
-        loader::adapters::{KernelCodeCache, SliceElfReader},
-        mm::AddressSpaceImageAllocator,
-    };
+fn spawn_first_user<R: blueos_loader::ElfReader>(reader: R, argv0: &[u8]) {
+    use crate::{loader::adapters::KernelCodeCache, mm::AddressSpaceImageAllocator};
     use alloc::sync::Arc;
     use blueos_loader::{memory::TargetAddress, LoadedImage};
-
     let root = crate::process::ProcessManager::get().root_process();
     let proc = match crate::process::ProcessManager::get().create_process(Arc::downgrade(root)) {
         Ok(proc) => proc,
@@ -488,7 +520,7 @@ fn init_user_app() {
     // arch-neutral `StartupArguments` builder fills AT_NULL (and, when the
     // image is loaded via `build_elf_user_stack`, the full auxv). This cold
     // path predates image loading, so supply the minimal argument set here.
-    let argv: [&[u8]; 1] = [LAUNCHER_ARGV0];
+    let argv: [&[u8]; 1] = [argv0];
     let envp: [&[u8]; 0] = [];
     let auxv: [blueos_header::startup::AuxvEntry; 0] = [];
     let args = blueos_header::startup::StartupArguments {
@@ -506,12 +538,6 @@ fn init_user_app() {
         }
     };
     let sp = start.sp();
-
-    // Feed the embedded ELF bytes to the loader pipeline. The slice reader
-    // issues positional reads over the in-image `.rodata` bytes — no VFS, no
-    // virtio, no full-image heap buffer; the bytes flow reader → loader's
-    // 512-byte scratch → user pages.
-    let reader = SliceElfReader::new(LAUNCHER_ELF);
 
     // Path 3: activate the user table for the duration of the loader pipeline
     // so write_image/zero_image and CodeCache::synchronize translate user VAs
