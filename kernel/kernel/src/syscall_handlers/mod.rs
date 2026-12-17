@@ -587,11 +587,10 @@ realloc_mem(output: *mut *mut c_void, old: *mut c_void, size: usize, align: usiz
 
 define_syscall_handler!(
 write(fd: i32, buf: *const u8, size: usize) -> c_long {
-    unsafe {
-        vfs_syscalls::write(
-        fd,
-        buf, size) as c_long
-    }
+    log::info!("write: enter fd={} size={}", fd, size);
+    let r = unsafe { vfs_syscalls::write(fd, buf, size) as c_long };
+    log::info!("write: exit fd={} r={}", fd, r);
+    r
 });
 
 define_syscall_handler!(open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
@@ -1078,11 +1077,9 @@ fn execve_impl(
             sp
         );
 
-        // `old_aspace` drops here (after the irqsave guard releases): its Arc
-        // refcount falls, and with no sibling threads holding it the old page
-        // table is reclaimed. On SMP this drop would need a TLB shootdown of
-        // any core that had loaded it — handled by the address-space reclaim
-        // path, not here.
+        log::info!("execve: dropping old aspace");
+        drop(_old_aspace);
+        log::info!("execve: old aspace dropped");
         0
     }
 }
