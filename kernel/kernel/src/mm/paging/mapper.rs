@@ -471,6 +471,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         }
         synchronize();
         log::info!("rel: cleared");
+        let mut freed_count = 0usize;
         for va in (start..end).step_by(P::PAGE_SIZE) {
             if let Some(slot) = self.existing_slot(va) {
                 let entry = unsafe { slot.read() };
@@ -493,6 +494,10 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                         slot.write(0);
                     }
                     if should_free {
+                        freed_count += 1;
+                        if start >= 0x3fffff0000 && freed_count <= 4 {
+                            log::info!("rel: freeing frame 0x{:x} va=0x{:x}", frame, va);
+                        }
                         unsafe {
                             self.allocator
                                 .free_frame(PhysicalAddress::new(frame))
@@ -502,7 +507,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                 }
             }
         }
-        log::info!("rel: data done");
+        log::info!("rel: data done freed={}", freed_count);
         // Disconnect empty tables but keep their storage until walk-cache
         // invalidation completes. The retired page's first word stores a PFN
         // link with invalid descriptor bits, never a writable live mapping.
