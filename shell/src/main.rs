@@ -28,6 +28,8 @@ use std::{
 use std::thread;
 
 mod commands;
+#[cfg(shell_elf_user)]
+mod external;
 use commands::COMMANDS;
 use librs::{
     line::{ByteSink, Editor, Event},
@@ -298,9 +300,35 @@ fn run_stage(tokens: &[Token], pipe_in: Option<&str>, pipe_out: Option<&str>) ->
                 println!("Error: {}", e);
             }
         }
-        None => println!("Unknown command: {}", cmd),
+        None => run_external_or_report(cmd, &args),
     }
     true
+}
+
+/// Handle a word that is not a builtin: run it as an external program when
+/// the shell is a user-mode ELF (the kernel-app build cannot `fork`), and
+/// otherwise report it as unknown.
+fn run_external_or_report(cmd: &str, args: &[&str]) {
+    #[cfg(shell_elf_user)]
+    {
+        let Some(path) = external::resolve(cmd) else {
+            println!("Unknown command: {}", cmd);
+            return;
+        };
+        let mut argv = Vec::with_capacity(args.len() + 1);
+        argv.push(cmd.to_string());
+        argv.extend(args.iter().map(|arg| (*arg).to_string()));
+        match external::run(&path, &argv) {
+            Ok(0) => {}
+            Ok(status) => println!("[exit status {}]", status),
+            Err(error) => println!("Error: {}", error),
+        }
+    }
+    #[cfg(not(shell_elf_user))]
+    {
+        let _ = args;
+        println!("Unknown command: {}", cmd);
+    }
 }
 
 /// Fds redirected for one command, restored in reverse order on drop.
