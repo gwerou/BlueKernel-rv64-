@@ -296,13 +296,13 @@ if (_initramfs_enabled) {
     inputs = [ _shell_elf_path ]
     deps = [ _shell_elf_label ]
     args = [
-             "--output",
-             rebase_path(_initramfs_out),
-             "--dir",
-             "/bin",
-             "--file",
-             "/init=" + rebase_path(_shell_elf_path),
-           ]
+      "--output",
+      rebase_path(_initramfs_out),
+      "--dir",
+      "/bin",
+      "--file",
+      "/init=" + rebase_path(_shell_elf_path),
+    ]
   }
 
   build_rust("blueos_initramfs") {
