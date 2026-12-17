@@ -58,6 +58,18 @@ fn write_all(fd: usize, buf: &[u8]) {
     let _ = unsafe { raw_syscall(NR_WRITE, fd, buf.as_ptr() as usize, buf.len()) };
 }
 
+// LLVM recognizes the NUL-scan loop below as `strlen`; with no libc linked
+// the image has to provide it.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn strlen(s: *const c_char) -> usize {
+    let bytes = s.cast::<u8>();
+    let mut len = 0usize;
+    while unsafe { core::ptr::read_volatile(bytes.add(len)) } != 0 {
+        len += 1;
+    }
+    len
+}
+
 fn write_c_str(fd: usize, ptr: *const c_char) {
     let mut len = 0usize;
     // SAFETY: argv entries are NUL-terminated strings placed by execve.
