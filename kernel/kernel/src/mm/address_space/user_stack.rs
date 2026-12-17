@@ -254,6 +254,8 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             self.vmas.remove(&start);
             return Err(error::code::ENOMEM);
         }
+        #[cfg(all(paging, target_arch = "riscv64"))]
+        self.mapper.trace_table_health("after-load-map");
         Ok(())
     }
 
