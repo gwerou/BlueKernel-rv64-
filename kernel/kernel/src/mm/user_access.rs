@@ -145,6 +145,9 @@ fn for_each_user_chunk(
         let chunk = cmp::min(PAGE_SIZE - offset_in_page, len - done);
         // SAFETY: `root` is a live root table supplied by the caller.
         let mut translated = unsafe { mmu::translate(root, current) };
+        if write && translated.is_none() && resolve_demand_page(root, current) {
+            translated = unsafe { mmu::translate(root, current) };
+        }
         if write
             && let Some((_, perms)) = translated
             && !perms.contains(Perms::WRITE)
@@ -194,6 +197,36 @@ fn resolve_cow_page(root: usize, va: usize) {
     }
     let ok = crate::mm::cow::try_handle_user_store_fault(va);
     log::warn!("user_access: COW resolve va=0x{:x} -> {}", va, ok);
+}
+
+/// Fault in an anonymous or device page of the calling process before a kernel
+/// store, mirroring the demand-paging arm of the user trap handler. A page that
+/// was never touched (typically freshly extended heap after `fork`) has a VMA
+/// but no leaf yet, so `translate` returns `None`.
+fn resolve_demand_page(root: usize, va: usize) -> bool {
+    #[cfg(all(paging, target_arch = "riscv64"))]
+    {
+        let thread = crate::scheduler::current_thread_ref();
+        let Some(proc) = thread.process() else {
+            return false;
+        };
+        let aspace = proc.address_space();
+        if aspace.root_address().into_raw() != root {
+            return false;
+        }
+        let Some(vma) = aspace.find_containing(va) else {
+            return false;
+        };
+        if !(vma.flags().contains(crate::mm::MemFlags::ANONYMOUS) || vma.backing().is_device()) {
+            return false;
+        }
+        return aspace.demand_page(va, vma);
+    }
+    #[cfg(not(all(paging, target_arch = "riscv64")))]
+    {
+        let _ = (root, va);
+        false
+    }
 }
 
 #[cfg(test)]
