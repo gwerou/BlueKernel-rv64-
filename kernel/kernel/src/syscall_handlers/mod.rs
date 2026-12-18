@@ -1592,7 +1592,7 @@ pub(crate) mod fb_ioctl;
 #[cfg(syscall_mode = "linux_abi")]
 pub(crate) mod linux_abi;
 #[cfg(enable_syscall)]
-pub(crate) mod mmap;
+pub mod mmap;
 pub mod posix_timers;
 #[cfg(all(user_mode, target_arch = "riscv64"))]
 pub(crate) mod user_stage;
