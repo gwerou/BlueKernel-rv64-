@@ -30,7 +30,7 @@
 
 use super::vfs_syscalls;
 use crate::mm::user_access;
-use libc::{c_int, c_ulong};
+use libc::c_int;
 
 /// `fb_fix_screeninfo` is 80 bytes on BlueOS' 32-bit `c_ulong`.
 pub const FBIOGET_FSCREENINFO: u32 = 0x4602;
@@ -59,7 +59,7 @@ pub const fn is_framebuffer_request(cmd: u32) -> bool {
 /// `root` is the caller's page-table root, so the copies go through the walk
 /// rather than a raw dereference. Returns 0 or `-errno`, the shape both syscall
 /// paths already report.
-pub fn dispatch(root: usize, fd: c_int, request: c_ulong, arg: usize) -> isize {
+pub fn dispatch(root: usize, fd: c_int, request: u64, arg: usize) -> isize {
     let cmd = request as u32;
     let (len, direction) = match cmd {
         FBIOGET_FSCREENINFO => (FIXED_LEN, Direction::Out),
