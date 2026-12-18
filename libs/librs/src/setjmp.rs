@@ -21,9 +21,15 @@
 //! `dtoa.c`.
 //!
 //! The buffer holds every callee-saved register the ABI promises to preserve:
-//! `ra`, `sp`, `s0`–`s11` and `fs0`–`fs11`. That is the complete set a
-//! `longjmp` has to restore for the caller to resume as if `setjmp` had just
-//! returned; nothing caller-saved survives a call anyway.
+//! `ra`, `sp` and `s0`–`s11`. That is the complete set a `longjmp` has to
+//! restore for the caller to resume as if `setjmp` had just returned; nothing
+//! caller-saved survives a call anyway.
+//!
+//! There are no floating-point slots on purpose: this target builds for the
+//! soft-float `rv64imac` baseline (the assembler here is not even allowed to
+//! encode `fsd`/`fld`), so `fs0`–`fs11` are not callee-saved registers in the
+//! ABI this code runs under. If a later target enables `D`, the buffer and the
+//! two bodies have to grow those twelve slots together.
 //!
 //! # Layout
 //!
@@ -35,7 +41,6 @@
 //! | 0      | `ra` |
 //! | 8      | `sp` |
 //! | 16     | `s0` … `s11` (12 words) |
-//! | 112    | `fs0` … `fs11` (12 doubles) |
 //!
 //! # Semantics
 //!
@@ -55,16 +60,12 @@ pub struct JmpBuf {
     pub sp: u64,
     /// `s0`–`s11`, in register order.
     pub callee_saved: [u64; 12],
-    /// `fs0`–`fs11`, as raw bits.
-    pub callee_saved_float: [u64; 12],
 }
 
-/// 26 eight-byte slots: `ra`, `sp`, twelve integer and twelve float registers.
-const _: () = assert!(size_of::<JmpBuf>() == 26 * 8);
+/// 14 eight-byte slots: `ra`, `sp` and the twelve integer callee-saved ones.
+const _: () = assert!(size_of::<JmpBuf>() == 14 * 8);
 /// `s0` starts after `ra` and `sp`.
 const _: () = assert!(core::mem::offset_of!(JmpBuf, callee_saved) == 16);
-/// `fs0` starts after the twelve integer registers.
-const _: () = assert!(core::mem::offset_of!(JmpBuf, callee_saved_float) == 112);
 
 // The bodies are hand-written rather than built from `asm!` operands: reading a
 // callee-saved register as an operand would make the compiler responsible for
@@ -90,18 +91,6 @@ core::arch::global_asm!(
     "sd s9, 88(a0)",
     "sd s10, 96(a0)",
     "sd s11, 104(a0)",
-    "fsd fs0, 112(a0)",
-    "fsd fs1, 120(a0)",
-    "fsd fs2, 128(a0)",
-    "fsd fs3, 136(a0)",
-    "fsd fs4, 144(a0)",
-    "fsd fs5, 152(a0)",
-    "fsd fs6, 160(a0)",
-    "fsd fs7, 168(a0)",
-    "fsd fs8, 176(a0)",
-    "fsd fs9, 184(a0)",
-    "fsd fs10, 192(a0)",
-    "fsd fs11, 200(a0)",
     "li a0, 0",
     "ret",
     ".size setjmp, . - setjmp",
@@ -125,18 +114,6 @@ core::arch::global_asm!(
     "ld s9, 88(a0)",
     "ld s10, 96(a0)",
     "ld s11, 104(a0)",
-    "fld fs0, 112(a0)",
-    "fld fs1, 120(a0)",
-    "fld fs2, 128(a0)",
-    "fld fs3, 136(a0)",
-    "fld fs4, 144(a0)",
-    "fld fs5, 152(a0)",
-    "fld fs6, 160(a0)",
-    "fld fs7, 168(a0)",
-    "fld fs8, 176(a0)",
-    "fld fs9, 184(a0)",
-    "fld fs10, 192(a0)",
-    "fld fs11, 200(a0)",
     // C says `longjmp(env, 0)` makes `setjmp` return 1, because 0 would be
     // indistinguishable from the direct return.
     "mv a0, a1",
