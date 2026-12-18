@@ -28,16 +28,18 @@ use virtio_drivers::{
     },
     BufferDirection, Hal, PhysAddr, PAGE_SIZE,
 };
-#[cfg(user_mode)]
-use {crate::sync::SpinLock, spin::Once, virtio_drivers::device::rng::VirtIORng};
+use {
+    crate::sync::SpinLock,
+    core::sync::atomic::{AtomicU64, Ordering},
+    spin::Once,
+    virtio_drivers::device::rng::VirtIORng,
+};
 
 use crate::devices::net::virtio_net_device::register_virtio_net_device;
 
 const VIRTIO_MMIO_COMPATIBLE: &str = "virtio,mmio";
-#[cfg(user_mode)]
 static ENTROPY_SOURCE: Once<SpinLock<VirtIORng<VirtioHal, SomeTransport<'static>>>> = Once::new();
 
-#[cfg(user_mode)]
 pub(crate) fn startup_random_bytes() -> Option<[u8; 16]> {
     let mut rng = ENTROPY_SOURCE.get()?.irqsave_lock();
     let mut bytes = [0; 16];
@@ -50,6 +52,63 @@ pub(crate) fn startup_random_bytes() -> Option<[u8; 16]> {
         remaining = remaining.get_mut(count..)?;
     }
     Some(bytes)
+}
+
+/// Fallback generator state, mixed once per call.
+///
+/// A board without a virtio-rng transport still has to answer `getrandom`:
+/// `std` seeds its hash maps from it and an engine seeds its PRNG from it, and
+/// both treat "no entropy" as fatal. This is xorshift64* over a counter, seeded
+/// from the cycle counter and the stack addresses of the first caller — enough
+/// to keep those consumers from panicking, never enough to be called
+/// cryptographic.
+static FALLBACK_STATE: AtomicU64 = AtomicU64::new(0);
+
+fn fallback_bytes(buf: &mut [u8]) {
+    let mut state = FALLBACK_STATE.load(Ordering::Relaxed);
+    if state == 0 {
+        let probe = 0u8;
+        let seed = crate::time::current_clock_cycles()
+            ^ ((&probe as *const u8 as u64) << 13)
+            ^ 0x9E37_79B9_7F4A_7C15;
+        state = if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        };
+    }
+    for chunk in buf.chunks_mut(8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let word = state.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+        chunk.copy_from_slice(&word[..chunk.len()]);
+    }
+    FALLBACK_STATE.store(state, Ordering::Relaxed);
+}
+
+/// Fill `buf` from virtio-rng when the transport exists, else from the
+/// fallback. Returns the number of bytes written.
+pub(crate) fn random_bytes(buf: &mut [u8]) -> usize {
+    if let Some(source) = ENTROPY_SOURCE.get() {
+        let mut rng = source.irqsave_lock();
+        let mut filled = 0;
+        while filled < buf.len() {
+            match rng.request_entropy(&mut buf[filled..]) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => filled += count,
+            }
+        }
+        if filled == buf.len() {
+            return filled;
+        }
+        // Short read: top up so a caller asking for 32 bytes never sees 8.
+        drop(rng);
+        fallback_bytes(&mut buf[filled..]);
+        return buf.len();
+    }
+    fallback_bytes(buf);
+    buf.len()
 }
 
 pub fn init_virtio(fdt: &Fdt) {
@@ -131,7 +190,6 @@ fn init_virtio_device(transport: SomeTransport<'static>) {
                 error!("Failed to init virtio-input, {:?}", e);
             }
         }
-        #[cfg(user_mode)]
         DeviceType::EntropySource => {
             if let Err(error) = ENTROPY_SOURCE.try_call_once(|| {
                 let mut rng = VirtIORng::new(transport)?;

@@ -91,6 +91,26 @@ if (board == "qemu_riscv64") {
   # A tiny external program shipped in the initramfs as `/bin/ext-echo`, so the
   # shell's `fork`/`execve`/`wait4` path can be exercised on the single-file
   # image. Same fixed-window ET_EXEC layout as `shell_user`.
+  # `/bin/rng-demo`: a user program that asks the kernel for random bytes.
+  # Same self-contained image shape as `echo_user`, plus the header crate so
+  # the demo names the syscall instead of hard-coding its index.
+  build_rust("rng_demo_user") {
+    crate_type = "bin"
+    sources = [ "src/rng_demo.rs" ]
+    configs += [ "//build/boards/${board}:app_config" ]
+    deps = [ "//kernel/header:blueos_header" ]
+    linker_script = "link.x"
+    rustflags = [
+      "-Cpanic=abort",
+      "-Crelocation-model=static",
+      "-Clink-arg=-Wl,-static",
+      "-Clink-arg=-Wl,--no-pie",
+      "-Clink-arg=-nostartfiles",
+      "-Clink-arg=-Wl,-u,_start",
+      "-Clink-arg=-Wl,-e,_start",
+    ]
+  }
+
   build_rust("echo_user") {
     crate_type = "bin"
     sources = [ "src/echo.rs" ]
@@ -224,5 +244,13 @@ if (board == "qemu_riscv64" && syscall_mode != "linux_abi") {
   run_qemu_check("run_fb_paint_check") {
     runner = ":shell_solo_gpu_runner"
     checker = "tests/fb_paint.checker"
+  }
+
+  # The same image again, driving `/bin/rng-demo`: a forked ELF that reads the
+  # kernel's entropy directly. The user-mode getrandom path is only real if
+  # something outside the shell can call it.
+  run_qemu_check("run_rng_demo_check") {
+    runner = ":shell_solo_runner"
+    checker = "tests/rng_demo.checker"
   }
 }

@@ -611,3 +611,8 @@ extern "C" {
 
     pub fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
 }
+
+extern "C" {
+    /// Fill `buf` with `buflen` random bytes; `flags` must be 0.
+    pub fn getrandom(buf: *mut c_void, buflen: size_t, flags: c_uint) -> ssize_t;
+}
