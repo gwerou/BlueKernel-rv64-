@@ -225,6 +225,14 @@ impl FramebufferOps for VirtioGpuFramebuffer {
         self.dirty = false;
         Ok(())
     }
+
+    fn pan(&mut self) -> Result<(), ErrorKind> {
+        // A caller that mapped the scanout wrote into the resource directly, so
+        // `dirty` never saw those stores; push unconditionally.
+        self.push()?;
+        self.dirty = false;
+        Ok(())
+    }
 }
 
 impl VirtioGpuFramebuffer {

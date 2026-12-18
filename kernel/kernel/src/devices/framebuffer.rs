@@ -202,6 +202,17 @@ pub trait FramebufferOps {
     fn flush(&mut self) -> Result<(), ErrorKind> {
         Ok(())
     }
+
+    /// Put everything in the buffer on the glass, whatever the staging state.
+    ///
+    /// [`flush`](Self::flush) is a "finish the write I staged" request: it is
+    /// allowed to do nothing when nothing was staged. A pan is the other kind
+    /// of request — the caller may have drawn straight into mapped pages, so
+    /// there is no staging state to consult and the frame has to go out
+    /// unconditionally.
+    fn pan(&mut self) -> Result<(), ErrorKind> {
+        self.flush()
+    }
 }
 
 /// Character-device wrapper for a framebuffer implementation.
@@ -334,9 +345,10 @@ impl<T: FramebufferOps + 'static> Device for FramebufferDevice<T> {
             req if req == FBIOPAN_DISPLAY => {
                 // Single-buffered: there is no second page to flip to, so the
                 // request means "put what the caller has drawn on the glass".
-                // `flush` is a no-op when nothing was staged dirty, which also
-                // makes a repeated pan free.
-                self.ops.write().flush()
+                // It has to be `pan`, not `flush`: a mapped writer leaves no
+                // staging state behind, and `flush` would then have nothing to
+                // push.
+                self.ops.write().pan()
             }
             req if req == FBIOPUT_VSCREENINFO => {
                 let requested_info =
