@@ -30,8 +30,8 @@
 use blueos_header::syscalls::NR;
 use core::{arch::asm, ffi::c_char, panic::PanicInfo};
 use libc::{
-    FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO, FBIOPAN_DISPLAY, c_ulong, fb_fix_screeninfo,
-    fb_var_screeninfo,
+    c_ulong, fb_fix_screeninfo, fb_var_screeninfo, FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO,
+    FBIOPAN_DISPLAY,
 };
 
 /// `open(2)` flags: this program only ever opens the scanout read-write.
@@ -153,7 +153,11 @@ core::arch::global_asm!(
 /// Pixels per row: the driver's pitch when it reports one, else the width.
 fn pitch(fix: &fb_fix_screeninfo, width: usize) -> usize {
     let bytes = fix.line_length as usize;
-    if bytes >= width * 4 { bytes / 4 } else { width }
+    if bytes >= width * 4 {
+        bytes / 4
+    } else {
+        width
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -164,14 +168,7 @@ unsafe extern "C" fn fb_paint_main() -> ! {
     let mut fix: fb_fix_screeninfo = unsafe { core::mem::zeroed() };
 
     let path = b"/dev/fb0\0";
-    let fd = unsafe {
-        raw_syscall(
-            NR::Open as usize,
-            path.as_ptr() as usize,
-            O_RDWR,
-            0,
-        ) as isize
-    };
+    let fd = unsafe { raw_syscall(NR::Open as usize, path.as_ptr() as usize, O_RDWR, 0) as isize };
     if fd < 0 {
         fail("open(/dev/fb0)", fd);
     }
