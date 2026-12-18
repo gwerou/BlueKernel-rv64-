@@ -465,8 +465,12 @@ const NULL_PTR: usize = 0;
 #[cfg(allocator = "slab_dynamic")]
 const MEMORY_PRESSURE_THRESHOLD: usize = 128 * 1024; // 128 KB
 
+/// How many fully-free slab pages the pool may keep cached before returning
+/// them to the system allocator. This is the configured budget: the earlier
+/// hard-coded 32 was never read from Kconfig, so changing
+/// `CONFIG_SLAB_DYNAMIC_MAX_TOTAL_PAGES` had no effect.
 #[cfg(allocator = "slab_dynamic")]
-const DEFAULT_MAX_TOTAL_PAGES: usize = 32;
+const DEFAULT_MAX_TOTAL_PAGES: usize = blueos_kconfig::CONFIG_SLAB_DYNAMIC_MAX_TOTAL_PAGES as usize;
 
 // Dynamic slab adds a 2048-byte size class on top of the shared slab classes.
 #[cfg(allocator = "slab_dynamic")]

@@ -172,7 +172,18 @@ pub(crate) fn boot_dtb_addr() -> *const u8 {
 /// which the compiler is free to clobber in the prologue. `arch_bootstrap!`
 /// reaches `call bootstrap` having touched only gp/sp/t0/t1, so a0/a1 are
 /// exactly what firmware left. Each hart stores the same value atomically.
-pub(crate) extern "C" fn bootstrap(_hart_id: usize, dtb: usize) {
+pub(crate) extern "C" fn bootstrap(hart_id: usize, dtb: usize) {
+    // Every per-hart table in the kernel is `[T; CONFIG_NUM_CORES]` indexed by
+    // mhartid. A machine (or a QEMU `-smp`) offering more harts than that
+    // would index past the end on its first trap, so the extras park here
+    // before touching any shared state.
+    if hart_id >= blueos_kconfig::CONFIG_NUM_CORES as usize {
+        loop {
+            // SAFETY: `wfi` only waits for an interrupt; this hart has no work
+            // and no state to protect.
+            unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
+        }
+    }
     BOOT_DTB_ADDR.store(dtb, Ordering::Relaxed);
 
     // PMP must be programmed on every hart before U-mode can touch anything:

@@ -31,9 +31,11 @@ loader_test_relocation = {
 declare_args() {
   # Number of vCPUs of the QEMU `virt` machine. Each one is a TCG thread, so the
   # value must fit the host that runs the emulator as well as the kernel's
-  # `CONFIG_NUM_CORES`. CI lowers it because 32 TCG vCPUs oversubscribe a
-  # 4-vCPU runner and the SMP boot path then hangs before printing anything.
-  qemu_vcpus = 32
+  # `CONFIG_NUM_CORES` (the per-hart tables are sized by it, and a hart whose
+  # mhartid is at or past it parks in `bootstrap`). 4 vCPUs exercise multicore
+  # boot without oversubscribing a desktop: 32 TCG vCPUs starved the runner
+  # and the SMP boot path hung before printing anything.
+  qemu_vcpus = 4
 }
 
 qemu_exe = "qemu-system-riscv64"
