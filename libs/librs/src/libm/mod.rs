@@ -405,6 +405,17 @@ mod math {
         (hi + lo, (hi - (hi + lo)) + lo)
     }
 
+    /// `2^x`. LLVM can turn a `pow(2, x)` or a `ldexp`-shaped pattern into a
+    /// call to this symbol, so it has to exist even though nothing here asks
+    /// for it by name; going through `exp` with a split `ln 2` keeps the
+    /// product's low bits.
+    pub fn exp2(x: f64) -> f64 {
+        if x.is_nan() {
+            return x;
+        }
+        exp(x * LN2_HI + x * LN2_LO)
+    }
+
     pub fn log(x: f64) -> f64 {
         let (hi, lo) = log_ext(x);
         hi + lo
@@ -676,8 +687,8 @@ macro_rules! unary {
 }
 
 unary!(
-    fabs, floor, ceil, trunc, round, rint, nearbyint, sqrt, exp, log, log2, log10, sin, cos, tan,
-    atan, asin, acos
+    fabs, floor, ceil, trunc, round, rint, nearbyint, sqrt, exp, exp2, log, log2, log10, sin, cos,
+    tan, atan, asin, acos
 );
 
 macro_rules! binary {
@@ -777,6 +788,15 @@ mod tests {
         assert!(close(log(0.001), -6.907755278982137, 1e-15));
         assert!(close(log10(1000.0), 3.0, 1e-15));
         assert!(close(log2(8.0), 3.0, 1e-15));
+    }
+
+    #[test]
+    fn exp2_is_the_inverse_of_log2() {
+        assert_eq!(exp2(0.0), 1.0);
+        assert!(close(exp2(10.0), 1024.0, 1e-15));
+        assert!(close(exp2(-3.0), 0.125, 1e-15));
+        assert!(close(exp2(0.5), 1.4142135623730951, 1e-15));
+        assert!(close(log2(exp2(7.3)), 7.3, 1e-15));
     }
 
     #[test]
