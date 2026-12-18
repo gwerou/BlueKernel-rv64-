@@ -21,6 +21,12 @@
 //! the entire display path this port needs, so the protocol stays in here and
 //! the rest of the kernel — and user space — sees an ordinary `/dev/fb0` byte
 //! array.
+//!
+//! The resource holds two frames stacked vertically and the scanout shows one
+//! of them: `yres_virtual` is twice `yres`, and `FBIOPAN_DISPLAY`'s `yoffset`
+//! picks the visible frame. A caller draws into the frame that is not on the
+//! glass and flips when it is done, so no partially drawn frame is ever shown
+//! and a flip only transfers the frame that becomes visible.
 
 use crate::{
     devices::{
@@ -44,6 +50,8 @@ const FB_INDEX: usize = 0;
 /// B, G, R, X, which a little-endian word reads back as `0xAARRGGBB`.
 const BITS_PER_PIXEL: u32 = 32;
 const BYTES_PER_PIXEL: u32 = BITS_PER_PIXEL / 8;
+/// Frames stacked in the one 2D resource: one on the glass, one being drawn.
+const FRAME_COUNT: u32 = 2;
 /// Linux `FB_TYPE_PACKED_PIXELS` and `FB_VISUAL_TRUECOLOR`.
 const FB_TYPE_PACKED_PIXELS: u32 = 0;
 const FB_VISUAL_TRUECOLOR: u32 = 2;
@@ -54,11 +62,15 @@ pub struct VirtioGpuFramebuffer {
     /// frame-allocator run handed to the device, not part of this struct, so
     /// moving the struct does not move the pixels.
     gpu: VirtIOGpu<VirtioHal, SomeTransport<'static>>,
-    /// Start of that DMA buffer, taken from `setup_framebuffer` once.
+    /// Start of that DMA buffer, taken from `setup_framebuffer_pages` once.
     base: *mut u8,
     len: usize,
     width: u32,
+    /// Visible height of one frame; the virtual buffer is `FRAME_COUNT` of
+    /// these stacked vertically.
     height: u32,
+    /// Row of the frame currently shown on the scanout.
+    yoffset: u32,
     /// What `smem_start` reports. Physical memory is mapped one-to-one on this
     /// port, so it is also `base`; the field exists to name the fact.
     phys: usize,
@@ -70,6 +82,16 @@ pub struct VirtioGpuFramebuffer {
 impl VirtioGpuFramebuffer {
     fn line_length(&self) -> u32 {
         self.width * BYTES_PER_PIXEL
+    }
+
+    /// Bytes in one visible frame.
+    fn frame_len(&self) -> usize {
+        self.width as usize * self.height as usize * BYTES_PER_PIXEL as usize
+    }
+
+    /// Largest `yoffset` that still leaves a whole frame inside the resource.
+    fn max_yoffset(&self) -> u32 {
+        self.height * (FRAME_COUNT - 1)
     }
 
     /// Hand the backing buffer to the host and flush the scanout, changed or
@@ -138,7 +160,8 @@ impl FramebufferOps for VirtioGpuFramebuffer {
             xres: self.width,
             yres: self.height,
             xres_virtual: self.width,
-            yres_virtual: self.height,
+            yres_virtual: self.height * FRAME_COUNT,
+            yoffset: self.yoffset,
             bits_per_pixel: BITS_PER_PIXEL,
             red: FramebufferBitfield {
                 offset: 16,
@@ -171,14 +194,21 @@ impl FramebufferOps for VirtioGpuFramebuffer {
         // The scanout is fixed at the size the host reported when the resource
         // was created; a resize would need a second resource and a new
         // scanout, so only a request for exactly the current mode is honoured.
+        // The pan fields are writable: a caller may flip frames either through
+        // `FBIOPAN_DISPLAY` or by setting `yoffset` here and calling
+        // `FBIOPUT_VSCREENINFO`, the two ways fbdev offers.
         let current = self.variable_info()?;
         let unchanged = requested.xres == current.xres
             && requested.yres == current.yres
             && requested.bits_per_pixel == current.bits_per_pixel;
-        if !unchanged {
+        if !unchanged || requested.xoffset != 0 {
             return Err(ErrorKind::Unsupported);
         }
-        Ok(current)
+        if requested.yoffset > self.max_yoffset() {
+            return Err(ErrorKind::InvalidInput);
+        }
+        self.pan(requested.yoffset)?;
+        self.variable_info()
     }
 
     fn read_bytes(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, ErrorKind> {
@@ -204,7 +234,8 @@ impl FramebufferOps for VirtioGpuFramebuffer {
         // only when the write finishes the buffer -- a sequential full-frame
         // writer then pays exactly one transfer -- or when asked to via
         // `flush` (close/fsync).
-        if start + buf.len() == self.len {
+        let written_to = start + buf.len();
+        if written_to == self.frame_len() || written_to == self.len {
             self.push()?;
             self.dirty = false;
         } else {
@@ -226,10 +257,16 @@ impl FramebufferOps for VirtioGpuFramebuffer {
         Ok(())
     }
 
-    fn pan(&mut self) -> Result<(), ErrorKind> {
-        // A caller that mapped the scanout wrote into the resource directly, so
-        // `dirty` never saw those stores; push unconditionally.
-        self.push()?;
+    fn pan(&mut self, yoffset: u32) -> Result<(), ErrorKind> {
+        if yoffset > self.max_yoffset() {
+            return Err(ErrorKind::InvalidInput);
+        }
+        // The driver transfers the newly visible frame to the host, points
+        // the scanout at it and flushes it; a caller that wrote into mapped
+        // pages leaves no `dirty` trace, so this cannot be skipped when
+        // `dirty` is clear.
+        self.gpu.pan(yoffset).map_err(device_error)?;
+        self.yoffset = yoffset;
         self.dirty = false;
         Ok(())
     }
@@ -264,16 +301,20 @@ pub fn init_virtio_gpu(transport: SomeTransport<'static>) -> Result<(), ErrorKin
         return Err(ErrorKind::InvalidData);
     }
 
-    // `setup_framebuffer` creates the 2D resource, attaches a DMA buffer as its
-    // backing and points the scanout at it, all in one go — so it may only be
-    // called once, and the borrow it returns is dropped in favour of the raw
-    // address the device needs afterwards for `flush`.
+    // `setup_framebuffer_pages` creates the 2D resource with room for both
+    // frames, attaches a DMA buffer as its backing and points the scanout at
+    // the first frame, all in one go — so it may only be called once, and the
+    // borrow it returns is dropped in favour of the raw address the device
+    // needs afterwards for `flush`/`pan`.
     let (base, len) = {
-        let buffer = gpu.setup_framebuffer().map_err(device_error)?;
+        let buffer = gpu
+            .setup_framebuffer_pages(FRAME_COUNT)
+            .map_err(device_error)?;
         (buffer.as_mut_ptr(), buffer.len())
     };
 
-    let expected = width as usize * height as usize * BYTES_PER_PIXEL as usize;
+    let frame_bytes = width as usize * height as usize * BYTES_PER_PIXEL as usize;
+    let expected = frame_bytes * FRAME_COUNT as usize;
     if len != expected {
         log::error!("virtio-gpu: backing is {len} bytes, expected {expected}");
         return Err(ErrorKind::InvalidData);
@@ -286,6 +327,7 @@ pub fn init_virtio_gpu(transport: SomeTransport<'static>) -> Result<(), ErrorKin
         len,
         width,
         height,
+        yoffset: 0,
         phys,
         dirty: false,
     };
@@ -299,6 +341,11 @@ pub fn init_virtio_gpu(transport: SomeTransport<'static>) -> Result<(), ErrorKin
         len,
         phys
     );
+    crate::kearly_println!(
+        "[fb] fb{}: double-buffered, yres_virtual={} (2 frames)",
+        FB_INDEX,
+        height * FRAME_COUNT
+    );
     let device = Arc::new(FramebufferDevice::new(
         FB_INDEX,
         Arc::new(RwLock::new(framebuffer)),
@@ -310,7 +357,7 @@ pub fn init_virtio_gpu(transport: SomeTransport<'static>) -> Result<(), ErrorKin
     // proves the resource, the transfer and the scanout; this proves the
     // staging rule and the sync a `/dev/fb0` writer depends on, so a regression
     // costs a CI line rather than a blank window on someone's desk.
-    let last_pixel = len as u64 - BYTES_PER_PIXEL as u64;
+    let last_pixel = frame_bytes as u64 - BYTES_PER_PIXEL as u64;
     device.write(last_pixel, &[0xff; BYTES_PER_PIXEL as usize], false)?;
     device.sync()?;
     crate::kearly_println!("[fb] fb{}: write/sync path ok", FB_INDEX);

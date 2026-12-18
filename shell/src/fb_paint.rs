@@ -16,9 +16,11 @@
 //!
 //! It opens `/dev/fb0`, asks the driver for its geometry (`FBIOGET_*`), maps
 //! the scanout with `MAP_SHARED`, paints colour bars into it and asks for the
-//! frame to be shown with `FBIOPAN_DISPLAY`. Every step is the user-facing
-//! path a real toolkit would take — no kernel-app helper, no `rsrt`, no
-//! `/fat`, and no shell builtin.
+//! frame to be shown with `FBIOPAN_DISPLAY`. When the driver reports room for
+//! two frames it draws the second one into the back buffer and flips to it
+//! with `yoffset`, which is the double-buffer path a toolkit uses. Every step
+//! is the user-facing path a real toolkit would take — no kernel-app helper,
+//! no `rsrt`, no `/fat`, and no shell builtin.
 //!
 //! Like `ext-echo` it talks to the kernel with raw `ecall`s and exits with
 //! `ExitThread`: the shell `fork`s it, so it is not a member of the kernel's
@@ -199,6 +201,21 @@ fn pitch(fix: &fb_fix_screeninfo, width: usize) -> usize {
     }
 }
 
+/// Paint one frame: colour bars inside a white border.
+fn paint_frame(base: *mut u32, line: usize, width: usize, height: usize, bars: &[u32; 8]) {
+    for y in 0..height {
+        let row = unsafe { base.add(y * line) };
+        for x in 0..width {
+            let pixel = if x < 4 || y < 4 || x + 4 >= width || y + 4 >= height {
+                0xffff_ffff
+            } else {
+                bars[(x * bars.len()) / width]
+            };
+            unsafe { row.add(x).write_volatile(pixel) };
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fb_paint_main() -> ! {
     // SAFETY: the driver fills both structs in place; zeroed storage is the
@@ -257,6 +274,10 @@ unsafe extern "C" fn fb_paint_main() -> ! {
     }
     let base = base as *mut u32;
 
+    // The driver stacks two frames when it can: `yres_virtual` is twice
+    // `yres` and `yoffset = height` selects the second one.
+    let double_buffered = (var.yres_virtual as usize) >= height * 2;
+
     // Colour bars with a white frame: enough that a wrong stride, a wrong
     // pitch or a stale scanout is obvious on the glass.
     let line = pitch(&fix, width);
@@ -270,18 +291,9 @@ unsafe extern "C" fn fb_paint_main() -> ! {
         0xff00_00ff,    // blue
         0xff00_0000,    // black
     ];
-    for y in 0..height {
-        let row = unsafe { base.add(y * line) };
-        for x in 0..width {
-            let pixel = if x < 4 || y < 4 || x + 4 >= width || y + 4 >= height {
-                0xffff_ffff
-            } else {
-                bars[(x * bars.len()) / width]
-            };
-            unsafe { row.add(x).write_volatile(pixel) };
-        }
-    }
+    paint_frame(base, line, width, height, &bars);
 
+    var.yoffset = 0;
     let ret = ioctl(
         fd,
         FBIOPAN_DISPLAY,
@@ -289,6 +301,29 @@ unsafe extern "C" fn fb_paint_main() -> ! {
     );
     if ret != 0 {
         fail("FBIOPAN_DISPLAY", ret);
+    }
+
+    if double_buffered {
+        // Draw into the frame that is not on the glass (reversed bars, so a
+        // flip is visibly different), then flip the scanout to it.
+        let mut flipped = bars;
+        flipped.reverse();
+        paint_frame(
+            unsafe { base.add(height * line) },
+            line,
+            width,
+            height,
+            &flipped,
+        );
+        var.yoffset = height as u32;
+        let ret = ioctl(
+            fd,
+            FBIOPAN_DISPLAY,
+            &mut var as *mut fb_var_screeninfo as usize,
+        );
+        if ret != 0 {
+            fail("FBIOPAN_DISPLAY(yoffset)", ret);
+        }
     }
 
     write_str("fb-paint: ");
@@ -300,6 +335,11 @@ unsafe extern "C" fn fb_paint_main() -> ! {
     write_str("bpp ");
     write_dec(smem_len);
     write_str(" bytes mapped, bars painted, frame panned\n");
+    if double_buffered {
+        write_str("fb-paint: double-buffered, 2 frames, flipped to yoffset ");
+        write_dec(height);
+        write_str("\n");
+    }
     unsafe { raw_syscall(NR::ExitThread as usize, 0, 0, 0) };
     loop {}
 }

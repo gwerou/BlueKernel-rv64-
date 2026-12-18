@@ -10,6 +10,7 @@
 // COUNT: \[fb\] fb0: virtio-gpu [1-9][0-9]*x[1-9][0-9]*, [0-9]+ bytes at 0x[0-9a-f]+, scanout attached == 1
 // COUNT: Hello, shell! == 1
 // COUNT: fb-paint: [1-9][0-9]*x[1-9][0-9]* 32bpp [0-9]+ bytes mapped, bars painted, frame panned == 1
+// COUNT: fb-paint: double-buffered, 2 frames, flipped to yoffset [1-9][0-9]* == 1
 // SEND-AFTER: Hello, shell! :: /bin/fb-paint\r
 //
 // The single-file image with a virtio-gpu attached: `/bin/fb-paint` is an
