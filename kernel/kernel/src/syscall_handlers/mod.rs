@@ -1591,7 +1591,7 @@ pub fn dispatch_syscall(_ctx: &Context) -> usize {
 pub mod echo;
 #[cfg(enable_syscall)]
 pub(crate) mod fb_ioctl;
-pub(crate) mod getrandom;
+pub mod getrandom;
 #[cfg(syscall_mode = "linux_abi")]
 pub(crate) mod linux_abi;
 #[cfg(enable_syscall)]
