@@ -1572,7 +1572,7 @@ syscall_table! {
 syscall_table! {
     (Exit, sys_exit),
     (Mmap, mmap),
-    (GetRandom, getrandom),
+    (Getrandom, getrandom),
     (Brk, sys_brk),
     (Munmap, sys_munmap),
     (Openat, sys_openat),
