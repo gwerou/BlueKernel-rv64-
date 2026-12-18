@@ -72,7 +72,13 @@ pub fn dispatch(root: usize, fd: c_int, request: c_ulong, arg: usize) -> isize {
     }
 
     let mut stage = Stage([0u8; VAR_LEN]);
-    let bytes = &mut stage.0[..len];
+    // One pointer, two views: the copies need a slice and the driver needs the
+    // raw address, and both have to name the same storage. Taking the slice
+    // from the raw pointer (rather than borrowing the array) keeps the two
+    // uses legal; the bound is `len <= VAR_LEN` by construction above.
+    let ptr = stage.0.as_mut_ptr();
+    // SAFETY: `stage` is `VAR_LEN` bytes and `len` is at most that.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
 
     if direction == Direction::In
         && let Err(e) = user_access::copy_from_user(root, bytes, arg)
@@ -80,7 +86,7 @@ pub fn dispatch(root: usize, fd: c_int, request: c_ulong, arg: usize) -> isize {
         return e.to_errno() as isize;
     }
 
-    let ret = vfs_syscalls::ioctl(fd, request, stage.0.as_mut_ptr().cast()) as isize;
+    let ret = vfs_syscalls::ioctl(fd, request, ptr.cast()) as isize;
     if ret != 0 {
         return ret;
     }
