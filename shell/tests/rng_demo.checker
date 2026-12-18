@@ -1,0 +1,22 @@
+// TOTAL-TIMEOUT: 180
+// NEWLINE-TIMEOUT: 90
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
+// ASSERT-FAIL: rng-demo: getrandom failed
+// ASSERT-FAIL: rng-demo: bulk failed
+// ASSERT-FAIL: rng-demo: repeated draw
+// ASSERT-FAIL: rng-demo: zero filled
+// ASSERT-FAIL: rng-demo: bad flags accepted
+// COUNT: Hello, shell! == 1
+// COUNT: ^rng-demo: draw A [0-9a-f]{32}$ == 1
+// COUNT: ^rng-demo: draw B [0-9a-f]{32}$ == 1
+// COUNT: ^rng-demo: bulk 100 bytes ok$ == 1
+// COUNT: ^rng-demo: bad flags rejected$ == 1
+// SEND-AFTER: Hello, shell! :: /bin/rng-demo\r
+//
+// `/bin/rng-demo` is a plain external ELF started through `fork` + `execve`
+// from the single-file image, so the bytes it checks came through the syscall
+// the kernel actually serves — not through anything the shell linked in.
+// Two 16-byte draws must differ (a stuck source repeats), 100 bytes covers the
+// kernel's multi-chunk copy, and a non-zero flag must come back `EINVAL`.

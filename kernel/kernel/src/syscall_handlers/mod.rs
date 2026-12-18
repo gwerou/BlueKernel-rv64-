@@ -1565,12 +1565,14 @@ syscall_table! {
     (MqGetSetAttr, mq_getsetattr),
     (Ioctl, ioctl),
     (Mmap, mmap),
+    (GetRandom, getrandom),
 }
 
 #[cfg(all(enable_syscall, syscall_mode = "linux_abi"))]
 syscall_table! {
     (Exit, sys_exit),
     (Mmap, mmap),
+    (GetRandom, getrandom),
     (Brk, sys_brk),
     (Munmap, sys_munmap),
     (Openat, sys_openat),
@@ -1589,6 +1591,7 @@ pub fn dispatch_syscall(_ctx: &Context) -> usize {
 pub mod echo;
 #[cfg(enable_syscall)]
 pub(crate) mod fb_ioctl;
+pub(crate) mod getrandom;
 #[cfg(syscall_mode = "linux_abi")]
 pub(crate) mod linux_abi;
 #[cfg(enable_syscall)]

@@ -108,6 +108,8 @@ pub mod syscalls {
         // Map a device's physical pages into the caller (framebuffer today).
         // Appended, like every entry above: existing numbers must not shift.
         Mmap,
+        // Fill a caller buffer from the kernel's entropy source.
+        GetRandom,
         LastNR,
     }
 }

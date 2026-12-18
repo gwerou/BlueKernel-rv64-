@@ -50,6 +50,7 @@ pub mod misc;
 pub mod mqueue;
 pub mod net;
 pub mod pthread;
+pub mod random;
 pub mod sched;
 pub mod semaphore;
 #[cfg(target_arch = "riscv64")]

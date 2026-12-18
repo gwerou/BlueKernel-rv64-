@@ -53,6 +53,11 @@ qemu_extra_args = [
   "virtio-keyboard-device",
   "-device",
   "virtio-mouse-device",
+  # Entropy for `getrandom`: `std` seeds its hash maps from it and a JS engine
+  # seeds its PRNG from it. The kernel still answers without this device (a
+  # counter-based fallback), but the virtio path is what CI exercises.
+  "-device",
+  "virtio-rng-device",
 ]
 qemu_net_args = []
 
