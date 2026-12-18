@@ -282,6 +282,7 @@ s_no_extra_traits! {
 pub const FBIOGET_VSCREENINFO: c_ulong = 0x4600;
 pub const FBIOPUT_VSCREENINFO: c_ulong = 0x4601;
 pub const FBIOGET_FSCREENINFO: c_ulong = 0x4602;
+pub const FBIOPAN_DISPLAY: c_ulong = 0x4606;
 pub const TCGETS: c_ulong = 0x5401;
 pub const TCSETS: c_ulong = 0x5402;
 pub const TCSETSW: c_ulong = 0x5403;
@@ -534,6 +535,7 @@ pub const IP_HDRINCL: c_int = 2;
 const _: [(); 0x4600] = [(); FBIOGET_VSCREENINFO as usize];
 const _: [(); 0x4601] = [(); FBIOPUT_VSCREENINFO as usize];
 const _: [(); 0x4602] = [(); FBIOGET_FSCREENINFO as usize];
+const _: [(); 0x4606] = [(); FBIOPAN_DISPLAY as usize];
 const _: [(); 12] = [(); mem::size_of::<fb_bitfield>()];
 // BlueOS uses 32-bit `c_ulong` on all targets, so `fb_fix_screeninfo` is
 // always 80 bytes regardless of pointer width.

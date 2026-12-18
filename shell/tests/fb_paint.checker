@@ -1,0 +1,27 @@
+// TOTAL-TIMEOUT: 240
+// NEWLINE-TIMEOUT: 120
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
+// ASSERT-FAIL: user .* — killing process
+// ASSERT-FAIL: execve: loader pipeline failed
+// ASSERT-FAIL: Unknown command
+// ASSERT-FAIL: fb-paint: .* failed
+// COUNT: \[fb\] fb0: virtio-gpu [1-9][0-9]*x[1-9][0-9]*, [0-9]+ bytes at 0x[0-9a-f]+, scanout attached == 1
+// COUNT: Hello, shell! == 1
+// COUNT: fb-paint: [1-9][0-9]*x[1-9][0-9]* 32bpp [0-9]+ bytes mapped, bars painted, frame panned == 1
+// SEND-AFTER: Hello, shell! :: /bin/fb-paint\r
+//
+// The single-file image with a virtio-gpu attached: `/bin/fb-paint` is an
+// ordinary ELF started by the shell through fork/execve, so it draws with
+// exactly the interface a toolkit would use — `open("/dev/fb0")`,
+// `FBIOGET_{V,FS}CREENINFO` through a staged `ioctl`, `mmap(MAP_SHARED)` over
+// the scanout pages, then `FBIOPAN_DISPLAY` to put the frame up.
+//
+// The kernel's own `[fb] fb0: ... scanout attached` line proves the device came
+// up; `fb-paint:` proves the user side got the geometry, mapped the buffer and
+// the pan was accepted. `failed` is a hard verdict from the program, so it ends
+// the check instead of waiting for a prompt that will not come.
+//
+// Prose goes last on purpose: the directive parser stops at the first line it
+// does not recognise.

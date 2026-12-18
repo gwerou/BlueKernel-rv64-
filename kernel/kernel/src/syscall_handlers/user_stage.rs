@@ -577,9 +577,9 @@ fn do_fstatfs(root: usize, fd: c_int, out: usize) -> c_long {
     out_struct::<StatFs>(root, out, |b| vfs_syscalls::fstatfs(fd, b))
 }
 
-/// `ioctl`: only the termios requests take a struct, so only they are staged;
-/// every other request is forwarded with the argument untouched, as the Linux
-/// ABI entry does.
+/// `ioctl`: the termios and fbdev requests take a struct, so those are
+/// staged; every other request is forwarded with the argument untouched, as
+/// the Linux ABI entry does.
 fn do_ioctl(root: usize, fd: c_int, request: c_ulong, arg: usize) -> c_long {
     use crate::devices::tty::termios::Termios;
 
@@ -596,6 +596,11 @@ fn do_ioctl(root: usize, fd: c_int, request: c_ulong, arg: usize) -> c_long {
     const STAGE_WORDS: usize = 10;
 
     let cmd = request as u32;
+    // fbdev structs go through their own stage; the driver must never see a
+    // user address on RV64.
+    if super::fb_ioctl::is_framebuffer_request(cmd) {
+        return super::fb_ioctl::dispatch(root, fd, request, arg) as c_long;
+    }
     if !matches!(cmd, TCGETS | TCSETS | TCSETSW | TCSETSF) {
         return vfs_syscalls::ioctl(fd, request, arg as *mut c_void) as c_long;
     }

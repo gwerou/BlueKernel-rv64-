@@ -106,6 +106,35 @@ if (board == "qemu_riscv64") {
       "-Clink-arg=-Wl,-e,_start",
     ]
   }
+
+  # The smallest ELF that draws, shipped as `/bin/fb-paint`: it `open`s
+  # `/dev/fb0`, reads its geometry with `FBIOGET_*`, maps the scanout with
+  # `MAP_SHARED`, paints colour bars and asks for the frame with
+  # `FBIOPAN_DISPLAY`. It is the user-mode proof of the display path, so it
+  # deliberately links nothing but the headers: no CRT, no `rsrt`, no FAT.
+  #
+  # Same fixed-window `ET_EXEC` layout as `shell_user`. It exits through
+  # `ExitThread` like `ext-echo`, because the shell `fork`s it and a forked
+  # child is not a member of the loader application group.
+  build_rust("fb_paint_user") {
+    crate_type = "bin"
+    sources = [ "src/fb_paint.rs" ]
+    deps = [
+      "//kernel/header:blueos_header",
+      "//libs/libc",
+    ]
+    configs += [ "//build/boards/${board}:app_config" ]
+    linker_script = "link.x"
+    rustflags = [
+      "-Cpanic=abort",
+      "-Crelocation-model=static",
+      "-Clink-arg=-Wl,-static",
+      "-Clink-arg=-Wl,--no-pie",
+      "-Clink-arg=-nostartfiles",
+      "-Clink-arg=-Wl,-u,_start",
+      "-Clink-arg=-Wl,-e,_start",
+    ]
+  }
 }
 
 gen_qemu_runner("shell_runner") {
@@ -178,5 +207,22 @@ if (board == "qemu_riscv64" && syscall_mode != "linux_abi") {
   run_qemu_check("run_shell_solo_check") {
     runner = ":shell_solo_runner"
     checker = "tests/shell_solo.checker"
+  }
+
+  # The same single-file image, booted with a virtio-gpu attached, to prove the
+  # display path from an ordinary ELF: `/bin/fb-paint` runs as a shell child,
+  # maps `/dev/fb0` and pans a painted frame. The runner is separate because
+  # every other check must keep its device set unchanged.
+  gen_qemu_runner("shell_solo_gpu_runner") {
+    img = "//kernel/kernel:kernel_image_initramfs"
+    qemu = "$qemu_exe"
+    machine = "$qemu_machine"
+    qemu_args = qemu_extra_args + [ "-device virtio-gpu-device" ]
+    net_args = qemu_net_args
+  }
+
+  run_qemu_check("run_fb_paint_check") {
+    runner = ":shell_solo_gpu_runner"
+    checker = "tests/fb_paint.checker"
   }
 }

@@ -34,7 +34,9 @@ pub const MAP_ANONYMOUS: c_int = 0x0020;
 pub const MAP_FAILED: *mut c_void = usize::wrapping_neg(1) as *mut c_void;
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/mmap.html>.
-/// This is not valid for blueos now , but is provided for malloc implementation.
+/// Anonymous mappings reserve address space; passing a descriptor maps that
+/// device's physical pages (the framebuffer path), so both the allocator and a
+/// drawing program reach the same entry.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mmap(
     addr: *mut c_void,
@@ -54,7 +56,8 @@ pub unsafe extern "C" fn mmap(
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/munmap.html>.
-/// This is not valid for blueos now , but is provided for compatibility with linux emulation applications.
+/// The BlueOS ABI has no `munmap` yet: the kernel releases a process's ranges
+/// when it retires, so this stays a successful no-op.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn munmap(addr: *mut c_void, len: size_t) -> c_int {
     unsafe { Sys::munmap(addr, len).map(|()| 0).syscall_failed() }

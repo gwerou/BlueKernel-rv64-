@@ -1564,12 +1564,13 @@ syscall_table! {
     (MqTimedReceive, mq_timedreceive),
     (MqGetSetAttr, mq_getsetattr),
     (Ioctl, ioctl),
+    (Mmap, mmap),
 }
 
 #[cfg(all(enable_syscall, syscall_mode = "linux_abi"))]
 syscall_table! {
     (Exit, sys_exit),
-    (Mmap, sys_mmap),
+    (Mmap, mmap),
     (Brk, sys_brk),
     (Munmap, sys_munmap),
     (Openat, sys_openat),
@@ -1586,6 +1587,10 @@ pub fn dispatch_syscall(_ctx: &Context) -> usize {
 
 // Begin syscall modules.
 pub mod echo;
+#[cfg(enable_syscall)]
+pub(crate) mod fb_ioctl;
+#[cfg(enable_syscall)]
+pub(crate) mod mmap;
 #[cfg(syscall_mode = "linux_abi")]
 pub(crate) mod linux_abi;
 pub mod posix_timers;
