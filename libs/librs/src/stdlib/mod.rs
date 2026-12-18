@@ -21,7 +21,7 @@ pub mod malloc;
 pub use crate::startup::{atexit, exit};
 use crate::{c_str::CStr, ctype, errno::ERRNO, types::c_int};
 use core::{
-    ffi::{c_char, c_double, c_float, c_long, c_longlong, c_uint, c_ulong, c_ulonglong},
+    ffi::{c_char, c_double, c_float, c_long, c_longlong, c_uint, c_ulong, c_ulonglong, c_void},
     ptr,
 };
 use libc::{EINVAL, ERANGE};
@@ -658,6 +658,90 @@ pub fn is_positive(ch: c_char) -> Option<(bool, isize)> {
     }
 }
 
+/// Exchange two elements of `size` bytes without allocating.
+///
+/// # Safety
+/// Both pointers cover `size` readable and writable bytes, and the two ranges
+/// do not overlap.
+unsafe fn swap_elements(a: *mut u8, b: *mut u8, size: usize) {
+    for offset in 0..size {
+        // SAFETY: the caller guarantees both ranges are valid for `size`
+        // bytes; `offset` stays inside them.
+        unsafe {
+            let tmp = *a.add(offset);
+            *a.add(offset) = *b.add(offset);
+            *b.add(offset) = tmp;
+        }
+    }
+}
+
+/// Sift the element at `hole` down through a heap of `count` elements.
+///
+/// # Safety
+/// `base` is valid for `count * size` bytes and `compare` is a valid C
+/// comparator for the elements.
+unsafe fn sift_down(
+    base: *mut u8,
+    hole: usize,
+    count: usize,
+    size: usize,
+    compare: unsafe extern "C" fn(*const c_void, *const c_void) -> c_int,
+) {
+    let element = |index: usize| unsafe { base.add(index * size) };
+    let mut parent = hole;
+    loop {
+        let mut child = parent * 2 + 1;
+        if child >= count {
+            return;
+        }
+        if child + 1 < count
+            && unsafe { compare(element(child) as *const c_void, element(child + 1) as *const c_void) } < 0
+        {
+            child += 1;
+        }
+        // The heap is a max-heap: stop as soon as the parent dominates.
+        if unsafe { compare(element(parent) as *const c_void, element(child) as *const c_void) } >= 0 {
+            return;
+        }
+        unsafe { swap_elements(element(parent), element(child), size) };
+        parent = child;
+    }
+}
+
+/// `qsort(3)` — sort `nmemb` elements of `size` bytes in place.
+///
+/// Heapsort: O(n log n) in the worst case, no allocation, and only the two
+/// elements being exchanged are touched. The C engine links against this for
+/// its atom tables and property lists; there is no libc to borrow one from on
+/// this target.
+///
+/// # Safety
+/// `base` must cover `nmemb * size` writable bytes and `compare` must be a
+/// comparator valid for those elements, as the C prototype requires.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qsort(
+    base: *mut c_void,
+    nmemb: usize,
+    size: usize,
+    compare: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> c_int>,
+) {
+    let Some(compare) = compare else { return };
+    if base.is_null() || size == 0 || nmemb < 2 {
+        return;
+    }
+    let base = base.cast::<u8>();
+    // Build the heap bottom-up, then repeatedly move the root to the end.
+    for start in (0..nmemb / 2).rev() {
+        unsafe { sift_down(base, start, nmemb, size, compare) };
+    }
+    for end in (1..nmemb).rev() {
+        unsafe {
+            swap_elements(base, base.add(end * size), size);
+            sift_down(base, 0, end, size, compare);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,6 +862,38 @@ mod tests {
         let mut buffer = [0 as c_char; 33];
         let result = unsafe { ultoa(4294967295, buffer.as_mut_ptr(), 10) };
         unsafe { assert_eq!(*result, *(c"4294967295".as_ptr() as *mut c_char)) };
+    }
+
+    unsafe extern "C" fn compare_ints(a: *const c_void, b: *const c_void) -> c_int {
+        // SAFETY: the test below sorts an array of `c_int`.
+        let a = unsafe { *(a as *const c_int) };
+        let b = unsafe { *(b as *const c_int) };
+        (a > b) as c_int - (a < b) as c_int
+    }
+
+    #[test]
+    fn check_qsort_sorts_and_keeps_duplicates() {
+        let mut values: [c_int; 9] = [4, 1, 3, 1, 5, 9, 2, 6, 5];
+        unsafe {
+            qsort(
+                values.as_mut_ptr().cast(),
+                values.len(),
+                core::mem::size_of::<c_int>(),
+                Some(compare_ints),
+            )
+        };
+        assert_eq!(values, [1, 1, 2, 3, 4, 5, 5, 6, 9]);
+    }
+
+    #[test]
+    fn check_qsort_handles_trivial_and_empty_inputs() {
+        let mut empty: [c_int; 0] = [];
+        let mut single: [c_int; 1] = [7];
+        unsafe {
+            qsort(empty.as_mut_ptr().cast(), 0, core::mem::size_of::<c_int>(), Some(compare_ints));
+            qsort(single.as_mut_ptr().cast(), 1, core::mem::size_of::<c_int>(), Some(compare_ints));
+        }
+        assert_eq!(single, [7]);
     }
 
     #[test]
