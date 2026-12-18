@@ -115,10 +115,21 @@ pub mod syscalls {
 }
 
 pub mod thread {
-    #[cfg(debug)]
+    #[cfg(all(debug, target_pointer_width = "32"))]
     pub const DEFAULT_STACK_SIZE: usize = 16384; // 16 kb
-    #[cfg(release)]
+    #[cfg(all(release, target_pointer_width = "32"))]
     pub const DEFAULT_STACK_SIZE: usize = 12288; // 12 kb
+
+    // 64-bit images run code with deep frames: a JS engine's interpreter
+    // recurses through C, and a `std` thread formats on the stack. The stack
+    // is a heap block with no guard page, so 12 KiB overflowed silently into
+    // whatever the allocator placed next. 64 KiB release / 128 KiB debug is
+    // the budget that leaves room for those frames.
+    #[cfg(all(debug, target_pointer_width = "64"))]
+    pub const DEFAULT_STACK_SIZE: usize = 128 * 1024;
+
+    #[cfg(all(release, target_pointer_width = "64"))]
+    pub const DEFAULT_STACK_SIZE: usize = 64 * 1024;
     #[cfg(target_pointer_width = "32")]
     pub const STACK_ALIGN: usize = 8;
     #[cfg(target_pointer_width = "64")]
