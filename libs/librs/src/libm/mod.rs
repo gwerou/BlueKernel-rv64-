@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//!
 //! The C math library this target has to supply itself.
 //!
 //! The rv64 build has no libm: `riscv64-vivo-blueos` is a bare Rust target
@@ -28,6 +29,11 @@
 //! The `math` module holds the pure f64 implementations, so they can be
 //! exercised against the host's libm; the `extern "C"` wrappers at the bottom
 //! are what a C caller links against.
+
+// The coefficients below are fdlibm's, written out as decimals on purpose:
+// several of them are deliberately truncated (the two halves of pi/2, for
+// one) so a single exact constant would be wrong here.
+#![allow(clippy::approx_constant, clippy::excessive_precision)]
 
 mod math {
 
@@ -126,8 +132,13 @@ mod math {
     }
 
     pub fn round(x: f64) -> f64 {
+        if x.is_nan() {
+            return x;
+        }
         let ax = fabs(x);
-        if !(ax < TWO52) {
+        // Past 2^52 every float is already an integer, so there is nothing to
+        // round; that also covers the infinities.
+        if ax >= TWO52 {
             return x;
         }
         if ax < 0.5 {
@@ -563,7 +574,7 @@ mod math {
         if x.is_nan() {
             return x;
         }
-        if x > 1.0 || x < -1.0 {
+        if !(-1.0..=1.0).contains(&x) {
             return f64::NAN;
         }
         atan2(x, sqrt(1.0 - x * x))
@@ -573,7 +584,7 @@ mod math {
         if x.is_nan() {
             return x;
         }
-        if x > 1.0 || x < -1.0 {
+        if !(-1.0..=1.0).contains(&x) {
             return f64::NAN;
         }
         atan2(sqrt(1.0 - x * x), x)
