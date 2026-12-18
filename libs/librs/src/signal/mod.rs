@@ -65,13 +65,39 @@ pub struct sigaction {
     pub sa_mask: sigset_t,
 }
 
+fn syscall_result(ret: isize) -> c_int {
+    let ret = ret as c_int;
+    if ret < 0 {
+        ERRNO.set(-ret);
+        -1
+    } else {
+        ret
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+unsafe extern "C" fn __sigreturn_trampoline() {
+    unsafe {
+        core::arch::naked_asm!(
+            "li a7, {nr}",
+            "ecall",
+            "1:",
+            "j 1b",
+            nr = const blueos_header::syscalls::NR::RtSigReturn as isize,
+        )
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sigaction(
     sig: c_int,
     act: *const sigaction,
     oact: *mut sigaction,
 ) -> c_int {
-    bk_syscall!(RtSigAction, sig, act as *const c_void, oact as *mut c_void) as c_int
+    syscall_result(
+        bk_syscall!(RtSigAction, sig, act as *const c_void, oact as *mut c_void) as isize,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -89,7 +115,7 @@ pub unsafe extern "C" fn sigaddset(set: *mut sigset_t, signo: c_int) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sigaltstack(ss: *const sigaltstack, old_ss: *mut sigaltstack) -> c_int {
-    bk_syscall!(SigAltStack, ss as *const c_void, old_ss as *mut c_void) as c_int
+    syscall_result(bk_syscall!(SigAltStack, ss as *const c_void, old_ss as *mut c_void) as isize)
 }
 
 #[unsafe(no_mangle)]
@@ -141,9 +167,13 @@ pub extern "C" fn signal(
     sig: c_int,
     func: Option<extern "C" fn(c_int)>,
 ) -> Option<extern "C" fn(c_int)> {
+    #[cfg(target_arch = "riscv64")]
+    let restorer = Some(__sigreturn_trampoline as unsafe extern "C" fn());
+    #[cfg(not(target_arch = "riscv64"))]
+    let restorer = None;
     let sa = sigaction {
         sa_handler: func,
-        sa_restorer: None,
+        sa_restorer: restorer,
         sa_flags: SA_RESTART as _,
         sa_mask: sigset_t::default(),
     };
@@ -156,7 +186,7 @@ pub extern "C" fn signal(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sigpending(set: *mut sigset_t) -> c_int {
-    bk_syscall!(RtSigPending, set) as c_int
+    syscall_result(bk_syscall!(RtSigPending, set) as isize)
 }
 
 #[unsafe(no_mangle)]
@@ -166,17 +196,17 @@ pub unsafe extern "C" fn sigprocmask(
     oset: *mut sigset_t,
 ) -> c_int {
     // only process posix standard signals
-    bk_syscall!(RtSigProcmask, how, set, oset) as c_int
+    syscall_result(bk_syscall!(RtSigProcmask, how, set, oset) as isize)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sigqueue(pid: pid_t, sig: c_int, val: sigval) -> c_int {
-    bk_syscall!(RtSigQueueInfo, pid, sig, val.sival_ptr) as c_int
+    syscall_result(bk_syscall!(RtSigQueueInfo, pid, sig, val.sival_ptr) as isize)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sigsuspend(sigmask: *const sigset_t) -> c_int {
-    bk_syscall!(RtSigSuspend, sigmask) as c_int
+    syscall_result(bk_syscall!(RtSigSuspend, sigmask) as isize)
 }
 
 #[unsafe(no_mangle)]
@@ -185,7 +215,7 @@ pub unsafe extern "C" fn sigtimedwait(
     sig: *mut siginfo_t,
     tp: *const timespec,
 ) -> c_int {
-    bk_syscall!(RtSigTimedWait, set, sig as *mut c_void, tp) as c_int
+    syscall_result(bk_syscall!(RtSigTimedWait, set, sig as *mut c_void, tp) as isize)
 }
 
 #[unsafe(no_mangle)]

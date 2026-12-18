@@ -1,0 +1,689 @@
+// Copyright (c) 2026 vivo Mobile Communication Co., Ltd.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//       http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `/bin/abi-demo`: user-mode proof for the BlueOS native signal + POSIX
+//! timer syscalls. Exercises pending masks, `sigaction` layout + restorer +
+//! `rt_sigreturn`, `sigaltstack`, `sigsuspend`, `sigtimedwait`, an armed timer
+//! whose expiry is delivered as a signal, and periodic overrun accounting.
+
+#![no_std]
+#![no_main]
+
+use blueos_header::syscalls::NR;
+use core::{
+    arch::asm,
+    panic::PanicInfo,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+const MONOTONIC: usize = 1;
+const SIG_BLOCK: usize = 0;
+const SIG_SETMASK: usize = 2;
+const SS_DISABLE: i32 = 2;
+const SIGUSR1: i32 = 10;
+const SIGUSR2: i32 = 12;
+const SIGALRM: i32 = 14;
+
+const EINTR: isize = 4;
+const EAGAIN: isize = 11;
+
+#[panic_handler]
+fn panic(_: &PanicInfo) -> ! {
+    exit(1);
+}
+
+unsafe fn raw_syscall(number: usize, a0: usize, a1: usize, a2: usize) -> usize {
+    let ret;
+    unsafe {
+        asm!(
+            "ecall",
+            inlateout("a0") a0 => ret,
+            in("a1") a1,
+            in("a2") a2,
+            in("a7") number,
+            options(nostack, preserves_flags)
+        );
+    }
+    ret
+}
+
+unsafe fn raw_syscall6(
+    number: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) -> usize {
+    let ret;
+    unsafe {
+        asm!(
+            "ecall",
+            inlateout("a0") a0 => ret,
+            in("a1") a1,
+            in("a2") a2,
+            in("a3") a3,
+            in("a4") a4,
+            in("a5") a5,
+            in("a7") number,
+            options(nostack, preserves_flags)
+        );
+    }
+    ret
+}
+
+fn write_all(fd: usize, buf: &[u8]) {
+    let _ = unsafe { raw_syscall(NR::Write as usize, fd, buf.as_ptr() as usize, buf.len()) };
+}
+
+fn exit(code: usize) -> ! {
+    unsafe { raw_syscall(NR::ExitThread as usize, code, 0, 0) };
+    loop {}
+}
+
+fn fail(msg: &[u8]) -> ! {
+    write_all(1, b"abi-demo: FAIL ");
+    write_all(1, msg);
+    write_all(1, b"\n");
+    exit(1)
+}
+
+fn bit(signo: i32) -> u64 {
+    1u64 << (signo as u32 - 1)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TimeSpec {
+    sec: i64,
+    nsec: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ITimerSpec {
+    interval: TimeSpec,
+    value: TimeSpec,
+}
+
+#[repr(C)]
+struct SigEvent {
+    value: usize,
+    signo: i32,
+    notify: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SigAction {
+    handler: usize,
+    flags: usize,
+    restorer: usize,
+    mask: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SigAltStack {
+    sp: usize,
+    flags: i32,
+    _pad: i32,
+    size: usize,
+}
+
+#[repr(C, align(8))]
+struct SigInfo {
+    signo: i32,
+    err: i32,
+    code: i32,
+    _rest: [u8; 116],
+}
+
+#[repr(align(16))]
+struct AlignedStack([u8; 8192]);
+static mut ALT_STACK: AlignedStack = AlignedStack([0; 8192]);
+
+static USR1_HITS: AtomicUsize = AtomicUsize::new(0);
+static USR2_HITS: AtomicUsize = AtomicUsize::new(0);
+static ALRM_HITS: AtomicUsize = AtomicUsize::new(0);
+static ALT_SP: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn usr1_handler(sig: i32) {
+    if sig == SIGUSR1 {
+        USR1_HITS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+extern "C" fn usr2_handler(sig: i32) {
+    if sig == SIGUSR2 {
+        let sp: usize;
+        unsafe { asm!("mv {}, sp", out(reg) sp) };
+        ALT_SP.store(sp, Ordering::SeqCst);
+        USR2_HITS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+extern "C" fn alrm_handler(sig: i32) {
+    if sig == SIGALRM {
+        ALRM_HITS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn sigreturn_trampoline() {
+    unsafe {
+        core::arch::naked_asm!(
+            "li a7, {nr}",
+            "ecall",
+            "1:",
+            "j 1b",
+            nr = const NR::RtSigReturn as isize,
+        )
+    }
+}
+
+fn restorer() -> usize {
+    sigreturn_trampoline as *const () as usize
+}
+
+fn getpid() -> usize {
+    unsafe { raw_syscall(NR::GetPid as usize, 0, 0, 0) }
+}
+
+fn sleep_ms(ms: i64) {
+    let req = TimeSpec {
+        sec: ms / 1000,
+        nsec: (ms % 1000) * 1_000_000,
+    };
+    let ret = unsafe {
+        raw_syscall6(
+            NR::ClockNanoSleep as usize,
+            MONOTONIC,
+            0,
+            &req as *const TimeSpec as usize,
+            0,
+            0,
+            0,
+        )
+    } as isize;
+    if ret != 0 {
+        fail(b"clock_nanosleep");
+    }
+}
+
+fn sigprocmask_how(how: usize, set: Option<u64>, old: Option<&mut u64>) -> isize {
+    let set_ptr = match set {
+        Some(mask) => &mask as *const u64 as usize,
+        None => 0,
+    };
+    let old_ptr = match old {
+        Some(slot) => slot as *mut u64 as usize,
+        None => 0,
+    };
+    unsafe { raw_syscall6(NR::RtSigProcmask as usize, how, set_ptr, old_ptr, 0, 0, 0) as isize }
+}
+
+fn sigpending() -> u64 {
+    let mut set: u64 = 0;
+    let ret = unsafe {
+        raw_syscall(
+            NR::RtSigPending as usize,
+            &mut set as *mut u64 as usize,
+            0,
+            0,
+        )
+    } as isize;
+    if ret != 0 {
+        fail(b"sigpending");
+    }
+    set
+}
+
+fn sigaction_install(signo: i32, act: &SigAction, old: Option<&mut SigAction>) -> isize {
+    let old_ptr = match old {
+        Some(slot) => slot as *mut SigAction as usize,
+        None => 0,
+    };
+    unsafe {
+        raw_syscall(
+            NR::RtSigAction as usize,
+            signo as usize,
+            act as *const SigAction as usize,
+            old_ptr,
+        ) as isize
+    }
+}
+
+fn queue_signal(pid: usize, signo: i32) -> isize {
+    unsafe { raw_syscall(NR::RtSigQueueInfo as usize, pid, signo as usize, 0) as isize }
+}
+
+fn sigsuspend(set: u64) -> isize {
+    unsafe { raw_syscall(NR::RtSigSuspend as usize, &set as *const u64 as usize, 0, 0) as isize }
+}
+
+fn sigtimedwait(set: u64, info: Option<&mut SigInfo>, timeout: Option<&TimeSpec>) -> isize {
+    let info_ptr = match info {
+        Some(slot) => slot as *mut SigInfo as usize,
+        None => 0,
+    };
+    let ts_ptr = match timeout {
+        Some(ts) => ts as *const TimeSpec as usize,
+        None => 0,
+    };
+    unsafe {
+        raw_syscall6(
+            NR::RtSigTimedWait as usize,
+            &set as *const u64 as usize,
+            info_ptr,
+            ts_ptr,
+            0,
+            0,
+            0,
+        ) as isize
+    }
+}
+
+fn timer_create(clock: usize, ev: &SigEvent) -> i32 {
+    let mut id: i32 = 0;
+    let ret = unsafe {
+        raw_syscall(
+            NR::TimerCreate as usize,
+            clock,
+            ev as *const SigEvent as usize,
+            &mut id as *mut i32 as usize,
+        ) as isize
+    };
+    if ret != 0 || id <= 0 {
+        fail(b"timer_create");
+    }
+    id
+}
+
+fn timer_settime(id: i32, value: &ITimerSpec, old: Option<&mut ITimerSpec>) -> isize {
+    let old_ptr = match old {
+        Some(slot) => slot as *mut ITimerSpec as usize,
+        None => 0,
+    };
+    unsafe {
+        raw_syscall6(
+            NR::TimerSetTime as usize,
+            id as usize,
+            0,
+            value as *const ITimerSpec as usize,
+            old_ptr,
+            0,
+            0,
+        ) as isize
+    }
+}
+
+fn timer_gettime(id: i32, out: &mut ITimerSpec) -> isize {
+    unsafe {
+        raw_syscall(
+            NR::TimerGetTime as usize,
+            id as usize,
+            out as *mut ITimerSpec as usize,
+            0,
+        ) as isize
+    }
+}
+
+fn timer_getoverrun(id: i32) -> isize {
+    unsafe { raw_syscall(NR::TimerGetOverrun as usize, id as usize, 0, 0) as isize }
+}
+
+fn timer_delete(id: i32) -> isize {
+    unsafe { raw_syscall(NR::TimerDelete as usize, id as usize, 0, 0) as isize }
+}
+
+#[path = "mem_shims.rs"]
+mod mem_shims;
+
+core::arch::global_asm!(
+    ".section .text._start",
+    ".globl _start",
+    "_start:",
+    "call abi_demo_main",
+    "1:",
+    "j 1b",
+);
+
+fn ts_ns(ts: &TimeSpec) -> i64 {
+    ts.sec * 1_000_000_000 + ts.nsec
+}
+
+fn test_timer_pending_and_handler(pid: usize) {
+    if sigprocmask_how(SIG_SETMASK, Some(bit(SIGALRM)), None) != 0 {
+        fail(b"block alrm");
+    }
+    let ev = SigEvent {
+        value: 0,
+        signo: SIGALRM,
+        notify: 0,
+    };
+    let id = timer_create(MONOTONIC, &ev);
+    let arm = ITimerSpec {
+        interval: TimeSpec { sec: 0, nsec: 0 },
+        value: TimeSpec {
+            sec: 0,
+            nsec: 30_000_000,
+        },
+    };
+    if timer_settime(id, &arm, None) != 0 {
+        fail(b"timer_settime arm");
+    }
+    let mut cur = ITimerSpec {
+        interval: TimeSpec { sec: 0, nsec: 0 },
+        value: TimeSpec { sec: 0, nsec: 0 },
+    };
+    if timer_gettime(id, &mut cur) != 0 {
+        fail(b"timer_gettime armed");
+    }
+    if ts_ns(&cur.interval) != 30_000_000 || ts_ns(&cur.value) <= 0 {
+        fail(b"timer_gettime values");
+    }
+    sleep_ms(100);
+    if sigpending() & bit(SIGALRM) == 0 {
+        fail(b"timer pending bit");
+    }
+    if timer_gettime(id, &mut cur) != 0 || ts_ns(&cur.value) != 0 {
+        fail(b"timer_gettime after expiry");
+    }
+    if timer_delete(id) != 0 {
+        fail(b"timer_delete");
+    }
+    write_all(1, b"abi-demo: timer pending ok\n");
+
+    let act = SigAction {
+        handler: alrm_handler as *const () as usize,
+        flags: 0,
+        restorer: restorer(),
+        mask: 0,
+    };
+    if sigaction_install(SIGALRM, &act, None) != 0 {
+        fail(b"install alrm handler");
+    }
+    if ALRM_HITS.load(Ordering::SeqCst) != 0 {
+        fail(b"alrm hit early");
+    }
+    let ret = sigsuspend(0);
+    if ret != -EINTR || ALRM_HITS.load(Ordering::SeqCst) != 1 {
+        fail(b"timer delivered handler");
+    }
+    let mut after_mask: u64 = 0;
+    if sigprocmask_how(SIG_BLOCK, None, Some(&mut after_mask)) != 0
+        || after_mask & bit(SIGALRM) == 0
+    {
+        fail(b"timer handler restored mask");
+    }
+    // Back to default and unblocked for the later periodic test.
+    let dfl = SigAction {
+        handler: 0,
+        flags: 0,
+        restorer: 0,
+        mask: 0,
+    };
+    let _ = sigaction_install(SIGALRM, &dfl, None);
+    if sigprocmask_how(SIG_SETMASK, Some(0), None) != 0 {
+        fail(b"unblock alrm");
+    }
+    let _ = pid;
+    write_all(1, b"abi-demo: timer signal handler ok\n");
+}
+
+fn test_altstack_and_layout(pid: usize) {
+    let mut old = SigAltStack {
+        sp: 0,
+        flags: 0,
+        _pad: 0,
+        size: 0,
+    };
+    let ret = unsafe {
+        raw_syscall(
+            NR::SigAltStack as usize,
+            0,
+            &mut old as *mut SigAltStack as usize,
+            0,
+        )
+    } as isize;
+    if ret != 0 || old.flags != SS_DISABLE || old.size != 0 {
+        fail(b"initial altstack state");
+    }
+    let base = unsafe { core::ptr::addr_of_mut!(ALT_STACK) as *mut u8 as usize };
+    let want = SigAltStack {
+        sp: base,
+        flags: 0,
+        _pad: 0,
+        size: 8192,
+    };
+    let ret = unsafe {
+        raw_syscall(
+            NR::SigAltStack as usize,
+            &want as *const SigAltStack as usize,
+            &mut old as *mut SigAltStack as usize,
+            0,
+        )
+    } as isize;
+    if ret != 0 || old.flags != SS_DISABLE {
+        fail(b"enable altstack");
+    }
+    let mut cur = SigAltStack {
+        sp: 0,
+        flags: 0,
+        _pad: 0,
+        size: 0,
+    };
+    let ret = unsafe {
+        raw_syscall(
+            NR::SigAltStack as usize,
+            0,
+            &mut cur as *mut SigAltStack as usize,
+            0,
+        )
+    } as isize;
+    if ret != 0 || cur.sp != base || cur.size != 8192 || cur.flags != 0 {
+        fail(b"altstack query");
+    }
+    write_all(1, b"abi-demo: altstack ok\n");
+
+    let act = SigAction {
+        handler: usr2_handler as *const () as usize,
+        flags: 0,
+        restorer: restorer(),
+        mask: 0,
+    };
+    let mut old_act = SigAction {
+        handler: 0,
+        flags: 0,
+        restorer: 0,
+        mask: 0,
+    };
+    if sigaction_install(SIGUSR2, &act, Some(&mut old_act)) != 0 || old_act.handler != 0 {
+        fail(b"install usr2 handler");
+    }
+    let mut q = SigAction {
+        handler: 0,
+        flags: 0,
+        restorer: 0,
+        mask: 0,
+    };
+    if sigaction_install(SIGUSR2, &act, Some(&mut q)) != 0
+        || q.handler != act.handler
+        || q.restorer != act.restorer
+        || q.flags != 0
+        || q.mask != 0
+    {
+        fail(b"sigaction layout");
+    }
+    write_all(1, b"abi-demo: sigaction layout ok\n");
+
+    if sigprocmask_how(SIG_SETMASK, Some(bit(SIGUSR2)), None) != 0 {
+        fail(b"block usr2");
+    }
+    if queue_signal(pid, SIGUSR2) != 0 {
+        fail(b"queue usr2");
+    }
+    if sigpending() & bit(SIGUSR2) == 0 {
+        fail(b"usr2 pending bit");
+    }
+    let ret = sigsuspend(0);
+    let sp = ALT_SP.load(Ordering::SeqCst);
+    if ret != -EINTR || USR2_HITS.load(Ordering::SeqCst) != 1 || sp < base || sp >= base + 8192 {
+        fail(b"altstack signal delivery");
+    }
+    let mut after_mask: u64 = 0;
+    if sigprocmask_how(SIG_BLOCK, None, Some(&mut after_mask)) != 0
+        || after_mask & bit(SIGUSR2) == 0
+    {
+        fail(b"usr2 mask restore");
+    }
+    if sigprocmask_how(SIG_SETMASK, Some(0), None) != 0 {
+        fail(b"unblock usr2");
+    }
+    write_all(1, b"abi-demo: altstack signal ok\n");
+
+    let disable = SigAltStack {
+        sp: 0,
+        flags: SS_DISABLE,
+        _pad: 0,
+        size: 0,
+    };
+    let mut old_disable = SigAltStack {
+        sp: 0,
+        flags: 0,
+        _pad: 0,
+        size: 0,
+    };
+    let ret = unsafe {
+        raw_syscall(
+            NR::SigAltStack as usize,
+            &disable as *const SigAltStack as usize,
+            &mut old_disable as *mut SigAltStack as usize,
+            0,
+        )
+    } as isize;
+    if ret != 0 || old_disable.sp != base || old_disable.size != 8192 {
+        fail(b"disable altstack");
+    }
+}
+
+fn test_sigtimedwait(pid: usize) {
+    let set_mask = bit(SIGUSR1);
+    if sigprocmask_how(SIG_SETMASK, Some(set_mask), None) != 0 {
+        fail(b"block usr1");
+    }
+    if queue_signal(pid, SIGUSR1) != 0 {
+        fail(b"queue usr1");
+    }
+    if sigpending() & set_mask == 0 {
+        fail(b"usr1 pending bit");
+    }
+    let mut info = SigInfo {
+        signo: 0,
+        err: 0,
+        code: 0,
+        _rest: [0; 116],
+    };
+    let zero = TimeSpec { sec: 0, nsec: 0 };
+    let ret = sigtimedwait(set_mask, Some(&mut info), Some(&zero));
+    if ret != SIGUSR1 as isize || info.signo != SIGUSR1 || sigpending() & set_mask != 0 {
+        fail(b"sigtimedwait consume");
+    }
+    write_all(1, b"abi-demo: sigtimedwait ok\n");
+
+    let short = TimeSpec {
+        sec: 0,
+        nsec: 20_000_000,
+    };
+    let ret = sigtimedwait(set_mask, None, Some(&short));
+    if ret != -EAGAIN {
+        fail(b"sigtimedwait timeout");
+    }
+    write_all(1, b"abi-demo: sigtimedwait timeout ok\n");
+
+    if sigprocmask_how(SIG_SETMASK, Some(0), None) != 0 {
+        fail(b"unblock usr1");
+    }
+}
+
+fn test_periodic_overrun() {
+    if sigprocmask_how(SIG_SETMASK, Some(bit(SIGALRM)), None) != 0 {
+        fail(b"block alrm overrun");
+    }
+    let ev = SigEvent {
+        value: 0,
+        signo: SIGALRM,
+        notify: 0,
+    };
+    let id = timer_create(MONOTONIC, &ev);
+    let arm = ITimerSpec {
+        interval: TimeSpec {
+            sec: 0,
+            nsec: 20_000_000,
+        },
+        value: TimeSpec {
+            sec: 0,
+            nsec: 20_000_000,
+        },
+    };
+    if timer_settime(id, &arm, None) != 0 {
+        fail(b"arm periodic");
+    }
+    sleep_ms(120);
+    let over = timer_getoverrun(id);
+    if over <= 0 {
+        fail(b"overrun count");
+    }
+    let mut cur = ITimerSpec {
+        interval: TimeSpec { sec: 0, nsec: 0 },
+        value: TimeSpec { sec: 0, nsec: 0 },
+    };
+    if timer_gettime(id, &mut cur) != 0
+        || ts_ns(&cur.interval) != 20_000_000
+        || ts_ns(&cur.value) <= 0
+    {
+        fail(b"periodic gettime");
+    }
+    if timer_delete(id) != 0 {
+        fail(b"delete periodic");
+    }
+    // Drop the pending ALRM with SIG_DFL, then unblock.
+    let dfl = SigAction {
+        handler: 0,
+        flags: 0,
+        restorer: 0,
+        mask: 0,
+    };
+    let _ = sigaction_install(SIGALRM, &dfl, None);
+    if sigprocmask_how(SIG_SETMASK, Some(0), None) != 0 {
+        fail(b"unblock alrm overrun");
+    }
+    write_all(1, b"abi-demo: overrun ok\n");
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn abi_demo_main() -> ! {
+    let pid = getpid();
+    if pid == 0 || pid > 0x7fff_ffff {
+        fail(b"getpid");
+    }
+    test_timer_pending_and_handler(pid);
+    test_altstack_and_layout(pid);
+    test_sigtimedwait(pid);
+    test_periodic_overrun();
+    write_all(1, b"abi-demo: all ok\n");
+    exit(0)
+}

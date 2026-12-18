@@ -157,6 +157,54 @@ pub(super) fn dispatch(ctx: &Context) -> Option<usize> {
             let root = current_root()?;
             do_atomic_wake(root, a[0], a[1])
         }
+        n if n == NR::ClockGetTime as usize => {
+            let root = current_root()?;
+            do_clock_gettime(root, a[0] as c_int, a[1])
+        }
+        n if n == NR::ClockSetTime as usize => {
+            let root = current_root()?;
+            do_clock_settime(root, a[0] as c_int, a[1])
+        }
+        n if n == NR::ClockNanoSleep as usize => {
+            let root = current_root()?;
+            do_clock_nanosleep(root, a[0] as c_int, a[1] as c_int, a[2], a[3])
+        }
+        n if n == NR::TimerCreate as usize => {
+            let root = current_root()?;
+            do_timer_create(root, a[0] as c_int, a[1], a[2])
+        }
+        n if n == NR::TimerGetTime as usize => {
+            let root = current_root()?;
+            do_timer_gettime(root, a[0] as c_int, a[1])
+        }
+        n if n == NR::TimerSetTime as usize => {
+            let root = current_root()?;
+            do_timer_settime(root, a[0] as c_int, a[1] as c_int, a[2], a[3])
+        }
+        n if n == NR::RtSigAction as usize => {
+            let root = current_root()?;
+            do_sigaction(root, a[0] as c_int, a[1], a[2])
+        }
+        n if n == NR::SigAltStack as usize => {
+            let root = current_root()?;
+            do_sigaltstack(root, a[0], a[1])
+        }
+        n if n == NR::RtSigPending as usize => {
+            let root = current_root()?;
+            do_sigpending(root, a[0])
+        }
+        n if n == NR::RtSigProcmask as usize => {
+            let root = current_root()?;
+            do_sigprocmask(root, a[0] as c_int, a[1], a[2])
+        }
+        n if n == NR::RtSigSuspend as usize => {
+            let root = current_root()?;
+            do_sigsuspend(root, a[0])
+        }
+        n if n == NR::RtSigTimedWait as usize => {
+            let root = current_root()?;
+            do_sigtimedwait(root, a[0], a[1], a[2])
+        }
         // `CreateThread` takes a `SpawnArgs` whose hooks the kernel calls as
         // function pointers; those would have to run in U-mode through a
         // user-side trampoline this kernel does not have yet. Refuse cleanly
@@ -695,4 +743,351 @@ fn do_atomic_wake(root: usize, addr: usize, count: usize) -> c_long {
             Err(e) => neg(e),
         },
     )
+}
+
+// ------------------------------------------------ time / timer / signal staging
+
+fn copy_in_raw(root: usize, va: usize, dst: &mut [u8]) -> Result<(), c_long> {
+    user_access::copy_from_user(root, dst, va).map_err(neg)
+}
+
+fn copy_out_raw(root: usize, va: usize, src: &[u8]) -> Result<(), c_long> {
+    user_access::copy_to_user(root, va, src).map_err(neg)
+}
+
+fn do_clock_gettime(root: usize, clk_id: c_int, tp: usize) -> c_long {
+    if tp == 0 {
+        return -(libc::EINVAL as c_long);
+    }
+    let mut ts = core::mem::MaybeUninit::<timespec>::zeroed();
+    let ret = super::posix_timers::clock_gettime(clk_id as libc::clockid_t, ts.as_mut_ptr());
+    if ret == 0 {
+        // SAFETY: `clock_gettime` initialized `ts`.
+        let value = unsafe { ts.assume_init() };
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&value as *const timespec).cast::<u8>(),
+                size_of::<timespec>(),
+            )
+        };
+        if let Err(e) = copy_out_raw(root, tp, bytes) {
+            return e;
+        }
+    }
+    ret as c_long
+}
+
+fn do_clock_settime(root: usize, clk_id: c_int, tp: usize) -> c_long {
+    if tp == 0 {
+        return -(libc::EINVAL as c_long);
+    }
+    let mut ts = core::mem::MaybeUninit::<timespec>::zeroed();
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(ts.as_mut_ptr().cast::<u8>(), size_of::<timespec>())
+    };
+    if let Err(e) = copy_in_raw(root, tp, bytes) {
+        return e;
+    }
+    let ret = super::posix_timers::clock_settime(clk_id as libc::clockid_t, ts.as_ptr());
+    ret as c_long
+}
+
+fn do_clock_nanosleep(
+    root: usize,
+    clk_id: c_int,
+    flags: c_int,
+    rqtp: usize,
+    rmtp: usize,
+) -> c_long {
+    if rqtp == 0 {
+        return -(libc::EINVAL as c_long);
+    }
+    let mut req = core::mem::MaybeUninit::<timespec>::zeroed();
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(req.as_mut_ptr().cast::<u8>(), size_of::<timespec>())
+    };
+    if let Err(e) = copy_in_raw(root, rqtp, bytes) {
+        return e;
+    }
+    let mut rem = core::mem::MaybeUninit::<timespec>::zeroed();
+    let rem_ptr = if rmtp == 0 {
+        core::ptr::null_mut()
+    } else {
+        rem.as_mut_ptr()
+    };
+    let ret = super::posix_timers::clock_nanosleep(
+        clk_id as libc::clockid_t,
+        flags,
+        req.as_ptr(),
+        rem_ptr,
+    );
+    if ret == 0 && rmtp != 0 {
+        let value = unsafe { rem.assume_init() };
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&value as *const timespec).cast::<u8>(),
+                size_of::<timespec>(),
+            )
+        };
+        if let Err(e) = copy_out_raw(root, rmtp, bytes) {
+            return e;
+        }
+    }
+    ret
+}
+
+fn do_timer_create(root: usize, clk_id: c_int, evp: usize, timerid: usize) -> c_long {
+    if timerid == 0 {
+        return -(libc::EINVAL as c_long);
+    }
+    let mut ev_bytes = [0u8; 16];
+    let ev_ptr = if evp == 0 {
+        core::ptr::null()
+    } else {
+        if let Err(e) = copy_in_raw(root, evp, &mut ev_bytes) {
+            return e;
+        }
+        ev_bytes.as_ptr().cast::<libc::sigevent>()
+    };
+    let mut id: libc::timer_t = 0;
+    let ret = super::posix_timers::timer_create(clk_id as libc::clockid_t, ev_ptr, &mut id);
+    if ret == 0 {
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&id as *const libc::timer_t).cast::<u8>(),
+                size_of::<libc::timer_t>(),
+            )
+        };
+        if let Err(e) = copy_out_raw(root, timerid, bytes) {
+            return e;
+        }
+    }
+    ret
+}
+
+fn do_timer_gettime(root: usize, timerid: c_int, value: usize) -> c_long {
+    if value == 0 {
+        return -(libc::EINVAL as c_long);
+    }
+    let mut out = core::mem::MaybeUninit::<libc::itimerspec>::zeroed();
+    let ret = super::posix_timers::timer_gettime(timerid, out.as_mut_ptr());
+    if ret == 0 {
+        let out_val = unsafe { out.assume_init() };
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&out_val as *const libc::itimerspec).cast::<u8>(),
+                size_of::<libc::itimerspec>(),
+            )
+        };
+        if let Err(e) = copy_out_raw(root, value, bytes) {
+            return e;
+        }
+    }
+    ret
+}
+
+fn do_timer_settime(
+    root: usize,
+    timerid: c_int,
+    flags: c_int,
+    value: usize,
+    ovalue: usize,
+) -> c_long {
+    if value == 0 {
+        return -(libc::EINVAL as c_long);
+    }
+    let mut inp = core::mem::MaybeUninit::<libc::itimerspec>::zeroed();
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(
+            inp.as_mut_ptr().cast::<u8>(),
+            size_of::<libc::itimerspec>(),
+        )
+    };
+    if let Err(e) = copy_in_raw(root, value, bytes) {
+        return e;
+    }
+    let mut old = core::mem::MaybeUninit::<libc::itimerspec>::zeroed();
+    let old_ptr = if ovalue == 0 {
+        core::ptr::null_mut()
+    } else {
+        old.as_mut_ptr()
+    };
+    let ret = super::posix_timers::timer_settime(timerid, flags, inp.as_ptr(), old_ptr);
+    if ret == 0 && ovalue != 0 {
+        let value = unsafe { old.assume_init() };
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&value as *const libc::itimerspec).cast::<u8>(),
+                size_of::<libc::itimerspec>(),
+            )
+        };
+        if let Err(e) = copy_out_raw(root, ovalue, bytes) {
+            return e;
+        }
+    }
+    ret
+}
+
+fn do_sigaction(root: usize, signum: c_int, act: usize, oact: usize) -> c_long {
+    if !(1..=63).contains(&signum) {
+        return -(libc::EINVAL as c_long);
+    }
+    let mut act_buf = [0u64; 4];
+    let act_ptr = if act == 0 {
+        core::ptr::null()
+    } else {
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                act_buf.as_mut_ptr().cast::<u8>(),
+                size_of::<[u64; 4]>(),
+            )
+        };
+        if let Err(e) = copy_in_raw(root, act, bytes) {
+            return e;
+        }
+        act_buf.as_ptr()
+    };
+    let mut out_buf = [0u64; 4];
+    let ret = super::posix_signals::signalaction_for(signum, act_ptr, out_buf.as_mut_ptr());
+    if ret == 0 && oact != 0 {
+        let bytes = unsafe {
+            core::slice::from_raw_parts(out_buf.as_ptr().cast::<u8>(), size_of::<[u64; 4]>())
+        };
+        if let Err(e) = copy_out_raw(root, oact, bytes) {
+            return e;
+        }
+    }
+    ret as c_long
+}
+
+fn do_sigaltstack(root: usize, ss: usize, old_ss: usize) -> c_long {
+    let mut inp = core::mem::MaybeUninit::<super::sigaltstack>::zeroed();
+    let inp_ptr = if ss == 0 {
+        core::ptr::null()
+    } else {
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                inp.as_mut_ptr().cast::<u8>(),
+                size_of::<super::sigaltstack>(),
+            )
+        };
+        if let Err(e) = copy_in_raw(root, ss, bytes) {
+            return e;
+        }
+        inp.as_ptr()
+    };
+    let mut old = core::mem::MaybeUninit::<super::sigaltstack>::zeroed();
+    let old_ptr = if old_ss == 0 {
+        core::ptr::null_mut()
+    } else {
+        old.as_mut_ptr()
+    };
+    let ret = super::posix_signals::sigaltstack(inp_ptr, old_ptr);
+    if ret == 0 && old_ss != 0 {
+        let bytes = unsafe {
+            core::slice::from_raw_parts(old.as_ptr().cast::<u8>(), size_of::<super::sigaltstack>())
+        };
+        if let Err(e) = copy_out_raw(root, old_ss, bytes) {
+            return e;
+        }
+    }
+    ret as c_long
+}
+
+fn do_sigpending(root: usize, set: usize) -> c_long {
+    if set == 0 {
+        return -(libc::EINVAL as c_long);
+    }
+    let mut pending: u64 = 0;
+    let ret = super::posix_signals::sigpending(&mut pending);
+    if ret == 0
+        && let Err(e) = copy_out_raw(root, set, &pending.to_ne_bytes())
+    {
+        return e;
+    }
+    ret as c_long
+}
+
+fn do_sigprocmask(root: usize, how: c_int, set: usize, oldset: usize) -> c_long {
+    let mut mask: u64 = 0;
+    let set_ptr = if set == 0 {
+        core::ptr::null()
+    } else {
+        let mut mask_bytes = mask.to_ne_bytes();
+        if let Err(e) = copy_in_raw(root, set, &mut mask_bytes) {
+            return e;
+        }
+        mask = u64::from_ne_bytes(mask_bytes);
+        &mask as *const u64
+    };
+    let mut old: u64 = 0;
+    let old_ptr = if oldset == 0 {
+        core::ptr::null_mut()
+    } else {
+        &mut old as *mut u64
+    };
+    let ret = super::posix_signals::sigprocmask(how, set_ptr, old_ptr);
+    if ret == 0
+        && oldset != 0
+        && let Err(e) = copy_out_raw(root, oldset, &old.to_ne_bytes())
+    {
+        return e;
+    }
+    ret as c_long
+}
+
+fn do_sigsuspend(root: usize, set: usize) -> c_long {
+    if set == 0 {
+        return -(libc::EINVAL as c_long);
+    }
+    let mut mask: u64 = 0;
+    let mut mask_bytes = mask.to_ne_bytes();
+    if let Err(e) = copy_in_raw(root, set, &mut mask_bytes) {
+        return e;
+    }
+    mask = u64::from_ne_bytes(mask_bytes);
+    super::posix_signals::sigsuspend(&mask as *const u64)
+}
+
+fn do_sigtimedwait(root: usize, set: usize, info: usize, timeout: usize) -> c_long {
+    if set == 0 {
+        return -(libc::EINVAL as c_long);
+    }
+    let mut mask: u64 = 0;
+    let mut mask_bytes = mask.to_ne_bytes();
+    if let Err(e) = copy_in_raw(root, set, &mut mask_bytes) {
+        return e;
+    }
+    mask = u64::from_ne_bytes(mask_bytes);
+    let mut ts = core::mem::MaybeUninit::<timespec>::zeroed();
+    let ts_ptr = if timeout == 0 {
+        core::ptr::null()
+    } else {
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(ts.as_mut_ptr().cast::<u8>(), size_of::<timespec>())
+        };
+        if let Err(e) = copy_in_raw(root, timeout, bytes) {
+            return e;
+        }
+        ts.as_ptr()
+    };
+    let mut siginfo = core::mem::MaybeUninit::<super::siginfo_t>::zeroed();
+    let info_ptr = if info == 0 {
+        core::ptr::null_mut()
+    } else {
+        siginfo.as_mut_ptr()
+    };
+    let ret = super::posix_signals::sigtimedwait(&mask as *const u64, info_ptr, ts_ptr);
+    if ret > 0 && info != 0 {
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                siginfo.as_ptr().cast::<u8>(),
+                size_of::<super::siginfo_t>(),
+            )
+        };
+        if let Err(e) = copy_out_raw(root, info, bytes) {
+            return e;
+        }
+    }
+    ret
 }

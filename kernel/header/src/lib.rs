@@ -110,6 +110,8 @@ pub mod syscalls {
         Mmap,
         // Fill a caller buffer from the kernel's entropy source.
         GetRandom,
+        // Restore the trap frame saved by signal delivery (handler trampoline).
+        RtSigReturn,
         LastNR,
     }
 }

@@ -12,17 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// TODO: We should reuse the kernel timer and systick, and process signals in thread context.
-// For now, keep minimal syscall stubs that preserve ABI and basic argument validation for posix timers.
+// POSIX timers backed by a small kernel worker thread. Each timer records the
+// owning process, clock, signal and deadline; when it expires the worker queues
+// the signal on the process (the same path `RtSigQueueInfo` uses) and re-arms
+// periodic timers, accumulating overruns.
 
 use crate::{
+    process::{self, current_process, Pid, ProcessManager},
     scheduler,
-    thread::{self, Thread},
+    sync::{atomic_wait, atomic_wake},
+    thread::{self, Builder, Entry, Thread},
     time,
 };
+use alloc::collections::BTreeMap;
 use blueos_kconfig::CONFIG_TICKS_PER_SECOND;
-use core::time::Duration;
+use core::{
+    sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
+    time::Duration,
+};
 use libc::{c_int, c_long, clockid_t, itimerspec, sigevent, time_t, timer_t, timespec, EINVAL};
+
+const SIGEV_SIGNAL: c_int = 0;
+const SIGEV_NONE: c_int = 1;
+const SIGALRM: c_int = 14;
 
 pub const TIMER_ABSTIME: c_int = 1;
 const NS_PER_SEC: i64 = 1_000_000_000;
@@ -35,7 +47,7 @@ pub(crate) const CLOCK_THREAD_CPUTIME_ID: clockid_t = 3;
 // Global realtime offset.
 use crate::sync::spinlock::SpinLock;
 #[cfg(target_has_atomic = "64")]
-use core::sync::atomic::{AtomicI64, Ordering};
+use core::sync::atomic::AtomicI64;
 
 #[cfg(target_has_atomic = "64")]
 static REALTIME_OFFSET_NS: AtomicI64 = AtomicI64::new(0);
@@ -127,7 +139,7 @@ fn ns_to_timespec(total_ns: i64) -> timespec {
     }
 }
 
-fn timespec_to_ns(ts: &timespec) -> Result<i64, c_long> {
+pub(crate) fn timespec_to_ns(ts: &timespec) -> Result<i64, c_long> {
     if ts.tv_nsec < 0 || ts.tv_nsec as i64 >= NS_PER_SEC {
         return Err(-EINVAL as c_long);
     }
@@ -139,7 +151,7 @@ fn timespec_to_ns(ts: &timespec) -> Result<i64, c_long> {
         .ok_or(-EINVAL as c_long)
 }
 
-fn ticks_from_ns(ns: i64) -> usize {
+pub(crate) fn ticks_from_ns(ns: i64) -> usize {
     if ns <= 0 {
         return 0;
     }
@@ -283,49 +295,209 @@ pub(crate) fn clock_nanosleep(
     0
 }
 
+#[derive(Copy, Clone, Default)]
+#[repr(C)]
+struct SigEventHead {
+    sigev_value: usize,
+    sigev_signo: c_int,
+    sigev_notify: c_int,
+}
+
+struct PosixTimer {
+    owner_pid: u32,
+    clock_id: clockid_t,
+    signo: c_int,
+    notify: c_int,
+    interval_ns: i64,
+    deadline_ns: i64,
+    armed: bool,
+    overrun: c_int,
+}
+
+static POSIX_TIMERS: SpinLock<BTreeMap<timer_t, PosixTimer>> = SpinLock::new(BTreeMap::new());
+static TIMER_WAKER: AtomicUsize = AtomicUsize::new(0);
+static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+static NEXT_TIMER_ID: AtomicI32 = AtomicI32::new(1);
+
+fn clock_now_ns(clock_id: clockid_t) -> i64 {
+    match clock_id {
+        CLOCK_REALTIME => realtime_time_ns(),
+        _ => monotonic_time_ns(),
+    }
+}
+
+fn wake_worker() {
+    TIMER_WAKER.fetch_add(1, Ordering::Release);
+    let _wake = atomic_wake(&TIMER_WAKER, usize::MAX);
+}
+
+fn ensure_worker() {
+    if WORKER_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let _ = Builder::new(Entry::C(posix_timer_worker)).start();
+    }
+}
+
+extern "C" fn posix_timer_worker() {
+    loop {
+        let observed = TIMER_WAKER.load(Ordering::Acquire);
+        let mut due: alloc::vec::Vec<(timer_t, u32, c_int)> = alloc::vec::Vec::new();
+        let mut next_deadline_ns: Option<i64> = None;
+        {
+            let now_mono = monotonic_time_ns();
+            let now_real = realtime_time_ns();
+            let mut timers = POSIX_TIMERS.irqsave_lock();
+            for (&timer_id, timer) in timers.iter_mut() {
+                if !timer.armed {
+                    continue;
+                }
+                let now = if timer.clock_id == CLOCK_REALTIME {
+                    now_real
+                } else {
+                    now_mono
+                };
+                if timer.deadline_ns <= now {
+                    if timer.notify == SIGEV_SIGNAL && timer.signo > 0 {
+                        due.push((timer_id, timer.owner_pid, timer.signo));
+                    }
+                    if timer.interval_ns > 0 {
+                        let missed = (now - timer.deadline_ns) / timer.interval_ns;
+                        let overrun_add = missed.min(c_int::MAX as i64) as c_int;
+                        timer.overrun = timer.overrun.saturating_add(overrun_add);
+                        let step = timer.interval_ns.saturating_mul(missed.saturating_add(1));
+                        timer.deadline_ns = timer.deadline_ns.saturating_add(step);
+                    } else {
+                        timer.armed = false;
+                        timer.deadline_ns = 0;
+                    }
+                }
+                if timer.armed {
+                    let remaining = timer.deadline_ns.saturating_sub(now).max(1);
+                    next_deadline_ns = Some(match next_deadline_ns {
+                        Some(cur) => cur.min(remaining),
+                        None => remaining,
+                    });
+                }
+            }
+        }
+        for (timer_id, pid, signo) in due {
+            if let Some(proc) = ProcessManager::get().process_table().get(Pid(pid)) {
+                let bit = process::signal_bit(signo);
+                let already_pending = {
+                    let sig = proc.signal().irqsave_lock();
+                    sig.sigpending & bit != 0
+                };
+                process::queue_pending_signal(&proc, signo);
+                if already_pending {
+                    let mut timers = POSIX_TIMERS.irqsave_lock();
+                    if let Some(timer) = timers.get_mut(&timer_id) {
+                        timer.overrun = timer.overrun.saturating_add(1);
+                    }
+                }
+            }
+        }
+        let timeout = match next_deadline_ns {
+            Some(ns) => time::Tick(ticks_from_ns(ns).max(1)),
+            None => time::Tick::MAX,
+        };
+        let _wait = atomic_wait(&TIMER_WAKER, observed, timeout);
+    }
+}
+
 pub(crate) fn timer_create(
     clock_id: clockid_t,
     evp: *const sigevent,
     timerid: *mut timer_t,
 ) -> c_long {
-    // Stub: accept creation request.
     if timerid.is_null() {
         return -EINVAL as c_long;
     }
     if !matches!(clock_id, CLOCK_REALTIME | CLOCK_MONOTONIC) {
         return -EINVAL as c_long;
     }
-    if !evp.is_null() {
+    let (signo, notify) = if evp.is_null() {
+        (SIGALRM, SIGEV_SIGNAL)
+    } else {
+        // SAFETY: caller passes a readable `sigevent`; the staged user path
+        // copies the head into a kernel buffer before calling us.
+        let head = unsafe { core::ptr::read_unaligned(evp.cast::<SigEventHead>()) };
+        match head.sigev_notify {
+            SIGEV_SIGNAL => {
+                if !(1..=63).contains(&head.sigev_signo) {
+                    return -EINVAL as c_long;
+                }
+                (head.sigev_signo, SIGEV_SIGNAL)
+            }
+            SIGEV_NONE => (0, SIGEV_NONE),
+            _ => return -EINVAL as c_long,
+        }
+    };
+    let Some(proc) = current_process() else {
+        return -EINVAL as c_long;
+    };
+    let id = NEXT_TIMER_ID.fetch_add(1, Ordering::Relaxed);
+    if id <= 0 {
         return -EINVAL as c_long;
     }
-    // TODO: actually create a timer and return a unique ID.
-    unsafe { *timerid = 1 as timer_t };
+    ensure_worker();
+    POSIX_TIMERS.irqsave_lock().insert(
+        id,
+        PosixTimer {
+            owner_pid: proc.pid().0,
+            clock_id,
+            signo,
+            notify,
+            interval_ns: 0,
+            deadline_ns: 0,
+            armed: false,
+            overrun: 0,
+        },
+    );
+    // SAFETY: non-null and points at a valid `timer_t`.
+    unsafe { *timerid = id };
     0
 }
 
 pub(crate) fn timer_delete(timerid: timer_t) -> c_long {
-    // Stub: treat any non-zero timerid as deletable.
-    if timerid == 0 {
+    let removed = POSIX_TIMERS.irqsave_lock().remove(&timerid);
+    if removed.is_none() {
         return -EINVAL as c_long;
     }
-    // TODO: actually delete the timer and free resources.
+    wake_worker();
     0
 }
 
 pub(crate) fn timer_getoverrun(timerid: timer_t) -> c_long {
-    // Stub: no overrun accounting.
-    if timerid == 0 {
-        return -EINVAL as c_long;
+    let timers = POSIX_TIMERS.irqsave_lock();
+    match timers.get(&timerid) {
+        Some(timer) => timer.overrun as c_long,
+        None => -EINVAL as c_long,
     }
-    // TODO: actually get the overrun count.
-    0
 }
 
 pub(crate) fn timer_gettime(timerid: timer_t, value: *mut itimerspec) -> c_long {
-    if timerid == 0 || value.is_null() {
+    if value.is_null() {
         return -EINVAL as c_long;
     }
-    // TODO: actually get the timer's remaining time and interval.
+    let timers = POSIX_TIMERS.irqsave_lock();
+    let Some(timer) = timers.get(&timerid) else {
+        return -EINVAL as c_long;
+    };
+    let remaining = if timer.armed {
+        timer
+            .deadline_ns
+            .saturating_sub(clock_now_ns(timer.clock_id))
+            .max(0)
+    } else {
+        0
+    };
+    let out = itimerspec {
+        it_interval: ns_to_timespec(timer.interval_ns),
+        it_value: ns_to_timespec(remaining),
+    };
+    unsafe { *value = out };
     0
 }
 
@@ -335,16 +507,54 @@ pub(crate) fn timer_settime(
     value: *const itimerspec,
     ovalue: *mut itimerspec,
 ) -> c_long {
-    // Stub: validate pointers/flags
-    if timerid == 0 {
-        return -EINVAL as c_long;
-    }
     if value.is_null() {
         return -EINVAL as c_long;
     }
     if flags & !TIMER_ABSTIME != 0 {
         return -EINVAL as c_long;
     }
-    // TODO: actually set the timer and return the old value if requested.
+    let requested = unsafe { &*value };
+    let interval_ns = match timespec_to_ns(&requested.it_interval) {
+        Ok(ns) if ns >= 0 => ns,
+        Ok(_) => return -EINVAL as c_long,
+        Err(errno) => return errno,
+    };
+    let value_ns = match timespec_to_ns(&requested.it_value) {
+        Ok(ns) if ns >= 0 => ns,
+        Ok(_) => return -EINVAL as c_long,
+        Err(errno) => return errno,
+    };
+    let mut timers = POSIX_TIMERS.irqsave_lock();
+    let Some(timer) = timers.get_mut(&timerid) else {
+        return -EINVAL as c_long;
+    };
+    let now = clock_now_ns(timer.clock_id);
+    if !ovalue.is_null() {
+        let old_remaining = if timer.armed {
+            timer.deadline_ns.saturating_sub(now).max(0)
+        } else {
+            0
+        };
+        let old = itimerspec {
+            it_interval: ns_to_timespec(timer.interval_ns),
+            it_value: ns_to_timespec(old_remaining),
+        };
+        unsafe { *ovalue = old };
+    }
+    timer.interval_ns = interval_ns;
+    timer.overrun = 0;
+    if value_ns == 0 {
+        timer.armed = false;
+        timer.deadline_ns = 0;
+    } else {
+        timer.deadline_ns = if flags & TIMER_ABSTIME != 0 {
+            value_ns
+        } else {
+            now.saturating_add(value_ns)
+        };
+        timer.armed = true;
+    }
+    drop(timers);
+    wake_worker();
     0
 }

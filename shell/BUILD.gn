@@ -111,6 +111,24 @@ if (board == "qemu_riscv64") {
     ]
   }
 
+  # `/bin/abi-demo`: user-mode proof for native signal + POSIX timer syscalls.
+  build_rust("abi_demo_user") {
+    crate_type = "bin"
+    sources = [ "src/abi_demo.rs" ]
+    configs += [ "//build/boards/${board}:app_config" ]
+    deps = [ "//kernel/header:blueos_header" ]
+    linker_script = "link.x"
+    rustflags = [
+      "-Cpanic=abort",
+      "-Crelocation-model=static",
+      "-Clink-arg=-Wl,-static",
+      "-Clink-arg=-Wl,--no-pie",
+      "-Clink-arg=-nostartfiles",
+      "-Clink-arg=-Wl,-u,_start",
+      "-Clink-arg=-Wl,-e,_start",
+    ]
+  }
+
   build_rust("echo_user") {
     crate_type = "bin"
     sources = [ "src/echo.rs" ]
@@ -262,5 +280,21 @@ if (board == "qemu_riscv64" && syscall_mode != "linux_abi") {
   run_qemu_check("run_rng_demo_check") {
     runner = ":rng_demo_runner"
     checker = "tests/rng_demo.checker"
+  }
+
+  gen_qemu_runner("abi_demo_runner") {
+    img = "//kernel/kernel:kernel_image_initramfs"
+    qemu = "$qemu_exe"
+    machine = "$qemu_machine"
+    qemu_args = qemu_extra_args + [
+                  "-device virtio-rng-device",
+                  "-device virtio-gpu-device",
+                ]
+    net_args = qemu_net_args
+  }
+
+  run_qemu_check("run_abi_demo_check") {
+    runner = ":abi_demo_runner"
+    checker = "tests/abi_demo.checker"
   }
 }

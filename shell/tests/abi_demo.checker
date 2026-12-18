@@ -1,0 +1,17 @@
+// TOTAL-TIMEOUT: 240
+// NEWLINE-TIMEOUT: 120
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
+// ASSERT-FAIL: abi-demo: FAIL
+// COUNT: Hello, shell! == 1
+// COUNT: ^abi-demo: timer pending ok$ == 1
+// COUNT: ^abi-demo: timer signal handler ok$ == 1
+// COUNT: ^abi-demo: altstack ok$ == 1
+// COUNT: ^abi-demo: sigaction layout ok$ == 1
+// COUNT: ^abi-demo: altstack signal ok$ == 1
+// COUNT: ^abi-demo: sigtimedwait ok$ == 1
+// COUNT: ^abi-demo: sigtimedwait timeout ok$ == 1
+// COUNT: ^abi-demo: overrun ok$ == 1
+// COUNT: ^abi-demo: all ok$ == 1
+// SEND-AFTER: Hello, shell! :: /bin/abi-demo\r
