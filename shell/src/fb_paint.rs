@@ -51,6 +51,45 @@ fn panic(_: &PanicInfo) -> ! {
 
 // LLVM recognizes the NUL-scan loop below as `strlen`; with no libc linked the
 // image has to provide it.
+// The image links no libc, and the compiler lowers struct initialization and
+// buffer fills to these. They have to exist here or the link fails.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn memset(dst: *mut u8, value: core::ffi::c_int, len: usize) -> *mut u8 {
+    let mut index = 0usize;
+    while index < len {
+        unsafe { core::ptr::write_volatile(dst.add(index), value as u8) };
+        index += 1;
+    }
+    dst
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+    let mut index = 0usize;
+    while index < len {
+        unsafe {
+            core::ptr::write_volatile(dst.add(index), core::ptr::read_volatile(src.add(index)))
+        };
+        index += 1;
+    }
+    dst
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+    if (dst as usize) < (src as usize) {
+        return unsafe { memcpy(dst, src, len) };
+    }
+    let mut index = len;
+    while index > 0 {
+        index -= 1;
+        unsafe {
+            core::ptr::write_volatile(dst.add(index), core::ptr::read_volatile(src.add(index)))
+        };
+    }
+    dst
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn strlen(s: *const c_char) -> usize {
     let bytes = s.cast::<u8>();
