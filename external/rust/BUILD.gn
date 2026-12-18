@@ -655,6 +655,7 @@ cargo_spec("virtio-drivers") {
     "alloc",
     "embedded-io",
   ]
+  patches = [ "//external/rust/patches/virtio-drivers-0.11.0/001-double-buffer-and-pan.patch" ]
 }
 
 # Debugging & testing

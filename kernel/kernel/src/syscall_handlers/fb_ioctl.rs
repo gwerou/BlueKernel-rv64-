@@ -23,10 +23,11 @@
 //! request therefore stages through [`crate::mm::user_access`] like the termios
 //! requests do, and the driver only ever sees this frame-local buffer.
 //!
-//! `FBIOPAN_DISPLAY` takes the same `fb_var_screeninfo`; the framebuffer is
-//! single-buffered today, so the driver reads nothing from it and pushes the
-//! whole scanout. It is staged in the "in" direction anyway, so a caller that
-//! names an unmapped page is refused instead of silently accepted.
+//! `FBIOPAN_DISPLAY` takes the same `fb_var_screeninfo`; its `yoffset` names
+//! the frame the caller wants shown, and the driver flips the scanout to it
+//! (a single-buffered device ignores the field and pushes its only frame). It
+//! is staged in the "in" direction, so a caller that names an unmapped page is
+//! refused instead of silently accepted.
 
 use super::vfs_syscalls;
 use crate::mm::user_access;

@@ -1,0 +1,126 @@
+# Patch: double-buffered framebuffer and page flip for virtio-gpu.
+# Reason: BlueKernel's /dev/fb0 stacks two frames in one resource and uses
+# FBIOPAN_DISPLAY to flip between them; the 0.11 driver only builds a
+# single-frame resource and can only flush it whole.
+
+--- a/src/device/gpu.rs
++++ b/src/device/gpu.rs
+@@ -23,6 +23,10 @@
+ pub struct VirtIOGpu<H: Hal, T: Transport> {
+     transport: T,
+     rect: Option<Rect>,
++    /// How many frames the framebuffer resource stacks vertically.
++    buffers: u32,
++    /// Row of the first visible frame inside that resource.
++    yoffset: u32,
+     /// DMA area of frame buffer.
+     frame_buffer_dma: Option<Dma<H>>,
+     /// DMA area of cursor image buffer.
+@@ -73,6 +77,8 @@
+             frame_buffer_dma: None,
+             cursor_buffer_dma: None,
+             rect: None,
++            buffers: 1,
++            yoffset: 0,
+             control_queue,
+             cursor_queue,
+             queue_buf_send,
+@@ -93,26 +99,45 @@
+ 
+     /// Setup framebuffer
+     pub fn setup_framebuffer(&mut self) -> Result<&mut [u8]> {
++        self.setup_framebuffer_pages(1)
++    }
++
++    /// Setup a framebuffer whose 2D resource holds `count` frames stacked
++    /// vertically: frame `n` starts at row `n * height`. [`pan`](Self::pan)
++    /// selects which frame the scanout shows, which is a page flip; drawing
++    /// into the frame that is not visible therefore never tears.
++    pub fn setup_framebuffer_pages(&mut self, count: u32) -> Result<&mut [u8]> {
++        if count == 0 {
++            return Err(Error::InvalidParam);
++        }
+         // get display info
+         let display_info = self.get_display_info()?;
+         info!("=> {:?}", display_info);
+         self.rect = Some(display_info.rect);
++        self.buffers = count;
++        self.yoffset = 0;
+ 
+-        // create resource 2d
++        let virtual_height = display_info
++            .rect
++            .height
++            .checked_mul(count)
++            .ok_or(Error::InvalidParam)?;
++
++        // create resource 2d, tall enough for every frame
+         self.resource_create_2d(
+             RESOURCE_ID_FB,
+             display_info.rect.width,
+-            display_info.rect.height,
++            virtual_height,
+         )?;
+ 
+         // alloc continuous pages for the frame buffer
+-        let size = display_info.rect.width * display_info.rect.height * 4;
++        let size = display_info.rect.width * virtual_height * 4;
+         let frame_buffer_dma = Dma::new(pages(size as usize), BufferDirection::DriverToDevice)?;
+ 
+         // resource_attach_backing
+         self.resource_attach_backing(RESOURCE_ID_FB, frame_buffer_dma.paddr() as u64, size)?;
+ 
+-        // map frame buffer to screen
++        // show the first frame
+         self.set_scanout(display_info.rect, SCANOUT_ID, RESOURCE_ID_FB)?;
+ 
+         // SAFETY: `Dma::new` guarantees that the pointer returned from
+@@ -127,9 +152,15 @@
+         Ok(buf)
+     }
+ 
+-    /// Flush framebuffer to screen.
++    /// Flush the currently visible frame to the screen.
+     pub fn flush(&mut self) -> Result {
+-        let rect = self.rect.ok_or(Error::NotReady)?;
++        let visible = self.rect.ok_or(Error::NotReady)?;
++        let rect = Rect {
++            x: 0,
++            y: self.yoffset,
++            width: visible.width,
++            height: visible.height,
++        };
+         // copy data from guest to host
+         self.transfer_to_host_2d(rect, 0, RESOURCE_ID_FB)?;
+         // flush data to screen
+@@ -137,6 +168,30 @@
+         Ok(())
+     }
+ 
++    /// Make the frame starting at row `yoffset` the visible one: transfer it
++    /// to the host, point the scanout at it and flush it.
++    ///
++    /// `yoffset` may address any row whose frame still fits in the resource;
++    /// a multiple of the display height is a plain page flip.
++    pub fn pan(&mut self, yoffset: u32) -> Result {
++        let visible = self.rect.ok_or(Error::NotReady)?;
++        let total_height = visible.height * self.buffers;
++        if yoffset >= total_height || visible.height > total_height - yoffset {
++            return Err(Error::InvalidParam);
++        }
++        let rect = Rect {
++            x: 0,
++            y: yoffset,
++            width: visible.width,
++            height: visible.height,
++        };
++        self.transfer_to_host_2d(rect, 0, RESOURCE_ID_FB)?;
++        self.set_scanout(rect, SCANOUT_ID, RESOURCE_ID_FB)?;
++        self.resource_flush(rect, RESOURCE_ID_FB)?;
++        self.yoffset = yoffset;
++        Ok(())
++    }
++
+     /// Set the pointer shape and position.
+     pub fn setup_cursor(
+         &mut self,

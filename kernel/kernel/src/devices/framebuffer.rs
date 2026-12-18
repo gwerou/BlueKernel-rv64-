@@ -203,14 +203,17 @@ pub trait FramebufferOps {
         Ok(())
     }
 
-    /// Put everything in the buffer on the glass, whatever the staging state.
+    /// Make the frame starting at row `yoffset` of the virtual buffer the
+    /// visible one.
     ///
     /// [`flush`](Self::flush) is a "finish the write I staged" request: it is
     /// allowed to do nothing when nothing was staged. A pan is the other kind
     /// of request — the caller may have drawn straight into mapped pages, so
     /// there is no staging state to consult and the frame has to go out
-    /// unconditionally.
-    fn pan(&mut self) -> Result<(), ErrorKind> {
+    /// unconditionally. `yoffset` is what turns the call into a page flip on
+    /// a double-buffered device; a single-buffered one ignores it.
+    fn pan(&mut self, yoffset: u32) -> Result<(), ErrorKind> {
+        let _ = yoffset;
         self.flush()
     }
 }
@@ -343,12 +346,14 @@ impl<T: FramebufferOps + 'static> Device for FramebufferDevice<T> {
                 }
             }
             req if req == FBIOPAN_DISPLAY => {
-                // Single-buffered: there is no second page to flip to, so the
-                // request means "put what the caller has drawn on the glass".
-                // It has to be `pan`, not `flush`: a mapped writer leaves no
-                // staging state behind, and `flush` would then have nothing to
-                // push.
-                self.ops.write().pan()
+                // The argument is an `fb_var_screeninfo` whose `yoffset` picks
+                // the frame to show; the caller may have drawn straight into
+                // mapped pages, so this has to be `pan`, not `flush` (a mapped
+                // writer leaves no staging state behind and `flush` would
+                // then have nothing to push).
+                let requested_info =
+                    unsafe { load_user_variable_info(arg as *const FramebufferVariableInfo)? };
+                self.ops.write().pan(requested_info.yoffset)
             }
             req if req == FBIOPUT_VSCREENINFO => {
                 let requested_info =
