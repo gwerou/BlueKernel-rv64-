@@ -15,24 +15,25 @@
 use crate::{
     devices::block::init_virtio_block,
     mm::{kernel_phys_to_virt, kernel_virt_to_phys, PhysicalAddress, VirtualAddress},
+    sync::SpinLock,
 };
 use alloc::alloc::{alloc_zeroed, dealloc, handle_alloc_error};
-use core::{alloc::Layout, mem::size_of, ptr::NonNull};
+use core::{
+    alloc::Layout,
+    mem::size_of,
+    ptr::NonNull,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use flat_device_tree::Fdt;
 use log::{debug, error, warn};
+use spin::Once;
 use virtio_drivers::{
-    device::blk::VirtIOBlk,
+    device::{blk::VirtIOBlk, rng::VirtIORng},
     transport::{
         mmio::{MmioError, MmioTransport, VirtIOHeader},
         DeviceType, DeviceTypeError, SomeTransport, Transport,
     },
     BufferDirection, Hal, PhysAddr, PAGE_SIZE,
-};
-use {
-    crate::sync::SpinLock,
-    core::sync::atomic::{AtomicU64, Ordering},
-    spin::Once,
-    virtio_drivers::device::rng::VirtIORng,
 };
 
 use crate::devices::net::virtio_net_device::register_virtio_net_device;
