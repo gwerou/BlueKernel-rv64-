@@ -325,6 +325,7 @@ if (_initramfs_enabled) {
       "/bin/ext-echo=" + rebase_path(_echo_elf_path),
       "--file",
       "/bin/fb-paint=" + rebase_path(_fb_paint_elf_path),
+      "--file",
       "/bin/rng-demo=" + rebase_path(_rng_elf_path),
     ]
   }
