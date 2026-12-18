@@ -695,12 +695,23 @@ unsafe fn sift_down(
             return;
         }
         if child + 1 < count
-            && unsafe { compare(element(child) as *const c_void, element(child + 1) as *const c_void) } < 0
+            && unsafe {
+                compare(
+                    element(child) as *const c_void,
+                    element(child + 1) as *const c_void,
+                )
+            } < 0
         {
             child += 1;
         }
         // The heap is a max-heap: stop as soon as the parent dominates.
-        if unsafe { compare(element(parent) as *const c_void, element(child) as *const c_void) } >= 0 {
+        if unsafe {
+            compare(
+                element(parent) as *const c_void,
+                element(child) as *const c_void,
+            )
+        } >= 0
+        {
             return;
         }
         unsafe { swap_elements(element(parent), element(child), size) };
@@ -890,8 +901,18 @@ mod tests {
         let mut empty: [c_int; 0] = [];
         let mut single: [c_int; 1] = [7];
         unsafe {
-            qsort(empty.as_mut_ptr().cast(), 0, core::mem::size_of::<c_int>(), Some(compare_ints));
-            qsort(single.as_mut_ptr().cast(), 1, core::mem::size_of::<c_int>(), Some(compare_ints));
+            qsort(
+                empty.as_mut_ptr().cast(),
+                0,
+                core::mem::size_of::<c_int>(),
+                Some(compare_ints),
+            );
+            qsort(
+                single.as_mut_ptr().cast(),
+                1,
+                core::mem::size_of::<c_int>(),
+                Some(compare_ints),
+            );
         }
         assert_eq!(single, [7]);
     }
