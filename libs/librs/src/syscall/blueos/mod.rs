@@ -21,8 +21,8 @@ use crate::{
 use blueos_header::syscalls::NR::{
     Accept, Bind, Chdir, ClockGetTime, ClockNanoSleep, Close, Connect, Dup2, FStat, Fcntl,
     FreeAddrinfo, Ftruncate, GetAddrinfo, GetDents, Getcwd, Getsockopt, Ioctl, Link, Listen, Lseek,
-    Mkdir, Mmap, Open, Read, Recv, Recvfrom, Recvmsg, Rename, Rmdir, Send, Sendmsg, Sendto, Setsockopt,
-    Shutdown, Socket, Statfs, Unlink, Write,
+    Mkdir, Mmap, Open, Read, Recv, Recvfrom, Recvmsg, Rename, Rmdir, Send, Sendmsg, Sendto,
+    Setsockopt, Shutdown, Socket, Statfs, Unlink, Write,
 };
 use blueos_scal::bk_syscall;
 use libc::{
