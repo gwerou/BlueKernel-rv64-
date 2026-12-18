@@ -44,6 +44,7 @@ pub mod errno;
 pub mod fcntl;
 pub mod io;
 pub mod iter;
+pub mod libm;
 pub mod line;
 pub mod misc;
 pub mod mqueue;
