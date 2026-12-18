@@ -51,6 +51,8 @@ pub mod net;
 pub mod pthread;
 pub mod sched;
 pub mod semaphore;
+#[cfg(target_arch = "riscv64")]
+pub mod setjmp;
 pub mod signal;
 pub mod startup;
 pub mod stat;
