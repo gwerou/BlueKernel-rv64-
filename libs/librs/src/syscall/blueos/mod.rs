@@ -21,7 +21,7 @@ use crate::{
 use blueos_header::syscalls::NR::{
     Accept, Bind, Chdir, ClockGetTime, ClockNanoSleep, Close, Connect, Dup2, FStat, Fcntl,
     FreeAddrinfo, Ftruncate, GetAddrinfo, GetDents, Getcwd, Getsockopt, Ioctl, Link, Listen, Lseek,
-    Mkdir, Open, Read, Recv, Recvfrom, Recvmsg, Rename, Rmdir, Send, Sendmsg, Sendto, Setsockopt,
+    Mkdir, Mmap, Open, Read, Recv, Recvfrom, Recvmsg, Rename, Rmdir, Send, Sendmsg, Sendto, Setsockopt,
     Shutdown, Socket, Statfs, Unlink, Write,
 };
 use blueos_scal::bk_syscall;
@@ -43,15 +43,23 @@ pub struct Sys;
 
 impl Syscall for Sys {
     unsafe fn mmap(
-        _addr: *mut c_void,
-        _len: usize,
-        _prot: c_int,
-        _flags: c_int,
-        _fildes: c_int,
-        _off: off_t,
+        addr: *mut c_void,
+        len: usize,
+        prot: c_int,
+        flags: c_int,
+        fildes: c_int,
+        off: off_t,
     ) -> Result<*mut c_void> {
-        // This is not valid for blueos now
-        Err(Errno(-1))
+        // The kernel answers `-errno` (or `MAP_FAILED`) for a refused mapping,
+        // so `to_result` is what keeps a failure from looking like a pointer.
+        // Anonymous mappings reserve address space; a descriptor argument maps
+        // that device's own physical pages, which is how `/dev/fb0` is drawn.
+        let ret = bk_syscall!(Mmap, addr, len, prot, flags, fildes, off) as usize;
+        if ret == usize::MAX {
+            // `MAP_FAILED`: the kernel could not place the range.
+            return Err(Errno(libc::ENOMEM));
+        }
+        to_result(ret).map(|p| p as *mut c_void)
     }
 
     unsafe fn munmap(_addr: *mut c_void, _len: usize) -> Result<()> {

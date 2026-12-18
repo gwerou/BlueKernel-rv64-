@@ -14,8 +14,8 @@
 
 //! `ioctl(2)` — device control through a user pointer.
 //!
-//! Only the termios requests are staged, because they are the ones whose
-//! argument is a struct rather than a scalar. `TCGETS` writes a termios out to
+//! Only the requests whose argument is a struct are staged: termios and the
+//! fbdev `FBIO*` family. `TCGETS` writes a termios out to
 //! the caller and the three `TCSETS*` variants read one in; both directions
 //! cross the page walk instead of being dereferenced, which is what makes the
 //! call legal on RV64, where a user address means nothing to the kernel.
@@ -45,6 +45,13 @@ const STAGE_WORDS: usize = 10;
 /// - Whatever the driver reports.
 pub fn do_ioctl(fd: i32, request: usize, arg: usize) -> isize {
     let cmd = request as u32;
+    if super::super::fb_ioctl::is_framebuffer_request(cmd) {
+        let root = match user_access::current_root() {
+            Ok(root) => root,
+            Err(e) => return e.to_errno() as isize,
+        };
+        return super::super::fb_ioctl::dispatch(root, fd, request, arg);
+    }
     let staged = matches!(cmd, TCGETS | TCSETS | TCSETSW | TCSETSF);
     if !staged {
         return super::super::vfs_syscalls::ioctl(fd, request as _, arg as *mut _) as isize;

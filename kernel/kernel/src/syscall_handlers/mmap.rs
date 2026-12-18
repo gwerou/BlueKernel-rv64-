@@ -268,6 +268,29 @@ fn map_framebuffer(
     )
 }
 
+/// Direct-call entry used by `bk_syscall!` in `syscall_mode = "dsc"` builds.
+///
+/// Kept next to `handle_context` so the two entry paths cannot drift: both end
+/// in `do_mmap`, and the swi table reaches this one through the same argument
+/// list the user ABI defines.
+pub fn handle(
+    addr: *mut core::ffi::c_void,
+    length: usize,
+    prot: libc::c_int,
+    flags: libc::c_int,
+    fd: libc::c_int,
+    offset: libc::off_t,
+) -> isize {
+    do_mmap(
+        addr as usize,
+        length,
+        prot as usize,
+        flags as usize,
+        fd,
+        offset as isize,
+    )
+}
+
 #[inline]
 pub fn handle_context(ctx: &Context) -> usize {
     map_args!(ctx.args, 0, addr, usize);

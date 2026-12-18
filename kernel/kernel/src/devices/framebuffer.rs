@@ -16,7 +16,7 @@ use crate::devices::{Device, DeviceClass, DeviceId, DeviceManager};
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use blueos_infra::tinyrwlock::RwLock;
 use embedded_io::ErrorKind;
-use libc::{FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO, FBIOPUT_VSCREENINFO};
+use libc::{FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO, FBIOPAN_DISPLAY, FBIOPUT_VSCREENINFO};
 
 /// Linux framebuffer character-device major number.
 pub const FRAMEBUFFER_MAJOR: usize = 29;
@@ -330,6 +330,13 @@ impl<T: FramebufferOps + 'static> Device for FramebufferDevice<T> {
                 unsafe {
                     store_user_variable_info(arg as *mut FramebufferVariableInfo, &variable_info)
                 }
+            }
+            req if req == FBIOPAN_DISPLAY => {
+                // Single-buffered: there is no second page to flip to, so the
+                // request means "put what the caller has drawn on the glass".
+                // `flush` is a no-op when nothing was staged dirty, which also
+                // makes a repeated pan free.
+                self.ops.write().flush()
             }
             req if req == FBIOPUT_VSCREENINFO => {
                 let requested_info =

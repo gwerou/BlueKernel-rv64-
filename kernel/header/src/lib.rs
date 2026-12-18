@@ -105,6 +105,9 @@ pub mod syscalls {
         GetPpid,
         Wait4,
         Dup2,
+        // Map a device's physical pages into the caller (framebuffer today).
+        // Appended, like every entry above: existing numbers must not shift.
+        Mmap,
         LastNR,
     }
 }
