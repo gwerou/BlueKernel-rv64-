@@ -270,6 +270,21 @@ extern "C" fn handle_ecall(ctx: &mut Context, cont: usize) -> usize {
         {
             log::info!("user thread exiting with status {:#x}", ctx.a0);
         }
+        #[cfg(target_arch = "riscv64")]
+        if ctx.a7 == blueos_header::syscalls::NR::RtSigReturn as usize
+            && arch::previous_privilege() == super::MSTATUS_MPP_U
+        {
+            match crate::process::restore_signal_frame(ctx) {
+                Ok(()) => {
+                    compiler_fence(Ordering::SeqCst);
+                    return sp;
+                }
+                Err(e) => {
+                    log::warn!("rt_sigreturn failed: errno {}", e);
+                    ctx.a0 = (-(e as isize)) as usize;
+                }
+            }
+        }
         let scg = SyscallGuard::new();
         let sc = ScContext {
             nr: ctx.a7,

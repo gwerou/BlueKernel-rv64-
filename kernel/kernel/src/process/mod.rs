@@ -30,7 +30,7 @@ use alloc::{
 };
 use core::{
     ops::DerefMut,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 use spin::Once;
 
@@ -55,6 +55,8 @@ pub(crate) struct SignalAction {
     pub sa_mask: u64,
     /// `SA_RESTART`, `SA_RESETHAND` etc. Low bits only; we ignore the rest.
     pub sa_flags: u32,
+    /// User-space `rt_sigreturn` trampoline installed as the handler's `ra`.
+    pub sa_restorer: usize,
 }
 
 // Rust gives it a non-exhaustive non-C-layout by default — `#[repr(C)]` makes
@@ -69,6 +71,22 @@ pub(crate) struct SignalState {
     pub sigpending: u64,
     /// Signals currently masked by this thread's `sigprocmask`.
     pub sigmask: u64,
+    /// Alternate signal stack (`sigaltstack`): base, size and flags
+    /// (`SS_ONSTACK` = 1, `SS_DISABLE` = 2).
+    pub altstack_sp: usize,
+    pub altstack_size: usize,
+    pub altstack_flags: i32,
+    /// Mask to restore when the handler injected for a `sigsuspend` returns.
+    /// `deferred_restore_valid` tells whether it is armed.
+    pub deferred_restore_mask: u64,
+    pub deferred_restore_valid: bool,
+}
+
+/// Bit position of `signo` in a `sigset_t`; signal 1 is bit 0, as POSIX/libc
+/// encode it. Signals 1..=63 fit in a `u64`.
+#[inline]
+pub(crate) fn signal_bit(signo: i32) -> u64 {
+    1u64 << ((signo - 1) as u32)
 }
 
 impl SignalState {
@@ -79,9 +97,15 @@ impl SignalState {
                 sa_handler: 0,
                 sa_mask: 0,
                 sa_flags: 0,
+                sa_restorer: 0,
             }; 64],
             sigpending: 0,
             sigmask: 0,
+            altstack_sp: 0,
+            altstack_size: 0,
+            altstack_flags: 2,
+            deferred_restore_mask: 0,
+            deferred_restore_valid: false,
         }
     }
 }
@@ -94,8 +118,9 @@ impl SignalState {
 /// frame and when it returns (directly, or through `sigreturn`), `rt_sigreturn`
 /// copies the snapshot back into the live trap frame.
 ///
-/// On rv64 this is `Context` (272 B) + `signo:i32` (4 B) + 4 B padding → 280 B,
-/// which is a whole multiple of 8 — we hand it directly to the user side.
+/// On rv64 this is `Context` (272 B) + `signo:i32` (4 B) + 4 B padding +
+/// `saved_mask:u64` (8 B) = 288 B, 16-byte aligned — we hand it directly to
+/// the user side.
 #[repr(C)]
 pub(crate) struct SignalFrame {
     /// Saved trap-time context.  `sigreturn` restores from this.
@@ -103,6 +128,9 @@ pub(crate) struct SignalFrame {
     /// Signal number.  Doubles as the syscall-style checksum so we can tell
     /// whether the frame was built by us or by a foreign implementation.
     pub signo: i32,
+    /// Signal mask in force before this handler was entered; restored by
+    /// `rt_sigreturn`.
+    pub saved_mask: u64,
 }
 
 impl SignalFrame {
@@ -141,39 +169,72 @@ pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
 
     // --- 1. Peek at signal state and pick a candidate.  Drop the lock before
     // doing anything that touches the user's stack or scheduler state. ---
-    let (signo, action) = {
+    let (signo, action, mask_before, saved_mask, alt_sp, alt_size, alt_flags) = {
         let mut sig = proc.signal().irqsave_lock();
         let pending = sig.sigpending & !sig.sigmask;
         if pending == 0 {
             return false;
         }
         let mut signo: i32 = -1;
-        for i in 1..64 {
-            if pending & (1u64 << i) != 0 {
-                signo = i as i32;
+        for candidate in 1..=63 {
+            if pending & signal_bit(candidate) != 0 {
+                signo = candidate;
                 break;
             }
         }
         if signo < 0 {
             return false;
         }
-        let bit = 1u64 << signo as usize;
+        let bit = signal_bit(signo);
         sig.sigpending &= !bit; // consume — we're acting on it now
         let action = sig.sigaction[signo as usize]; // Copy
-        if action.sa_handler == 0 {
-            drop(sig);
-            return false; // SIG_DFL → caller decides to kill
-        }
-        if action.sa_handler == usize::MAX {
-            // SIG_IGN — already consumed the pending bit; done.
+        if action.sa_handler == 0 || action.sa_handler == usize::MAX {
+            // SIG_DFL or SIG_IGN: no handler to jump to. If this delivery was
+            // for a `sigsuspend`, put the caller's real mask back now.
+            if sig.deferred_restore_valid {
+                sig.sigmask = sig.deferred_restore_mask;
+                sig.deferred_restore_valid = false;
+            }
             return false;
         }
-        (signo, action)
+        let mask_before = sig.sigmask;
+        let (saved_mask, deferred) = if sig.deferred_restore_valid {
+            (sig.deferred_restore_mask, true)
+        } else {
+            (mask_before, false)
+        };
+        if deferred {
+            sig.deferred_restore_valid = false;
+        }
+        (
+            signo,
+            action,
+            mask_before,
+            saved_mask,
+            sig.altstack_sp,
+            sig.altstack_size,
+            sig.altstack_flags,
+        )
     };
 
-    // --- 2. Build SignalFrame on the user stack.  No locks held. ---
+    // --- 2. Build SignalFrame on the user stack (alternate stack if one is
+    // configured and we are not already running on it).  No locks held. ---
     let user_sp = ctx.mscratch;
-    let new_sp = (user_sp - SignalFrame::SIZE) & !15usize;
+    let alt_usable = alt_size != 0 && alt_flags == 0 && alt_sp != 0;
+    let on_alt = alt_usable && user_sp >= alt_sp && user_sp < alt_sp.saturating_add(alt_size);
+    let stack_top = if alt_usable && !on_alt {
+        let top = alt_sp.saturating_add(alt_size) & !15usize;
+        if top < SignalFrame::SIZE {
+            return false;
+        }
+        top
+    } else {
+        user_sp
+    };
+    if stack_top < SignalFrame::SIZE {
+        return false;
+    }
+    let new_sp = (stack_top - SignalFrame::SIZE) & !15usize;
     let frame_addr = new_sp;
 
     // The kernel runs in M-mode, which has no user translation: a store
@@ -200,25 +261,30 @@ pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
         frame_addr + core::mem::offset_of!(SignalFrame, signo),
         &signo.to_ne_bytes(),
     );
-    if written.is_err() || signo_written.is_err() {
+    let mask_written = crate::mm::user_access::copy_to_user(
+        root,
+        frame_addr + core::mem::offset_of!(SignalFrame, saved_mask),
+        &saved_mask.to_ne_bytes(),
+    );
+    if written.is_err() || signo_written.is_err() || mask_written.is_err() {
         // The user stack will not take the frame. Leave `ctx` alone so the
         // fault that asked for the signal remains the reported cause.
         return false;
     }
 
     // --- 3. Redirect the trap frame into the handler. ---
+    ctx.ra = action.sa_restorer;
     ctx.a0 = signo as usize;
     ctx.a1 = 0;
     ctx.a2 = frame_addr;
     ctx.mscratch = new_sp;
     ctx.mepc = action.sa_handler;
 
-    // --- 4. Push the signal's own bit + sa_mask onto the per-process mask
-    // so a recursive delivery blocks the handler we just set up. ---
+    // --- 4. Push the signal's own bit + sa_mask onto the mask so a recursive
+    // delivery blocks the handler we just set up. ---
     {
         let mut sig = proc.signal().irqsave_lock();
-        sig.sigmask |= 1u64 << signo as usize;
-        sig.sigmask |= action.sa_mask;
+        sig.sigmask = mask_before | signal_bit(signo) | action.sa_mask;
     }
 
     crate::kearly_println!(
@@ -230,17 +296,61 @@ pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
     true
 }
 
-/// Remove the signal's bit from the process mask after `sigreturn` has
-/// restored the frame.  Paired with `try_inject_signal` above.
+/// Restore the trap frame saved by [`try_inject_signal`] when the handler's
+/// restorer issues `RtSigReturn`. Returns an errno on failure.
 #[cfg(target_arch = "riscv64")]
-pub(crate) fn pop_signal_mask(_signo: i32, sigaction_mask: u64) {
+pub(crate) fn restore_signal_frame(ctx: &mut crate::arch::riscv::Context) -> Result<(), i32> {
     let Some(proc) = current_process() else {
-        return;
+        return Err(libc::EPERM);
     };
+    let root = proc.address_space().root_address().into_raw();
+    let frame_va = ctx.mscratch;
+    if frame_va == 0 || frame_va & (core::mem::align_of::<SignalFrame>() - 1) != 0 {
+        return Err(libc::EINVAL);
+    }
+    let mut frame = core::mem::MaybeUninit::<SignalFrame>::zeroed();
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(
+            frame.as_mut_ptr().cast::<u8>(),
+            core::mem::size_of::<SignalFrame>(),
+        )
+    };
+    crate::mm::user_access::copy_from_user(root, bytes, frame_va).map_err(|e| e.to_errno())?;
+    // SAFETY: `copy_from_user` filled every byte of the frame; all fields are
+    // plain integers.
+    let frame = unsafe { frame.assume_init() };
+    if !(1..=63).contains(&frame.signo) {
+        return Err(libc::EINVAL);
+    }
+    let saved_mask = frame.saved_mask;
+    let saved_ctx = frame.ctx;
+    *ctx = saved_ctx;
     let mut sig = proc.signal().irqsave_lock();
-    // Pop this signal's bit; also remove any bits we added from sa_mask.
-    sig.sigmask &= !(1u64 << _signo as usize);
-    sig.sigmask &= !sigaction_mask;
+    sig.sigmask = saved_mask;
+    Ok(())
+}
+
+/// Queue `signo` on `proc` and wake any thread blocked in `sigsuspend` /
+/// `sigtimedwait` on it.
+pub(crate) fn queue_pending_signal(proc: &Process, signo: i32) {
+    if !(1..=63).contains(&signo) {
+        return;
+    }
+    {
+        let mut sig = proc.signal().irqsave_lock();
+        sig.sigpending |= signal_bit(signo);
+    }
+    proc.signal_waker().fetch_add(1, Ordering::Release);
+    let _wake = crate::sync::atomic_wake(proc.signal_waker(), usize::MAX);
+}
+
+/// Queue `signo` on the process with `pid`, if it exists.
+pub(crate) fn queue_pending_signal_to_pid(pid: u32, signo: i32) -> bool {
+    let Some(proc) = ProcessManager::get().process_table().get(Pid(pid)) else {
+        return false;
+    };
+    queue_pending_signal(&proc, signo);
+    true
 }
 
 #[inline]
@@ -526,6 +636,9 @@ pub struct Process {
     fd_manager: SpinLock<FdManager>,
     // Signal handlers and pending state for this process.
     signal: SpinLock<SignalState>,
+    // Bumped and woken whenever a signal is queued so `sigsuspend` /
+    // `sigtimedwait` sleepers re-check their pending set.
+    signal_waker: AtomicUsize,
 }
 
 // SAFETY: `Process` would otherwise be `!Send` only because `threads` holds a
@@ -561,6 +674,7 @@ impl Process {
             fd_manager: SpinLock::new(FdManager::new()),
 
             signal: SpinLock::new(SignalState::new()),
+            signal_waker: AtomicUsize::new(0),
         });
         // SAFETY: `arc` is the sole strong ref and is not yet observable by any
         // other thread, so this `&mut Process` aliases no live reference.
@@ -583,6 +697,8 @@ impl Process {
         let parent_sig = parent.signal.irqsave_lock();
         let mut child_sig = *parent_sig;
         child_sig.sigpending = 0;
+        child_sig.deferred_restore_valid = false;
+        child_sig.deferred_restore_mask = 0;
         drop(parent_sig);
 
         let arc = Arc::new(Self {
@@ -600,6 +716,7 @@ impl Process {
             fd_manager: SpinLock::new(parent.fd_manager.irqsave_lock().clone()),
 
             signal: SpinLock::new(child_sig),
+            signal_waker: AtomicUsize::new(0),
         });
         // SAFETY: `arc` is the sole strong ref and is not yet observable.
         let p = unsafe { Arc::as_ptr(&arc).cast_mut().as_mut().unwrap() };
@@ -622,6 +739,10 @@ impl Process {
     /// reads/writes of the `sigaction[]` table or pending mask.
     pub(crate) fn signal(&self) -> &SpinLock<SignalState> {
         &self.signal
+    }
+
+    pub(crate) fn signal_waker(&self) -> &AtomicUsize {
+        &self.signal_waker
     }
 
     /// Set this process's parent pointer

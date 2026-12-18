@@ -297,6 +297,9 @@ if (_initramfs_enabled) {
   _rng_elf_label = "//shell:rng_demo_user"
   _rng_elf_path =
       get_label_info(_rng_elf_label, "root_out_dir") + "/bin/rng_demo_user"
+  _abi_elf_label = "//shell:abi_demo_user"
+  _abi_elf_path =
+      get_label_info(_abi_elf_label, "root_out_dir") + "/bin/abi_demo_user"
 
   _initramfs_out = "${target_gen_dir}/initramfs.cpio"
   action("initramfs") {
@@ -307,8 +310,10 @@ if (_initramfs_enabled) {
       _echo_elf_path,
       _fb_paint_elf_path,
       _rng_elf_path,
+      _abi_elf_path,
     ]
     deps = [
+      _abi_elf_label,
       _echo_elf_label,
       _fb_paint_elf_label,
       _rng_elf_label,
@@ -327,6 +332,8 @@ if (_initramfs_enabled) {
       "/bin/fb-paint=" + rebase_path(_fb_paint_elf_path),
       "--file",
       "/bin/rng-demo=" + rebase_path(_rng_elf_path),
+      "--file",
+      "/bin/abi-demo=" + rebase_path(_abi_elf_path),
     ]
   }
 
