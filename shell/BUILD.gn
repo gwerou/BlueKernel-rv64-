@@ -248,9 +248,19 @@ if (board == "qemu_riscv64" && syscall_mode != "linux_abi") {
 
   # The same image again, driving `/bin/rng-demo`: a forked ELF that reads the
   # kernel's entropy directly. The user-mode getrandom path is only real if
-  # something outside the shell can call it.
+  # something outside the shell can call it. The entropy transport is attached
+  # here rather than in the board default so a board that cannot serve it still
+  # gets the counter-based fallback.
+  gen_qemu_runner("rng_demo_runner") {
+    img = "//kernel/kernel:kernel_image_initramfs"
+    qemu = "$qemu_exe"
+    machine = "$qemu_machine"
+    qemu_args = qemu_extra_args + [ "-device virtio-rng-device" ]
+    net_args = qemu_net_args
+  }
+
   run_qemu_check("run_rng_demo_check") {
-    runner = ":shell_solo_runner"
+    runner = ":rng_demo_runner"
     checker = "tests/rng_demo.checker"
   }
 }
