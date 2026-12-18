@@ -50,7 +50,7 @@ pub fn do_ioctl(fd: i32, request: usize, arg: usize) -> isize {
             Ok(root) => root,
             Err(e) => return e.to_errno() as isize,
         };
-        return super::super::fb_ioctl::dispatch(root, fd, request, arg);
+        return super::super::fb_ioctl::dispatch(root, fd, request as u64, arg);
     }
     let staged = matches!(cmd, TCGETS | TCSETS | TCSETSW | TCSETSF);
     if !staged {
