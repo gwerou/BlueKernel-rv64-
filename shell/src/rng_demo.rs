@@ -89,11 +89,8 @@ fn print_draw(label: &[u8], bytes: &[u8]) {
     write_all(1, &line[..at + 1]);
 }
 
-// LLVM may lower the loops below to `strlen`; keep the symbol available.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn strlen(_s: *const core::ffi::c_char) -> usize {
-    0
-}
+#[path = "mem_shims.rs"]
+mod mem_shims;
 
 core::arch::global_asm!(
     ".section .text._start",
