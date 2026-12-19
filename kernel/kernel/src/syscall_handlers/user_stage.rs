@@ -792,30 +792,6 @@ fn copy_out_raw(root: usize, va: usize, src: &[u8]) -> Result<(), c_long> {
 /// message sizes.
 const MQ_STAGE_MAX: usize = 64 * 1024;
 
-/// `mq_attr` as exchanged with the kernel: four `c_long` fields plus four
-/// reserved words (64 bytes on RV64), matching both librs and the kernel's
-/// `libc::mq_attr` prefix.
-#[repr(C)]
-struct MqAttr {
-    mq_flags: c_long,
-    mq_maxmsg: c_long,
-    mq_msgsize: c_long,
-    mq_curmsgs: c_long,
-    pad: [c_long; 4],
-}
-
-impl MqAttr {
-    fn zeroed() -> Self {
-        Self {
-            mq_flags: 0,
-            mq_maxmsg: 0,
-            mq_msgsize: 0,
-            mq_curmsgs: 0,
-            pad: [0; 4],
-        }
-    }
-}
-
 fn stage_timespec(root: usize, ptr: usize) -> Result<Option<timespec>, c_long> {
     if ptr == 0 {
         return Ok(None);
@@ -835,20 +811,20 @@ fn do_mq_open(root: usize, name: usize, oflag: c_int, mode: mode_t, attr: usize)
         Ok(p) => p,
         Err(e) => return neg(e),
     };
-    let mut attr_buf = MqAttr::zeroed();
+    let mut attr_buf = core::mem::MaybeUninit::<super::mq_attr>::zeroed();
     let attr_ptr = if attr == 0 {
         core::ptr::null()
     } else {
         let bytes = unsafe {
             core::slice::from_raw_parts_mut(
-                (&mut attr_buf as *mut MqAttr).cast::<u8>(),
-                size_of::<MqAttr>(),
+                attr_buf.as_mut_ptr().cast::<u8>(),
+                size_of::<super::mq_attr>(),
             )
         };
         if let Err(e) = copy_in_raw(root, attr, bytes) {
             return e;
         }
-        (&attr_buf as *const MqAttr).cast::<libc::mq_attr>()
+        attr_buf.as_ptr()
     };
     super::posix_mqueue::mq_open(name, oflag, mode, attr_ptr) as c_long
 }
@@ -950,34 +926,31 @@ fn do_mq_timedreceive(
 }
 
 fn do_mq_getsetattr(root: usize, fd: c_int, new: usize, old: usize) -> c_long {
-    let mut new_attr = MqAttr::zeroed();
+    let mut new_attr = core::mem::MaybeUninit::<super::mq_attr>::zeroed();
     let new_ptr = if new == 0 {
         core::ptr::null()
     } else {
         let bytes = unsafe {
             core::slice::from_raw_parts_mut(
-                (&mut new_attr as *mut MqAttr).cast::<u8>(),
-                size_of::<MqAttr>(),
+                new_attr.as_mut_ptr().cast::<u8>(),
+                size_of::<super::mq_attr>(),
             )
         };
         if let Err(e) = copy_in_raw(root, new, bytes) {
             return e;
         }
-        (&new_attr as *const MqAttr).cast::<libc::mq_attr>()
+        new_attr.as_ptr()
     };
-    let mut old_attr = MqAttr::zeroed();
+    let mut old_attr = core::mem::MaybeUninit::<super::mq_attr>::zeroed();
     let old_ptr = if old == 0 {
         core::ptr::null_mut()
     } else {
-        (&mut old_attr as *mut MqAttr).cast::<libc::mq_attr>()
+        old_attr.as_mut_ptr()
     };
     let ret = super::posix_mqueue::mq_getsetattr(fd, new_ptr, old_ptr) as c_long;
     if ret == 0 && old != 0 {
         let bytes = unsafe {
-            core::slice::from_raw_parts(
-                (&old_attr as *const MqAttr).cast::<u8>(),
-                size_of::<MqAttr>(),
-            )
+            core::slice::from_raw_parts(old_attr.as_ptr().cast::<u8>(), size_of::<super::mq_attr>())
         };
         if let Err(e) = copy_out_raw(root, old, bytes) {
             return e;

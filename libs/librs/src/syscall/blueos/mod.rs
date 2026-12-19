@@ -125,11 +125,16 @@ impl Syscall for Sys {
         // The kernel has no access(2) syscall. Probe the same capability open(2)
         // would use and close the probe fd immediately; X_OK degrades to an
         // existence check because the VFS does not expose execute checks here.
-        const ACCESS_MASK: c_int = libc::F_OK | libc::R_OK | libc::W_OK | libc::X_OK;
+        // newlib's libc bindings do not expose the access mode constants.
+        const F_OK: c_int = 0;
+        const X_OK: c_int = 1;
+        const W_OK: c_int = 2;
+        const R_OK: c_int = 4;
+        const ACCESS_MASK: c_int = F_OK | R_OK | W_OK | X_OK;
         if _mode & !ACCESS_MASK != 0 {
             return Err(Errno(libc::EINVAL));
         }
-        let write_only = _mode & libc::W_OK != 0 && _mode & libc::R_OK == 0;
+        let write_only = _mode & W_OK != 0 && _mode & R_OK == 0;
         let flags = if write_only {
             libc::O_WRONLY
         } else {
@@ -349,7 +354,7 @@ impl Syscall for Sys {
     unsafe fn mq_unlink(_name: *const c_char) -> Result<()> {
         to_result(bk_syscall!(MqUnlink, _name) as usize).map(|_| ())
     }
-    unsafe fn mq_close(_mqdes: c_int) -> Result<()> {
+    fn mq_close(_mqdes: c_int) -> Result<()> {
         to_result(bk_syscall!(MqClose, _mqdes) as usize).map(|_| ())
     }
     unsafe fn mq_timedsend(
