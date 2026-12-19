@@ -425,6 +425,12 @@ fn test_timer_pending_and_handler(pid: usize) {
     if sigprocmask_how(SIG_SETMASK, Some(bit(SIGALRM)), None) != 0 {
         fail(b"block alrm");
     }
+    let mut blocked_mask: u64 = 0;
+    if sigprocmask_how(SIG_BLOCK, None, Some(&mut blocked_mask)) != 0
+        || blocked_mask & bit(SIGALRM) == 0
+    {
+        fail(b"block alrm mask");
+    }
     let ev = SigEvent {
         value: 0,
         signo: SIGALRM,
