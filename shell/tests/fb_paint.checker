@@ -11,6 +11,11 @@
 // COUNT: Hello, shell! == 1
 // COUNT: fb-paint: [1-9][0-9]*x[1-9][0-9]* 32bpp [0-9]+ bytes mapped, bars painted, frame panned == 1
 // COUNT: fb-paint: double-buffered, 2 frames, flipped to yoffset [1-9][0-9]* == 1
+// COUNT: fb-paint: enhanced card animation HUD ok == 1
+// COUNT: fb-paint: geometry ok \(bars gray rgb checker lines circles text\) == 1
+// COUNT: fb-paint: animation frames=60 flips=60 .* == 1
+// COUNT: fb-paint: input mouse (ready|unavailable) events=[0-9]+ clicks=[0-9]+ == 1
+// COUNT: fb-paint: all ok == 1
 // SEND-AFTER: Hello, shell! :: /bin/fb-paint\r
 //
 // The single-file image with a virtio-gpu attached: `/bin/fb-paint` is an
