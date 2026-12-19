@@ -56,6 +56,31 @@ const FRAME_COUNT: u32 = 2;
 const FB_TYPE_PACKED_PIXELS: u32 = 0;
 const FB_VISUAL_TRUECOLOR: u32 = 2;
 
+const fn boot_rgb(r: u8, g: u8, b: u8) -> u32 {
+    0xff00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+}
+
+fn fill_boot_rect(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    color: u32,
+) {
+    if w == 0 || h == 0 || x >= width || y >= height {
+        return;
+    }
+    let x1 = (x + w).min(width);
+    let y1 = (y + h).min(height);
+    for yy in y..y1 {
+        let row = &mut pixels[yy * width..yy * width + width];
+        row[x..x1].fill(color);
+    }
+}
+
 /// A virtio-gpu scanout presented as a framebuffer.
 pub struct VirtioGpuFramebuffer {
     /// Owns the DMA buffer that `base` points into. The buffer is a
@@ -100,19 +125,24 @@ impl VirtioGpuFramebuffer {
         self.gpu.flush().map_err(device_error)
     }
 
-    /// Fill the scanout with four quadrants.
+    /// Fill the scanout with a boot colour test card.
     ///
     /// A framebuffer is the one device whose output software cannot read back,
-    /// so boot paints something unmistakable: a `qemu-system-riscv64` window
-    /// that only knows the model still shows four coloured quadrants. Seeing
-    /// them is proof that the resource, its backing, the transfer and the flush
-    /// all work — and a wrong stride or pixel format shows up as torn colours
-    /// instead of a silent success.
+    /// so boot paints something unmistakable: saturated colour bars, a 32-step
+    /// grayscale ramp, RGB gradients, a checkerboard, the original four
+    /// quadrants and a rainbow sweep. Seeing the expected colours is proof
+    /// that the resource, its backing, the transfer and the flush all work —
+    /// and a wrong stride or pixel format shows up as torn colours or shifted
+    /// bars instead of a silent success.
     fn paint_boot_pattern(&mut self) -> Result<(), ErrorKind> {
         const RED: u32 = 0xffff_0000;
         const GREEN: u32 = 0xff00_ff00;
         const BLUE: u32 = 0xff00_00ff;
         const WHITE: u32 = 0xffff_ffff;
+        const YELLOW: u32 = 0xffff_ff00;
+        const CYAN: u32 = 0xff00_ffff;
+        const MAGENTA: u32 = 0xffff_00ff;
+        const BLACK: u32 = 0xff00_0000;
 
         let width = self.width as usize;
         let height = self.height as usize;
@@ -123,14 +153,188 @@ impl VirtioGpuFramebuffer {
         // that allocation, and the frame allocator returned it page aligned.
         let pixels =
             unsafe { core::slice::from_raw_parts_mut(self.base.cast::<u32>(), width * height) };
-        for (index, pixel) in pixels.iter_mut().enumerate() {
-            *pixel = match (index % width < width / 2, index / width < height / 2) {
-                (true, true) => RED,
-                (false, true) => GREEN,
-                (true, false) => BLUE,
-                (false, false) => WHITE,
-            };
+        pixels.fill(0xff10_1826);
+
+        // Header band with a four-colour stripe: still gives the original
+        // quadrant check in a compact form.
+        let header_h = (height / 12).max(1);
+        fill_boot_rect(pixels, width, height, 0, 0, width, header_h, 0xff08_1020);
+        let stripe_h = (header_h / 8).max(1);
+        let stripe_y = header_h.saturating_sub(stripe_h);
+        let stripes = [RED, GREEN, BLUE, WHITE];
+        for (index, &color) in stripes.iter().enumerate() {
+            let x0 = index * width / stripes.len();
+            let x1 = (index + 1) * width / stripes.len();
+            fill_boot_rect(
+                pixels,
+                width,
+                height,
+                x0,
+                stripe_y,
+                x1 - x0,
+                stripe_h,
+                color,
+            );
         }
+
+        // Eight saturated bars: white, yellow, cyan, green, magenta, red,
+        // blue, black.
+        let bars_y = height / 10;
+        let bars_end = height * 45 / 100;
+        let bars_h = bars_end.saturating_sub(bars_y).max(1);
+        let bars = [WHITE, YELLOW, CYAN, GREEN, MAGENTA, RED, BLUE, BLACK];
+        for (index, &color) in bars.iter().enumerate() {
+            let x0 = index * width / bars.len();
+            let x1 = (index + 1) * width / bars.len();
+            fill_boot_rect(pixels, width, height, x0, bars_y, x1 - x0, bars_h, color);
+        }
+
+        // Grayscale ramp.
+        let gray_y = height * 47 / 100;
+        let gray_h = (height * 3 / 100).max(1);
+        for step in 0..32usize {
+            let value = (step * 255 / 31) as u8;
+            let x0 = step * width / 32;
+            let x1 = (step + 1) * width / 32;
+            fill_boot_rect(
+                pixels,
+                width,
+                height,
+                x0,
+                gray_y,
+                x1 - x0,
+                gray_h,
+                boot_rgb(value, value, value),
+            );
+        }
+
+        // RGB gradients: red horizontal, green vertical, blue diagonal.
+        let rgb_y = height * 52 / 100;
+        let rgb_end = height * 68 / 100;
+        let rgb_h = rgb_end.saturating_sub(rgb_y).max(1);
+        let block_w = (width / 3).max(1);
+        for y in 0..rgb_h {
+            let gy = if rgb_h > 1 {
+                (y * 255 / (rgb_h - 1)) as u8
+            } else {
+                0
+            };
+            let screen_y = rgb_y + y;
+            if screen_y >= height {
+                break;
+            }
+            let row = screen_y * width;
+            for x in 0..block_w {
+                let rx = if block_w > 1 {
+                    (x * 255 / (block_w - 1)) as u8
+                } else {
+                    0
+                };
+                let b = if block_w + rgb_h > 2 {
+                    ((x + y) * 255 / (block_w + rgb_h - 2)) as u8
+                } else {
+                    0
+                };
+                if x < width {
+                    pixels[row + x] = boot_rgb(rx, 0, 0);
+                }
+                if block_w + x < width {
+                    pixels[row + block_w + x] = boot_rgb(0, gy, 0);
+                }
+                if 2 * block_w + x < width {
+                    pixels[row + 2 * block_w + x] = boot_rgb(0, 0, b);
+                }
+            }
+        }
+
+        // Bottom third: checkerboard, four quadrants, rainbow sweep.
+        let bottom_y = height * 70 / 100;
+        let bottom_end = height * 98 / 100;
+        let bottom_h = bottom_end.saturating_sub(bottom_y).max(1);
+        let panel_w = (width / 3).max(1);
+
+        let cell = (panel_w / 16).min(bottom_h / 8).max(1);
+        let cols = panel_w.div_ceil(cell);
+        let rows = bottom_h.div_ceil(cell);
+        for cy in 0..rows {
+            let y = bottom_y + cy * cell;
+            if y >= height {
+                break;
+            }
+            for cx in 0..cols {
+                let x = cx * cell;
+                if x >= panel_w || x >= width {
+                    break;
+                }
+                let w = cell.min(panel_w - x).min(width - x);
+                let h = cell.min(bottom_h - cy * cell).min(height - y);
+                let color = if (cx + cy) % 2 == 0 {
+                    0xffe8_f0ff
+                } else {
+                    0xff18_2848
+                };
+                fill_boot_rect(pixels, width, height, x, y, w, h, color);
+            }
+        }
+
+        let mid_x = panel_w.min(width);
+        let mid_w = panel_w.min(width.saturating_sub(mid_x));
+        let half_w = mid_w / 2;
+        let half_h = bottom_h / 2;
+        fill_boot_rect(pixels, width, height, mid_x, bottom_y, half_w, half_h, RED);
+        fill_boot_rect(
+            pixels,
+            width,
+            height,
+            mid_x + half_w,
+            bottom_y,
+            mid_w - half_w,
+            half_h,
+            GREEN,
+        );
+        fill_boot_rect(
+            pixels,
+            width,
+            height,
+            mid_x,
+            bottom_y + half_h,
+            half_w,
+            bottom_h - half_h,
+            BLUE,
+        );
+        fill_boot_rect(
+            pixels,
+            width,
+            height,
+            mid_x + half_w,
+            bottom_y + half_h,
+            mid_w - half_w,
+            bottom_h - half_h,
+            WHITE,
+        );
+
+        let rainbow_x = (2 * panel_w).min(width);
+        let rainbow_w = width.saturating_sub(rainbow_x);
+        if rainbow_w > 0 {
+            for x in 0..rainbow_w {
+                let t = x * 6 * 256 / rainbow_w;
+                let segment = (t / 256).min(5);
+                let fade = (t % 256) as u8;
+                let color = match segment {
+                    0 => boot_rgb(255, fade, 0),
+                    1 => boot_rgb(255 - fade, 255, 0),
+                    2 => boot_rgb(0, 255, fade),
+                    3 => boot_rgb(0, 255 - fade, 255),
+                    4 => boot_rgb(fade, 0, 255),
+                    _ => boot_rgb(255, 0, 255 - fade),
+                };
+                let screen_x = rainbow_x + x;
+                for y in bottom_y..(bottom_y + bottom_h).min(height) {
+                    pixels[y * width + screen_x] = color;
+                }
+            }
+        }
+
         self.push()
     }
 }
