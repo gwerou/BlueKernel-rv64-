@@ -837,11 +837,13 @@ const O_CREAT: usize = 512;
 
 #[repr(C)]
 struct MqAttr {
-    mq_flags: isize,
-    mq_maxmsg: isize,
-    mq_msgsize: isize,
-    mq_curmsgs: isize,
-    pad: [isize; 4],
+    // BlueOS libc uses a 32-bit `long` even on rv64, so the kernel's
+    // `mq_attr` mirrors POSIX with 4-byte fields (32 bytes total).
+    mq_flags: i32,
+    mq_maxmsg: i32,
+    mq_msgsize: i32,
+    mq_curmsgs: i32,
+    pad: [i32; 4],
 }
 
 fn test_mqueue_staging() {

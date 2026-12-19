@@ -16,7 +16,7 @@ use blueos_test_macro::test;
 use core::{ffi::CStr, ptr};
 use libc::{c_char, O_CREAT, O_RDWR};
 use librs::{
-    mqueue::{mq_close, mq_open, mq_receive, mq_send, mq_unlink},
+    mqueue::{mq_attr, mq_close, mq_open, mq_receive, mq_send, mq_unlink},
     time::{clock_getres, CLOCK_MONOTONIC},
 };
 
@@ -61,12 +61,19 @@ fn test_clock_getres() {
 #[test]
 fn test_mqueue_roundtrip() {
     let name = b"/librs_integration_mq\0";
+    let attr = mq_attr {
+        mq_flags: 0,
+        mq_maxmsg: 4,
+        mq_msgsize: 32,
+        mq_curmsgs: 0,
+        pad: [0; 4],
+    };
     let mq = unsafe {
         mq_open(
             name.as_ptr() as *const c_char,
             O_CREAT | O_RDWR,
             0o600,
-            ptr::null(),
+            &attr,
         )
     };
     assert!(mq >= 0);
