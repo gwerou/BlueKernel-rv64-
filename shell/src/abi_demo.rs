@@ -96,9 +96,34 @@ fn exit(code: usize) -> ! {
     loop {}
 }
 
+fn write_hex(mut value: usize) {
+    let mut buf = [0u8; 18];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    for i in (2..18).rev() {
+        let digit = (value & 0xf) as u8;
+        buf[i] = if digit < 10 {
+            b'0' + digit
+        } else {
+            b'a' + digit - 10
+        };
+        value >>= 4;
+    }
+    write_all(1, &buf);
+}
+
 fn fail(msg: &[u8]) -> ! {
     write_all(1, b"abi-demo: FAIL ");
     write_all(1, msg);
+    write_all(1, b"\n");
+    exit(1)
+}
+
+fn fail_code(msg: &[u8], code: isize) -> ! {
+    write_all(1, b"abi-demo: FAIL ");
+    write_all(1, msg);
+    write_all(1, b" code=");
+    write_hex(code as usize);
     write_all(1, b"\n");
     exit(1)
 }
@@ -840,11 +865,11 @@ fn test_mqueue_staging() {
         ) as isize
     };
     if mq < 0 {
-        fail(b"mq open");
+        fail_code(b"mq open", mq);
     }
     let mq = mq as usize;
     let msg = b"hello";
-    if unsafe {
+    let sent = unsafe {
         raw_syscall6(
             NR::MqTimedSend as usize,
             mq,
@@ -854,9 +879,9 @@ fn test_mqueue_staging() {
             0,
             0,
         ) as isize
-    } != 0
-    {
-        fail(b"mq send");
+    };
+    if sent != 0 {
+        fail_code(b"mq send", sent);
     }
     let mut buf = [0u8; 5];
     let mut prio: u32 = 0;
@@ -872,7 +897,7 @@ fn test_mqueue_staging() {
         ) as isize
     };
     if got != 5 || &buf != msg {
-        fail(b"mq receive");
+        fail_code(b"mq receive", got);
     }
     let mut old = MqAttr {
         mq_flags: 0,
@@ -881,18 +906,16 @@ fn test_mqueue_staging() {
         mq_curmsgs: 0,
         pad: [0; 4],
     };
-    if unsafe {
+    let attr_ret = unsafe {
         raw_syscall(
             NR::MqGetSetAttr as usize,
             mq,
             0,
             &mut old as *mut MqAttr as usize,
         ) as isize
-    } != 0
-        || old.mq_maxmsg != 4
-        || old.mq_msgsize != 32
-    {
-        fail(b"mq getattr");
+    };
+    if attr_ret != 0 || old.mq_maxmsg != 4 || old.mq_msgsize != 32 {
+        fail_code(b"mq getattr", attr_ret);
     }
     if unsafe { raw_syscall(NR::MqClose as usize, mq, 0, 0) as isize } != 0 {
         fail(b"mq close");
