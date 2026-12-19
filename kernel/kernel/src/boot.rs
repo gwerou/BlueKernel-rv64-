@@ -174,6 +174,14 @@ fn report_boot_dtb() {
                     desc.dram.len(),
                     desc.mmio.len()
                 );
+                if let Some(dram) = desc.dram.first() {
+                    crate::kearly_println!(
+                        "[board] dram: {:#x}..{:#x} ({} MiB)",
+                        dram.start,
+                        dram.end,
+                        dram.len() >> 20
+                    );
+                }
             }
         }
     }
@@ -655,6 +663,38 @@ pub(crate) fn init_frames(regions: &[crate::mm::memory_bank::MemoryRegion]) {
     }
 }
 
+/// Physical DRAM window that backs the buddy heap.
+///
+/// Prefer the memory range the firmware described in the DTB, so a `virt`
+/// machine started with an explicit `-m` gets the whole RAM size rather than
+/// the board's 128 MiB fallback. Keep the compile-time range for entry paths
+/// without a usable device tree.
+#[cfg(allocator_buddy)]
+fn boot_dram_range() -> (usize, usize) {
+    const PAGE_SIZE: usize = 4096;
+
+    let fallback_start = crate::boards::PHYS_DRAM_BASE as usize;
+    let fallback_end = fallback_start
+        .checked_add(crate::boards::PHYS_DRAM_SIZE as usize)
+        .expect("physical DRAM range overflows");
+    let range = crate::boards::fdt_source::get()
+        .and_then(|desc| desc.dram_range_of(fallback_start))
+        .unwrap_or(crate::boards::board_desc::MemRange::new(
+            fallback_start,
+            fallback_end,
+        ));
+    // Buddy requires page-aligned bounds. Firmware normally rounds memory to
+    // pages already, but a non-page-multiple `-m` must not reject all of RAM.
+    let end = range.end & !(PAGE_SIZE - 1);
+    assert!(
+        end > range.start,
+        "DTB DRAM window {:#x}..{:#x} has no complete page",
+        range.start,
+        range.end
+    );
+    (range.start, end)
+}
+
 // RV64 under paging still initializes the buddy-backed heap here: the M-mode
 // kernel is never translated, so there is no page_heap to publish. The board's
 // staged init calls this directly instead of the generic boot path.
@@ -669,12 +709,10 @@ pub(crate) fn init_heap() {
     // derives the heap window from that same range. Other builds use the
     // linker-provided heap window.
     #[cfg(allocator_buddy)]
-    allocator::init_heap(
-        crate::boards::PHYS_DRAM_BASE as *mut u8,
-        crate::boards::PHYS_DRAM_BASE
-            .checked_add(crate::boards::PHYS_DRAM_SIZE)
-            .expect("physical DRAM range overflows") as *mut u8,
-    );
+    {
+        let (dram_start, dram_end) = boot_dram_range();
+        allocator::init_heap(dram_start as *mut u8, dram_end as *mut u8);
+    }
     #[cfg(not(allocator_buddy))]
     allocator::init_heap(addr_of_mut!(__heap_start), addr_of_mut!(__heap_end));
     INIT_HEAP_DONE.store(true, Ordering::Release);

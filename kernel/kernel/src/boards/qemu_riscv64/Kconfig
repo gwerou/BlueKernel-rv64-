@@ -28,3 +28,9 @@ config SOC_QEMU_VIRT_RISCV64
     select HAS_MIE
     select HAS_MTIME
     select HAS_PLIC
+
+# QEMU `-m` can provide well over 1 GiB. The default order 11 caps a single
+# contiguous buddy allocation at 8 MiB, which is too small for the slab page
+# metadata at larger RAM sizes; match the other buddy-backed board.
+config BUDDY_MAX_ORDER
+    default 14
