@@ -290,6 +290,9 @@ impl core::fmt::Debug for SignalContext {
 
 #[derive(Debug)]
 pub struct Thread {
+    // Small, monotonically allocated id exposed to user space (never a
+    // kernel pointer). Internal kernel handles still use `Thread::id`.
+    tid: usize,
     global: GlobalQueueListHead,
     sched_node: IlistHead<Thread, OffsetOfSchedNode>,
     // Cleanup function will be invoked when retiring.
@@ -398,6 +401,8 @@ extern "C" fn run_closure(raw: *mut Box<dyn FnOnce()>) {
     unsafe { Box::from_raw(raw)() };
     scheduler::retire_me();
 }
+
+static NEXT_TID: AtomicUsize = AtomicUsize::new(1);
 
 impl Thread {
     const SIGNAL_PENDING: Uint = 1 << (Uint::BITS - 1);
@@ -666,6 +671,7 @@ impl Thread {
 
     const fn new(kind: ThreadKind) -> Self {
         Self {
+            tid: 0,
             cleanup: None,
             stack: Stack::new(),
             state: AtomicUint::new(IDLE),
@@ -703,6 +709,12 @@ impl Thread {
     #[inline]
     pub fn id(me: &Self) -> usize {
         me as *const Self as usize
+    }
+
+    /// Small positive id exposed to user space via GetTid / CreateThread.
+    #[inline]
+    pub fn tid(&self) -> usize {
+        self.tid
     }
 
     #[inline]
@@ -879,6 +891,13 @@ impl Thread {
 
     pub(crate) fn init(&mut self, stack: Stack, entry: Entry) -> &mut Self {
         unsafe { self.set_state(IDLE) };
+        if self.tid == 0 {
+            let mut tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+            if tid == 0 {
+                tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+            }
+            self.tid = tid;
+        }
         self.stack = stack;
         let region = self.initial_context_region();
         self.acquired_mutexes.irqsave_write().init();

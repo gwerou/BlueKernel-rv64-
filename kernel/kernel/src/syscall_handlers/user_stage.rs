@@ -353,6 +353,7 @@ fn create_thread_user(root: usize, spawn_args_ptr: usize) -> c_long {
     let mut t =
         crate::thread::Builder::user_start(trampoline, descriptor_va, descriptor_va).build();
     let handle = crate::thread::Thread::id(&t);
+    let tid = t.tid();
     {
         let mut w = t.lock();
         if let Some(start) = exit_stack {
@@ -363,7 +364,7 @@ fn create_thread_user(root: usize, spawn_args_ptr: usize) -> c_long {
     descriptor[..size_of::<SpawnArgs>()].copy_from_slice(&raw);
     descriptor
         [offset_of!(UserThreadStart, tid)..offset_of!(UserThreadStart, tid) + size_of::<usize>()]
-        .copy_from_slice(&handle.to_ne_bytes());
+        .copy_from_slice(&tid.to_ne_bytes());
     if let Err(e) = user_access::copy_to_user(root, descriptor_va, &descriptor) {
         crate::thread::GlobalQueueVisitor::remove(&mut t);
         if let Some(start) = exit_stack {
@@ -445,7 +446,7 @@ fn create_thread_user(root: usize, spawn_args_ptr: usize) -> c_long {
         // the failure. This path is unexpected; report EAGAIN.
         return -(libc::EAGAIN as c_long);
     }
-    handle as c_long
+    tid as c_long
 }
 
 /// Root table of the calling thread's process. `None` means the caller is not

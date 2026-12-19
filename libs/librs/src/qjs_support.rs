@@ -25,12 +25,9 @@
 // The stubs let quickjs-libc.c link unconditionally; the live check/eval path
 // never calls them.
 
-use blueos_header::{
-    syscalls::NR::{
-        Chdir, ClockGetTime, ClockNanoSleep, Fcntl, GetDents, Getcwd, Ioctl, Link, Mkdir, Poll,
-        Rmdir, SchedYield, Stat, Unlink,
-    },
-    PollFd,
+use blueos_header::syscalls::NR::{
+    Chdir, ClockGetTime, ClockNanoSleep, Fcntl, GetDents, Getcwd, Ioctl, Link, Mkdir, Rmdir,
+    SchedYield, Stat, Unlink,
 };
 use blueos_scal::bk_syscall;
 use libc::{
@@ -246,32 +243,14 @@ pub unsafe extern "C" fn tcsetattr(fd: c_int, _action: c_int, termios_p: *const 
 }
 
 // newlib struct pollfd { int fd; short events; short revents; } has the same
-// 8-byte layout as blueos_header::PollFd. Route to the kernel's Poll syscall,
-// which reports real device readiness (evdev `/dev/inputN` included) and
-// blocks until an event arrives or the timeout expires.
+// 8-byte layout as blueos_header::PollFd. Route to the kernel's Poll syscall
+// through the shared marshaller in poll.rs.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn poll(fds: *mut c_void, nfds: nfds_t, timeout: c_int) -> c_int {
-    const MAX_NFDS: usize = 64;
-    if fds.is_null() || nfds as usize > MAX_NFDS {
-        return fail(libc::EINVAL);
+    match unsafe { crate::poll::poll_raw(fds, nfds, timeout) } {
+        Ok(n) => n,
+        Err(errno) => fail(errno),
     }
-    let count = nfds as usize;
-    let mut staged = [PollFd::default(); MAX_NFDS];
-    for (i, slot) in staged[..count].iter_mut().enumerate() {
-        let base = (fds as *const u8).add(i * core::mem::size_of::<PollFd>());
-        slot.fd = core::ptr::read_unaligned(base as *const c_int);
-        slot.events = core::ptr::read_unaligned(base.add(4) as *const i16);
-        slot.revents = 0;
-    }
-    let ret = bk_syscall!(Poll, staged.as_mut_ptr(), count, timeout) as c_int;
-    if ret < 0 {
-        return fail(-ret);
-    }
-    for (i, slot) in staged[..count].iter().enumerate() {
-        let base = (fds as *mut u8).add(i * core::mem::size_of::<PollFd>());
-        core::ptr::write_unaligned(base.add(6) as *mut i16, slot.revents);
-    }
-    ret
 }
 
 #[unsafe(no_mangle)]

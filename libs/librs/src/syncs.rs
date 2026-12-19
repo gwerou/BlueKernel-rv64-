@@ -813,15 +813,13 @@ pub extern "C" fn pthread_create(
         trampoline: Some(user_thread_trampoline),
     };
     let raw_tid = bk_syscall!(CreateThread, &mut spawn_args as *mut SpawnArgs) as isize;
-    if raw_tid <= 0 {
+    if raw_tid < 0 {
         unsafe { system_dealloc(storage_start, layout) };
-        let err = if raw_tid == 0 {
-            libc::EAGAIN
-        } else {
-            (-raw_tid) as c_int
-        };
-        crate::errno::ERRNO.set(err);
-        return -1;
+        return (-raw_tid) as c_int;
+    }
+    if raw_tid == 0 {
+        unsafe { system_dealloc(storage_start, layout) };
+        return libc::EAGAIN;
     }
     let tid = raw_tid as pthread_t;
     unsafe { thread.write_volatile(tid) };

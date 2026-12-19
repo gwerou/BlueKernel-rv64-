@@ -220,7 +220,7 @@ pub(crate) fn sigqueueinfo(tid: c_int, sig: c_int, info: *const siginfo_t) -> c_
     raw[16..20].copy_from_slice(&(proc.pid().0 as c_int).to_ne_bytes());
     raw[20..24].copy_from_slice(&0i32.to_ne_bytes());
     let my_pid = proc.pid().0 as c_int;
-    let cur_tid = crate::thread::Thread::id(crate::scheduler::current_thread_ref()) as c_int;
+    let cur_tid = crate::scheduler::current_thread_ref().tid() as c_int;
     if tid == my_pid || tid == cur_tid || tid == 0 {
         process::queue_pending_signal_with_info(&proc, sig, raw);
         return 0;
