@@ -22,15 +22,49 @@
 // surface (stat/chdir/poll/termios/ENOSYS stubs/nanosleep/...) lives in
 // qjs_support.rs, which builds on the underscore stubs defined here.
 
+use crate::syncs::__getreent;
 use blueos_header::syscalls::NR::{
-    ClockGetTime, Close, FStat, Lseek, Open, Read, SchedYield, Write,
+    ClockGetTime, Close, FStat, GetPid, Lseek, Open, Read, SchedYield, Write,
 };
 use blueos_scal::bk_syscall;
 use core::slice;
 use libc::{c_int, c_void, clockid_t, off_t, size_t, ssize_t};
 
-pub const CLOCK_REALTIME: clockid_t = 0;
-pub const CLOCK_MONOTONIC: clockid_t = 1;
+// Kernel clock IDs (newlib/libc user-visible IDs differ; see qjs_support.rs).
+pub(crate) const KERNEL_CLOCK_REALTIME: clockid_t = 0;
+pub(crate) const KERNEL_CLOCK_MONOTONIC: clockid_t = 1;
+
+// Kernel syscalls return -errno in [-4095, -1]; newlib's C ABI expects -1
+// with the current thread's _reent._errno set. Keep the translation here so
+// every newlib adapter entry point follows the same contract.
+const ERRNO_MAX: isize = 4095;
+
+#[inline]
+pub(crate) unsafe fn fail(errno: c_int) -> c_int {
+    let reent = unsafe { __getreent() };
+    if !reent.is_null() {
+        unsafe { (*reent)._errno = errno };
+    }
+    -1
+}
+
+#[inline]
+pub(crate) unsafe fn syscall_c_int(ret: isize) -> c_int {
+    if ret < 0 && ret >= -ERRNO_MAX {
+        unsafe { fail((-ret) as c_int) }
+    } else {
+        ret as c_int
+    }
+}
+
+#[inline]
+pub(crate) unsafe fn syscall_ret(ret: isize) -> isize {
+    if ret < 0 && ret >= -ERRNO_MAX {
+        unsafe { fail((-ret) as c_int) as isize }
+    } else {
+        ret
+    }
+}
 
 // _malloc_r/_calloc_r/_realloc_r are routed to the BlueOS allocator.
 // Alignment contract: malloc must return storage aligned to at least
@@ -42,7 +76,7 @@ pub const CLOCK_MONOTONIC: clockid_t = 1;
 // so allocate 8-aligned and assert it.
 #[inline]
 unsafe fn sys_alloc(size: size_t) -> *mut c_void {
-    let p = blueos::allocator::malloc_align(size, 8);
+    let p = unsafe { blueos::allocator::malloc_align(size, 8) };
     debug_assert!(p.is_null() || (p as usize) % 8 == 0);
     p as *mut c_void
 }
@@ -50,7 +84,7 @@ unsafe fn sys_alloc(size: size_t) -> *mut c_void {
 #[linkage = "weak"]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _free_r(_reent: *mut c_void, ptr: *mut c_void) {
-    blueos::allocator::free(ptr as *mut u8);
+    unsafe { blueos::allocator::free(ptr as *mut u8) };
 }
 
 #[linkage = "weak"]
@@ -66,7 +100,7 @@ pub unsafe extern "C" fn _calloc_r(
     nmemb: size_t,
     size: size_t,
 ) -> *mut c_void {
-    let p = blueos::allocator::calloc(nmemb, size);
+    let p = unsafe { blueos::allocator::calloc(nmemb, size) };
     debug_assert!(p.is_null() || (p as usize) % 8 == 0);
     p as *mut c_void
 }
@@ -78,7 +112,7 @@ pub unsafe extern "C" fn _realloc_r(
     ptr: *mut c_void,
     size: size_t,
 ) -> *mut c_void {
-    let p = blueos::allocator::realloc(ptr as *mut u8, size);
+    let p = unsafe { blueos::allocator::realloc(ptr as *mut u8, size) };
     debug_assert!(p.is_null() || (p as usize) % 8 == 0);
     p as *mut c_void
 }
@@ -95,40 +129,55 @@ pub unsafe extern "C" fn malloc_usable_size(_ptr: *mut c_void) -> size_t {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _read(fd: c_int, buf: *mut c_void, len: size_t) -> ssize_t {
-    if buf.is_null() {
-        return -1;
+    if len == 0 {
+        return 0;
     }
-    let buf = slice::from_raw_parts_mut(buf as *mut u8, len);
-    bk_syscall!(Read, fd, buf.as_mut_ptr() as *mut c_void, buf.len()) as ssize_t
+    if buf.is_null() {
+        return unsafe { fail(libc::EFAULT) } as ssize_t;
+    }
+    let buf = unsafe { slice::from_raw_parts_mut(buf as *mut u8, len) };
+    let ret = bk_syscall!(Read, fd, buf.as_mut_ptr() as *mut c_void, buf.len()) as isize;
+    (unsafe { syscall_ret(ret) }) as ssize_t
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _write(fd: c_int, buf: *const c_void, len: size_t) -> ssize_t {
-    if buf.is_null() {
-        return -1;
+    if len == 0 {
+        return 0;
     }
-    let buf = slice::from_raw_parts(buf as *const u8, len);
-    bk_syscall!(Write, fd, buf.as_ptr(), buf.len()) as ssize_t
+    if buf.is_null() {
+        return unsafe { fail(libc::EFAULT) } as ssize_t;
+    }
+    let buf = unsafe { slice::from_raw_parts(buf as *const u8, len) };
+    let ret = bk_syscall!(Write, fd, buf.as_ptr(), buf.len()) as isize;
+    (unsafe { syscall_ret(ret) }) as ssize_t
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _open(path: *const u8, flags: c_int, mode: c_int) -> c_int {
-    bk_syscall!(Open, path as *const i8, flags, mode.try_into().unwrap_or(0)) as c_int
+    let ret = bk_syscall!(Open, path as *const i8, flags, mode.try_into().unwrap_or(0)) as isize;
+    unsafe { syscall_c_int(ret) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _close(fd: c_int) -> c_int {
-    bk_syscall!(Close, fd) as c_int
+    let ret = bk_syscall!(Close, fd) as isize;
+    unsafe { syscall_c_int(ret) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t {
-    bk_syscall!(Lseek, fd, offset as usize, whence) as off_t
+    let ret = bk_syscall!(Lseek, fd, offset as usize, whence) as isize;
+    (unsafe { syscall_ret(ret) }) as off_t
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _fstat(fd: c_int, st: *mut c_void) -> c_int {
-    bk_syscall!(FStat, fd, st as *mut i8) as c_int
+    if st.is_null() {
+        return unsafe { fail(libc::EFAULT) };
+    }
+    let ret = bk_syscall!(FStat, fd, st as *mut i8) as isize;
+    unsafe { syscall_c_int(ret) }
 }
 
 #[unsafe(no_mangle)]
@@ -138,27 +187,36 @@ pub unsafe extern "C" fn _isatty(fd: c_int) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _kill(_pid: c_int, _sig: c_int) -> c_int {
-    -1
+    unsafe { fail(libc::ENOSYS) }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _getpid() -> c_int {
-    // no processes
-    0
+    let ret = bk_syscall!(GetPid) as isize;
+    unsafe { syscall_c_int(ret) }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gettimeofday(tp: *mut libc::timeval, tzp: *mut c_void) -> c_int {
-    if !tp.is_null() {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        bk_syscall!(ClockGetTime, CLOCK_REALTIME, &mut ts as *mut libc::timespec);
-        unsafe {
-            (*tp).tv_sec = ts.tv_sec + 0 as libc::time_t;
-            (*tp).tv_usec = ts.tv_nsec / 1000;
-        }
+pub extern "C" fn gettimeofday(tp: *mut libc::timeval, _tzp: *mut c_void) -> c_int {
+    if tp.is_null() {
+        return 0;
+    }
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let ret = bk_syscall!(
+        ClockGetTime,
+        KERNEL_CLOCK_REALTIME,
+        &mut ts as *mut libc::timespec
+    );
+    let ret = ret as isize;
+    if ret < 0 && ret >= -ERRNO_MAX {
+        return unsafe { fail((-ret) as c_int) };
+    }
+    unsafe {
+        (*tp).tv_sec = ts.tv_sec;
+        (*tp).tv_usec = ts.tv_nsec / 1000;
     }
     0
 }
@@ -170,5 +228,6 @@ pub extern "C" fn _gettimeofday(tp: *mut libc::timeval, tzp: *mut c_void) -> c_i
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sched_yield() -> c_int {
-    bk_syscall!(SchedYield) as c_int
+    let ret = bk_syscall!(SchedYield) as isize;
+    unsafe { syscall_c_int(ret) }
 }

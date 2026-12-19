@@ -101,6 +101,7 @@ pub unsafe extern "C" fn stat(file: *const c_char, buf: *mut c_char) -> c_int {
 
     let fd = Sys::open(file, O_PATH, 0);
     if fd < 0 {
+        ERRNO.set(-fd);
         return -1;
     }
 
@@ -117,6 +118,7 @@ pub unsafe extern "C" fn lstat(path: *const c_char, buf: *mut c_char) -> c_int {
 
     let fd = Sys::open(path, O_PATH | O_NOFOLLOW, 0);
     if fd < 0 {
+        ERRNO.set(-fd);
         return -1;
     }
 
@@ -170,7 +172,13 @@ pub unsafe extern "C" fn readlink(
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/lseek.html>.
 #[unsafe(no_mangle)]
 pub extern "C" fn lseek(fildes: c_int, offset: off_t, whence: c_int) -> off_t {
-    Sys::lseek(fildes, offset, whence)
+    let ret = Sys::lseek(fildes, offset, whence);
+    if ret < 0 {
+        ERRNO.set((-ret) as c_int);
+        -1
+    } else {
+        ret
+    }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/rename.html>.
@@ -266,18 +274,28 @@ pub extern "C" fn getgid() -> gid_t {
     0
 }
 
-/// NOTE: blueos only has process 0
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/getpid.html>.
 #[unsafe(no_mangle)]
 pub extern "C" fn getpid() -> pid_t {
-    0
+    match Sys::getpid() {
+        Ok(pid) => pid,
+        Err(Errno(errno)) => {
+            ERRNO.set(errno);
+            -1
+        }
+    }
 }
 
-/// NOTE: blueos only has process 0
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/getppid.html>.
 #[unsafe(no_mangle)]
 pub extern "C" fn getppid() -> pid_t {
-    0
+    match Sys::getppid() {
+        Ok(pid) => pid,
+        Err(Errno(errno)) => {
+            ERRNO.set(errno);
+            -1
+        }
+    }
 }
 
 /// NOTE: blueos only has user 0
