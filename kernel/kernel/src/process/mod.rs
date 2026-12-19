@@ -59,6 +59,37 @@ pub(crate) struct SignalAction {
     pub sa_restorer: usize,
 }
 
+/// Canonical kernel sentinels for the two special user handlers.  The user
+/// ABI uses `SIG_DFL = 0` / `SIG_IGN = 1` (matching Linux and the Rust `libc`
+/// crate); `sigaction` normalises the user value into [`SIG_IGN_HANDLER`] at
+/// the syscall boundary and translates it back on read-out.
+pub(crate) const SIG_DFL_HANDLER: usize = 0;
+pub(crate) const SIG_IGN_HANDLER: usize = usize::MAX;
+/// User-visible `SIG_IGN` value shared with libc.
+pub(crate) const USER_SIG_IGN: usize = 1;
+
+/// Translate a user-supplied handler value into the kernel's canonical
+/// representation: both `1` (`SIG_IGN`) and the legacy internal sentinel
+/// `usize::MAX` become [`SIG_IGN_HANDLER`]; everything else is a real address.
+#[inline]
+pub(crate) fn normalize_signal_handler(handler: usize) -> usize {
+    if handler == USER_SIG_IGN || handler == SIG_IGN_HANDLER {
+        SIG_IGN_HANDLER
+    } else {
+        handler
+    }
+}
+
+/// Translate a stored handler back into the user-visible `sigaction` value.
+#[inline]
+pub(crate) fn reported_signal_handler(handler: usize) -> usize {
+    if handler == SIG_IGN_HANDLER || handler == USER_SIG_IGN {
+        USER_SIG_IGN
+    } else {
+        handler
+    }
+}
+
 // Rust gives it a non-exhaustive non-C-layout by default — `#[repr(C)]` makes
 // the slot predictable so we can drop the whole table into a zero-init.
 #[repr(C)]
@@ -76,6 +107,9 @@ pub(crate) struct SignalState {
     pub altstack_sp: usize,
     pub altstack_size: usize,
     pub altstack_flags: i32,
+    /// True while the process is executing a signal handler on the alternate
+    /// stack (reported as `SS_ONSTACK` by `sigaltstack`).
+    pub altstack_onstack: bool,
     /// Mask to restore when the handler injected for a `sigsuspend` returns.
     /// `deferred_restore_valid` tells whether it is armed.
     pub deferred_restore_mask: u64,
@@ -104,6 +138,7 @@ impl SignalState {
             altstack_sp: 0,
             altstack_size: 0,
             altstack_flags: 2,
+            altstack_onstack: false,
             deferred_restore_mask: 0,
             deferred_restore_valid: false,
         }
@@ -118,9 +153,11 @@ impl SignalState {
 /// frame and when it returns (directly, or through `sigreturn`), `rt_sigreturn`
 /// copies the snapshot back into the live trap frame.
 ///
-/// On rv64 this is `Context` (272 B) + `signo:i32` (4 B) + 4 B padding +
-/// `saved_mask:u64` (8 B) = 288 B, 16-byte aligned — we hand it directly to
-/// the user side.
+/// On rv64 this is `Context` (272 B) + `signo:i32` (4 B) +
+/// `saved_onstack:i32` (4 B) + `saved_mask:u64` (8 B) = 288 B, 16-byte
+/// aligned — we hand it directly to the user side.  `saved_onstack` occupies
+/// the padding slot that used to sit between `signo` and `saved_mask`, so the
+/// frame size and alignment are unchanged.
 #[repr(C)]
 pub(crate) struct SignalFrame {
     /// Saved trap-time context.  `sigreturn` restores from this.
@@ -128,6 +165,9 @@ pub(crate) struct SignalFrame {
     /// Signal number.  Doubles as the syscall-style checksum so we can tell
     /// whether the frame was built by us or by a foreign implementation.
     pub signo: i32,
+    /// Whether `altstack_onstack` was set before this handler was entered;
+    /// restored by `rt_sigreturn` so `SS_ONSTACK` goes back to its old value.
+    pub saved_onstack: i32,
     /// Signal mask in force before this handler was entered; restored by
     /// `rt_sigreturn`.
     pub saved_mask: u64,
@@ -169,7 +209,7 @@ pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
 
     // --- 1. Peek at signal state and pick a candidate.  Drop the lock before
     // doing anything that touches the user's stack or scheduler state. ---
-    let (signo, action, mask_before, saved_mask, alt_sp, alt_size, alt_flags) = {
+    let (signo, action, mask_before, saved_mask, alt_sp, alt_size, alt_flags, saved_onstack) = {
         let mut sig = proc.signal().irqsave_lock();
         let pending = sig.sigpending & !sig.sigmask;
         if pending == 0 {
@@ -188,7 +228,10 @@ pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
         let bit = signal_bit(signo);
         sig.sigpending &= !bit; // consume — we're acting on it now
         let action = sig.sigaction[signo as usize]; // Copy
-        if action.sa_handler == 0 || action.sa_handler == usize::MAX {
+        if action.sa_handler == SIG_DFL_HANDLER
+            || action.sa_handler == SIG_IGN_HANDLER
+            || action.sa_handler == USER_SIG_IGN
+        {
             // SIG_DFL or SIG_IGN: no handler to jump to. If this delivery was
             // for a `sigsuspend`, put the caller's real mask back now.
             if sig.deferred_restore_valid {
@@ -214,6 +257,7 @@ pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
             sig.altstack_sp,
             sig.altstack_size,
             sig.altstack_flags,
+            i32::from(sig.altstack_onstack),
         )
     };
 
@@ -222,6 +266,9 @@ pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
     let user_sp = ctx.mscratch;
     let alt_usable = alt_size != 0 && alt_flags == 0 && alt_sp != 0;
     let on_alt = alt_usable && user_sp >= alt_sp && user_sp < alt_sp.saturating_add(alt_size);
+    // Once `alt_usable`, the handler runs either on the alternate stack we
+    // are about to switch to or on the one we are already using.
+    let new_onstack = alt_usable;
     let stack_top = if alt_usable && !on_alt {
         let top = alt_sp.saturating_add(alt_size) & !15usize;
         if top < SignalFrame::SIZE {
@@ -261,12 +308,21 @@ pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
         frame_addr + core::mem::offset_of!(SignalFrame, signo),
         &signo.to_ne_bytes(),
     );
+    let onstack_written = crate::mm::user_access::copy_to_user(
+        root,
+        frame_addr + core::mem::offset_of!(SignalFrame, saved_onstack),
+        &saved_onstack.to_ne_bytes(),
+    );
     let mask_written = crate::mm::user_access::copy_to_user(
         root,
         frame_addr + core::mem::offset_of!(SignalFrame, saved_mask),
         &saved_mask.to_ne_bytes(),
     );
-    if written.is_err() || signo_written.is_err() || mask_written.is_err() {
+    if written.is_err()
+        || signo_written.is_err()
+        || onstack_written.is_err()
+        || mask_written.is_err()
+    {
         // The user stack will not take the frame. Leave `ctx` alone so the
         // fault that asked for the signal remains the reported cause.
         return false;
@@ -285,6 +341,7 @@ pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
     {
         let mut sig = proc.signal().irqsave_lock();
         sig.sigmask = mask_before | signal_bit(signo) | action.sa_mask;
+        sig.altstack_onstack = new_onstack;
     }
 
     crate::kearly_println!(
@@ -323,10 +380,12 @@ pub(crate) fn restore_signal_frame(ctx: &mut crate::arch::riscv::Context) -> Res
         return Err(libc::EINVAL);
     }
     let saved_mask = frame.saved_mask;
+    let saved_onstack = frame.saved_onstack;
     let saved_ctx = frame.ctx;
     *ctx = saved_ctx;
     let mut sig = proc.signal().irqsave_lock();
     sig.sigmask = saved_mask;
+    sig.altstack_onstack = saved_onstack != 0;
     Ok(())
 }
 

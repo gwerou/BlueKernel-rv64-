@@ -30,11 +30,14 @@ use core::{
 const MONOTONIC: usize = 1;
 const SIG_BLOCK: usize = 0;
 const SIG_SETMASK: usize = 2;
+const SS_ONSTACK: i32 = 1;
 const SS_DISABLE: i32 = 2;
+const SIG_IGN: usize = 1;
 const SIGUSR1: i32 = 10;
 const SIGUSR2: i32 = 12;
 const SIGALRM: i32 = 14;
 
+const EPERM: isize = 1;
 const EINTR: isize = 4;
 const EAGAIN: isize = 11;
 
@@ -148,7 +151,10 @@ struct SigInfo {
     signo: i32,
     err: i32,
     code: i32,
-    _rest: [u8; 116],
+    _pad0: i32,
+    pid: i32,
+    uid: i32,
+    _rest: [u8; 104],
 }
 
 #[repr(align(16))]
@@ -159,6 +165,8 @@ static USR1_HITS: AtomicUsize = AtomicUsize::new(0);
 static USR2_HITS: AtomicUsize = AtomicUsize::new(0);
 static ALRM_HITS: AtomicUsize = AtomicUsize::new(0);
 static ALT_SP: AtomicUsize = AtomicUsize::new(0);
+static ALT_ONSTACK: AtomicUsize = AtomicUsize::new(0);
+static ALT_SET_RET: AtomicUsize = AtomicUsize::new(0);
 
 extern "C" fn usr1_handler(sig: i32) {
     if sig == SIGUSR1 {
@@ -171,6 +179,38 @@ extern "C" fn usr2_handler(sig: i32) {
         let sp: usize;
         unsafe { asm!("mv {}, sp", out(reg) sp) };
         ALT_SP.store(sp, Ordering::SeqCst);
+        let mut cur = SigAltStack {
+            sp: 0,
+            flags: 0,
+            _pad: 0,
+            size: 0,
+        };
+        let q = unsafe {
+            raw_syscall(
+                NR::SigAltStack as usize,
+                0,
+                &mut cur as *mut SigAltStack as usize,
+                0,
+            )
+        } as isize;
+        if q == 0 && cur.flags & SS_ONSTACK != 0 {
+            ALT_ONSTACK.store(1, Ordering::SeqCst);
+        }
+        let disable = SigAltStack {
+            sp: 0,
+            flags: SS_DISABLE,
+            _pad: 0,
+            size: 0,
+        };
+        let r = unsafe {
+            raw_syscall(
+                NR::SigAltStack as usize,
+                &disable as *const SigAltStack as usize,
+                0,
+                0,
+            )
+        } as isize;
+        ALT_SET_RET.store(r as usize, Ordering::SeqCst);
         USR2_HITS.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -528,6 +568,40 @@ fn test_altstack_and_layout(pid: usize) {
     {
         fail(b"sigaction layout");
     }
+    let ign = SigAction {
+        handler: SIG_IGN,
+        flags: 0,
+        restorer: 0,
+        mask: 0,
+    };
+    let mut ign_old = SigAction {
+        handler: SIG_IGN,
+        flags: 0,
+        restorer: 0,
+        mask: 0,
+    };
+    let mut ign_cur = SigAction {
+        handler: 0,
+        flags: 0,
+        restorer: 0,
+        mask: 0,
+    };
+    if sigaction_install(SIGUSR1, &ign, Some(&mut ign_old)) != 0
+        || ign_old.handler != 0
+        || sigaction_install(SIGUSR1, &ign, Some(&mut ign_cur)) != 0
+        || ign_cur.handler != SIG_IGN
+    {
+        fail(b"sig_ign roundtrip");
+    }
+    let dfl_usr1 = SigAction {
+        handler: 0,
+        flags: 0,
+        restorer: 0,
+        mask: 0,
+    };
+    if sigaction_install(SIGUSR1, &dfl_usr1, None) != 0 {
+        fail(b"restore sig_usr1");
+    }
     write_all(1, b"abi-demo: sigaction layout ok\n");
 
     if sigprocmask_how(SIG_SETMASK, Some(bit(SIGUSR2)), None) != 0 {
@@ -544,6 +618,11 @@ fn test_altstack_and_layout(pid: usize) {
     if ret != -EINTR || USR2_HITS.load(Ordering::SeqCst) != 1 || sp < base || sp >= base + 8192 {
         fail(b"altstack signal delivery");
     }
+    if ALT_ONSTACK.load(Ordering::SeqCst) != 1
+        || ALT_SET_RET.load(Ordering::SeqCst) as isize != -EPERM
+    {
+        fail(b"altstack onstack reporting");
+    }
     let mut after_mask: u64 = 0;
     if sigprocmask_how(SIG_BLOCK, None, Some(&mut after_mask)) != 0
         || after_mask & bit(SIGUSR2) == 0
@@ -555,6 +634,23 @@ fn test_altstack_and_layout(pid: usize) {
     }
     write_all(1, b"abi-demo: altstack signal ok\n");
 
+    let mut after_alt = SigAltStack {
+        sp: 0,
+        flags: SS_DISABLE,
+        _pad: 0,
+        size: 0,
+    };
+    let ret = unsafe {
+        raw_syscall(
+            NR::SigAltStack as usize,
+            0,
+            &mut after_alt as *mut SigAltStack as usize,
+            0,
+        )
+    } as isize;
+    if ret != 0 || after_alt.sp != base || after_alt.size != 8192 || after_alt.flags != 0 {
+        fail(b"altstack onstack cleared");
+    }
     let disable = SigAltStack {
         sp: 0,
         flags: SS_DISABLE,
@@ -594,12 +690,22 @@ fn test_sigtimedwait(pid: usize) {
     let mut info = SigInfo {
         signo: 0,
         err: 0,
-        code: 0,
-        _rest: [0; 116],
+        code: -1,
+        _pad0: -1,
+        pid: 0,
+        uid: -1,
+        _rest: [0xFF; 104],
     };
     let zero = TimeSpec { sec: 0, nsec: 0 };
     let ret = sigtimedwait(set_mask, Some(&mut info), Some(&zero));
-    if ret != SIGUSR1 as isize || info.signo != SIGUSR1 || sigpending() & set_mask != 0 {
+    if ret != SIGUSR1 as isize
+        || info.signo != SIGUSR1
+        || info.err != 0
+        || info.code != 0
+        || info.pid != pid as i32
+        || info.uid != 0
+        || sigpending() & set_mask != 0
+    {
         fail(b"sigtimedwait consume");
     }
     write_all(1, b"abi-demo: sigtimedwait ok\n");

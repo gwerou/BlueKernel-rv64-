@@ -29,8 +29,8 @@ pub use consts::*;
 
 type SigSet = u64;
 
-pub(crate) const SIG_DFL: usize = 0;
-pub(crate) const SIG_IGN: usize = 1;
+pub const SIG_DFL: usize = 0;
+pub const SIG_IGN: usize = 1;
 pub(crate) const SIG_ERR: isize = -1;
 pub(crate) const SIG_HOLD: isize = 2;
 

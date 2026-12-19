@@ -32,6 +32,7 @@ const SIG_BLOCK: c_int = 0;
 const SIG_UNBLOCK: c_int = 1;
 const SIG_SETMASK: c_int = 2;
 
+const SS_ONSTACK: c_int = 1;
 const SS_DISABLE: c_int = 2;
 
 const UNBLOCKABLE_MASK: u64 = (1u64 << (9 - 1)) | (1u64 << (19 - 1));
@@ -44,11 +45,15 @@ pub(crate) fn signalaction_for(signum: c_int, act: *const u64, oact: *mut u64) -
     let new_action: Option<SignalAction> = if !act.is_null() {
         // SAFETY: see `signalaction`.
         unsafe {
-            let handler = ptr::read_unaligned(act) as usize;
+            let raw_handler = ptr::read_unaligned(act) as usize;
+            let handler = process::normalize_signal_handler(raw_handler);
             let flags = ptr::read_unaligned(act.add(1)) as u32;
             let restorer = ptr::read_unaligned(act.add(2)) as usize;
             let mask = ptr::read_unaligned(act.add(3));
-            if (signum == 9 || signum == 19) && handler != 0 && handler != usize::MAX {
+            if (signum == 9 || signum == 19)
+                && handler != process::SIG_DFL_HANDLER
+                && handler != process::SIG_IGN_HANDLER
+            {
                 return -(EINVAL as c_int);
             }
             Some(SignalAction {
@@ -67,7 +72,10 @@ pub(crate) fn signalaction_for(signum: c_int, act: *const u64, oact: *mut u64) -
         // SAFETY: `oact` is valid for 4 u64 writes (user pointer on aarch64,
         // kernel staging buffer on rv64).
         unsafe {
-            ptr::write_unaligned(oact, old.sa_handler as u64);
+            ptr::write_unaligned(
+                oact,
+                process::reported_signal_handler(old.sa_handler) as u64,
+            );
             ptr::write_unaligned(oact.add(1), old.sa_flags as u64);
             ptr::write_unaligned(oact.add(2), old.sa_restorer as u64);
             ptr::write_unaligned(oact.add(3), old.sa_mask);
@@ -85,15 +93,27 @@ pub(crate) fn sigaltstack(ss: *const sigaltstack, old_ss: *mut sigaltstack) -> c
     };
     let mut sig = proc.signal().irqsave_lock();
     if !old_ss.is_null() {
+        let reported_flags = if sig.altstack_onstack {
+            SS_ONSTACK
+        } else if sig.altstack_flags & SS_DISABLE != 0 || sig.altstack_size == 0 {
+            SS_DISABLE
+        } else {
+            0
+        };
         let old = super::sigaltstack {
             ss_sp: sig.altstack_sp as *mut libc::c_void,
-            ss_flags: sig.altstack_flags,
+            ss_flags: reported_flags,
             ss_size: sig.altstack_size,
         };
         // SAFETY: pointer valid for one `sigaltstack` write.
         unsafe { ptr::write_unaligned(old_ss, old) };
     }
     if !ss.is_null() {
+        // POSIX: changing or disabling the alternate stack while a handler is
+        // running on it is not permitted (querying with `ss == NULL` is).
+        if sig.altstack_onstack {
+            return -(EPERM as c_int);
+        }
         // SAFETY: pointer valid for one `sigaltstack` read.
         let req = unsafe { ptr::read_unaligned(ss) };
         if req.ss_flags & !SS_DISABLE != 0 {
@@ -256,7 +276,8 @@ pub(crate) fn sigtimedwait(
                 sig.sigpending &= !signal_bit(signo);
                 drop(sig);
                 if !info.is_null() {
-                    write_siginfo(info, signo as c_int);
+                    let pid = proc.pid().0 as c_int;
+                    write_siginfo(info, signo as c_int, pid);
                 }
                 return signo as c_long;
             }
@@ -275,7 +296,7 @@ pub(crate) fn sigtimedwait(
     }
 }
 
-fn write_siginfo(info: *mut siginfo_t, signo: c_int) {
+fn write_siginfo(info: *mut siginfo_t, signo: c_int, pid: c_int) {
     // SAFETY: buffer is `size_of::<siginfo_t>()` bytes (user pointer on
     // aarch64, kernel staging buffer on rv64).
     unsafe {
@@ -284,7 +305,12 @@ fn write_siginfo(info: *mut siginfo_t, signo: c_int) {
         bytes.fill(0);
         let words = info.cast::<c_int>();
         ptr::write_unaligned(words, signo);
-        ptr::write_unaligned(words.add(1), 0);
-        ptr::write_unaligned(words.add(2), 0); // SI_USER
+        ptr::write_unaligned(words.add(1), 0); // si_errno
+        ptr::write_unaligned(words.add(2), 0); // si_code = SI_USER
+        ptr::write_unaligned(words.add(3), 0); // __pad0
+                                               // First member of the Linux `_sifields` union for SI_USER: si_pid and
+                                               // si_uid; the remaining bytes stay zero.
+        ptr::write_unaligned(words.add(4), pid);
+        ptr::write_unaligned(words.add(5), 0);
     }
 }
