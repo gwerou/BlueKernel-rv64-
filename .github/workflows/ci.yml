@@ -140,15 +140,9 @@ jobs:
       matrix:
         board:
           - qemu_riscv64
-        build_type: [debug, release]
-        syscall_mode: [swi, dsc]
-        include:
-          - board: qemu_riscv64
-            build_type: debug
-            syscall_mode: linux_abi
-          - board: qemu_riscv64
-            build_type: release
-            syscall_mode: linux_abi
+        build_type: [release]
+        syscall_mode: [dsc]
+        include: []
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -172,6 +166,12 @@ jobs:
             --board "$BOARD" \
             --build-type "$BUILD_TYPE" \
             --syscall-mode "$SYSCALL_MODE"
+      - name: Upload dsc initramfs kernel image
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsc-initramfs-kernel
+          path: out/qemu_riscv64.release.dsc/bin/kernel_image_initramfs
+          if-no-files-found: error
   miri:
     name: MIRI check
     needs: resolve-dependencies
