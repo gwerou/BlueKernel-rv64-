@@ -62,6 +62,12 @@ impl Syscall for Sys {
     fn write(fildes: c_int, buf: &[u8]) -> Result<usize> {
         to_result(bk_syscall!(SYS_WRITE, fildes, buf.as_ptr(), buf.len()))
     }
+    fn getpid() -> Result<c_int> {
+        to_result(unsafe { bk_syscall!(SYS_GETPID) }).map(|pid| pid as c_int)
+    }
+    fn getppid() -> Result<c_int> {
+        to_result(unsafe { bk_syscall!(SYS_GETPPID) }).map(|pid| pid as c_int)
+    }
     unsafe fn clock_getres(clk_id: clockid_t, tp: *mut timespec) -> Result<()> {
         to_result(bk_syscall!(CLOCK_GETRES, clk_id, tp)).map(|_| ())
     }

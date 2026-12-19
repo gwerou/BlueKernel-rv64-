@@ -218,11 +218,9 @@ pub(super) fn dispatch(ctx: &Context) -> Option<usize> {
             let root = current_root()?;
             do_sigtimedwait(root, a[0], a[1], a[2])
         }
-        // `CreateThread` takes a `SpawnArgs` whose hooks the kernel calls as
-        // function pointers; those would have to run in U-mode through a
-        // user-side trampoline this kernel does not have yet. Refuse cleanly
-        // rather than dereferencing the user pointer the native handler
-        // expects to be kernel memory.
+        // `CreateThread` is handled below by `create_thread_user`, which
+        // stages the user `SpawnArgs` and enters U-mode through the thread
+        // trampoline instead of calling user hooks from the kernel.
         n if n == NR::MqOpen as usize => {
             let root = current_root()?;
             do_mq_open(root, a[0], a[1] as c_int, a[2] as mode_t, a[3])

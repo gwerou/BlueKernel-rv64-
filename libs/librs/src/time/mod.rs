@@ -147,23 +147,28 @@ pub unsafe extern "C" fn clock_nanosleep(
     rqtp: *const timespec,
     rmtp: *mut timespec,
 ) -> c_int {
+    // POSIX returns the error number directly and does not modify errno.
     let Some(kernel_id) = to_kernel_clock(clock_id) else {
-        ERRNO.set(EINVAL);
-        return -1;
+        return EINVAL;
     };
     let ret = bk_syscall!(ClockNanoSleep, kernel_id, flags, rqtp, rmtp) as isize;
-    if ret >= 0 {
-        0
+    if ret < 0 {
+        (-ret) as c_int
     } else {
-        ERRNO.set((-ret) as c_int);
-        -1
+        0
     }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/nanosleep.html>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nanosleep(rqtp: *const timespec, rmtp: *mut timespec) -> c_int {
-    unsafe { clock_nanosleep(CLOCK_MONOTONIC, 0, rqtp, rmtp) }
+    let err = unsafe { clock_nanosleep(CLOCK_MONOTONIC, 0, rqtp, rmtp) };
+    if err != 0 {
+        ERRNO.set(err);
+        -1
+    } else {
+        0
+    }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/clock.html>.

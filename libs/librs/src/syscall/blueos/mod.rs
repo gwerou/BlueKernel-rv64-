@@ -20,10 +20,11 @@ use crate::{
 };
 use blueos_header::syscalls::NR::{
     Accept, Bind, Chdir, ClockGetTime, ClockNanoSleep, ClockSetTime, Close, Connect, Dup2, FStat,
-    FStatfs, Fcntl, FreeAddrinfo, Ftruncate, GetAddrinfo, GetDents, Getcwd, Getsockopt, Ioctl,
-    Link, Listen, Lseek, Mkdir, Mmap, MqClose, MqGetSetAttr, MqOpen, MqTimedReceive, MqTimedSend,
-    MqUnlink, Open, Read, Recv, Recvfrom, Recvmsg, Rename, Rmdir, RtSigProcmask, RtSigSuspend,
-    SchedYield, Send, Sendmsg, Sendto, Setsockopt, Shutdown, Socket, Statfs, Unlink, Write,
+    FStatfs, Fcntl, FreeAddrinfo, Ftruncate, GetAddrinfo, GetDents, GetPid, GetPpid, Getcwd,
+    Getsockopt, Ioctl, Link, Listen, Lseek, Mkdir, Mmap, MqClose, MqGetSetAttr, MqOpen,
+    MqTimedReceive, MqTimedSend, MqUnlink, Open, Read, Recv, Recvfrom, Recvmsg, Rename, Rmdir,
+    RtSigProcmask, RtSigSuspend, SchedYield, Send, Sendmsg, Sendto, Setsockopt, Shutdown, Socket,
+    Statfs, Unlink, Write,
 };
 use blueos_scal::bk_syscall;
 use libc::{
@@ -76,6 +77,12 @@ impl Syscall for Sys {
     }
     fn write(fildes: c_int, buf: &[u8]) -> Result<usize> {
         to_result(bk_syscall!(Write, fildes, buf.as_ptr(), buf.len()) as usize)
+    }
+    fn getpid() -> Result<c_int> {
+        to_result(bk_syscall!(GetPid) as usize).map(|pid| pid as c_int)
+    }
+    fn getppid() -> Result<c_int> {
+        to_result(bk_syscall!(GetPpid) as usize).map(|pid| pid as c_int)
     }
     unsafe fn clock_getres(clk_id: clockid_t, tp: *mut timespec) -> Result<()> {
         if crate::time::to_kernel_clock(clk_id).is_none() {

@@ -159,18 +159,13 @@ impl SignalState {
 /// frame and when it returns (directly, or through `sigreturn`), `rt_sigreturn`
 /// copies the snapshot back into the live trap frame.
 ///
-/// On rv64 this is `Context` (272 B) + `signo:i32` (4 B) +
-/// `saved_onstack:i32` (4 B) + `saved_mask:u64` (8 B) = 288 B, 16-byte
-/// aligned — we hand it directly to the user side.  `saved_onstack` occupies
-/// the padding slot that used to sit between `signo` and `saved_mask`, so the
-/// frame size and alignment are unchanged.
-///
-/// Floating-point state (`f0`–`f31` and `fcsr`) is intentionally not part of
-/// this frame yet: the current rv64 build is soft-float (`-mabi=lp64`) and
-/// leaves `mstatus.FS` off, so user mode has no live FP registers. Before
-/// enabling FP (hard-float target or setting `FS` for rv64gc), extend both the
-/// thread `Context` switch and this signal frame with the FP save area and
-/// track `mstatus.FS` dirty/clean state.
+/// The frame is `Context` followed by `signo:i32`, `saved_onstack:i32`, and
+/// `saved_mask:u64`, 16-byte aligned, and is handed directly to the user side.
+/// On rv64 `Context` already includes both the integer registers and the FP
+/// register file (`f0`–`f31` plus `fcsr`), so snapshotting `ctx` preserves and
+/// restores FP state across signal delivery without a separate FP save area.
+/// The thread switch saves/restores the same FP fields while `mstatus.FS` is
+/// enabled for user mode.
 #[repr(C)]
 pub(crate) struct SignalFrame {
     /// Saved trap-time context.  `sigreturn` restores from this.

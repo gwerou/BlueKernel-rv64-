@@ -41,6 +41,8 @@ pub trait Syscall {
     fn open(path: CStr, oflag: c_int, mode: mode_t) -> c_int;
     fn write(fildes: c_int, buf: &[u8]) -> Result<usize>;
     fn close(fildes: c_int) -> Result<()>;
+    fn getpid() -> Result<c_int>;
+    fn getppid() -> Result<c_int>;
     fn read(fildes: c_int, buf: &mut [u8]) -> Result<usize>;
     fn access(path: CStr, mode: c_int) -> Result<()>;
     fn chdir(path: CStr) -> Result<usize>;

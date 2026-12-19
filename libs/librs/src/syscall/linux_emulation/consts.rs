@@ -14,6 +14,8 @@
 
 /// use bk_syscall! macro for convenience
 /// syscall number same with https://github.com/qemu/qemu/blob/2fa4ad3f9000c385f71237984fdd1eefe2a91900/linux-user/arm/syscall.tbl#L14
+pub const SYS_GETPID: i32 = 20;
+pub const SYS_GETPPID: i32 = 64;
 pub const SYS_WRITE: i32 = 4;
 pub const SYS_OPEN: i32 = 5;
 pub const SYS_READ: i32 = 3;

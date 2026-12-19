@@ -26,8 +26,8 @@
 // never calls them.
 
 use blueos_header::syscalls::NR::{
-    Chdir, ClockGetTime, ClockNanoSleep, Fcntl, GetDents, Getcwd, Ioctl, Link, Mkdir, Rmdir,
-    SchedYield, Stat, Unlink,
+    ApplicationBeginExit, ApplicationFinishExit, Chdir, ClockGetTime, ClockNanoSleep, ExitThread,
+    Fcntl, GetDents, Getcwd, Ioctl, Link, Mkdir, Rmdir, SchedYield, Stat, Unlink,
 };
 use blueos_scal::bk_syscall;
 use libc::{
@@ -39,24 +39,9 @@ use libc::{
 // adapter). This front-end file builds the QuickJS POSIX surface on top of
 // them; both modules are compiled into the same newlib.rs crate root.
 use crate::syscalls::{
-    _close, _fstat, _getpid, _kill, _lseek, _open, _read, _write, CLOCK_MONOTONIC, CLOCK_REALTIME,
+    _close, _fstat, _getpid, _kill, _lseek, _open, _read, _write, fail, syscall_c_int, syscall_ret,
+    KERNEL_CLOCK_MONOTONIC, KERNEL_CLOCK_REALTIME,
 };
-
-// errno lives in the reentrant struct provided by syncs.rs (same crate).
-use crate::syncs::__getreent;
-
-/// Set the C library `errno` for the current thread and return -1, the
-/// universal "syscall failed" convention newlib expects. newlib keeps `errno`
-/// in the reentrant structure (`_REENT->_errno`, the first field); `__getreent`
-/// is provided by syncs.rs in this same crate.
-#[inline]
-unsafe fn fail(errno: c_int) -> c_int {
-    let reent = unsafe { __getreent() };
-    if !reent.is_null() {
-        unsafe { (*reent)._errno = errno };
-    }
-    -1
-}
 
 // -- routed to the kernel --------------------------------------------------
 //
@@ -67,33 +52,39 @@ unsafe fn fail(errno: c_int) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _chdir(path: *const c_char) -> c_int {
-    bk_syscall!(Chdir, path) as c_int
+    let ret = bk_syscall!(Chdir, path) as isize;
+    unsafe { syscall_c_int(ret) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _stat(path: *const c_char, st: *mut c_void) -> c_int {
-    bk_syscall!(Stat, path, st as *mut c_char) as c_int
+    let ret = bk_syscall!(Stat, path, st as *mut c_char) as isize;
+    unsafe { syscall_c_int(ret) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _mkdir(path: *const c_char, mode: mode_t) -> c_int {
-    bk_syscall!(Mkdir, path, mode) as c_int
+    let ret = bk_syscall!(Mkdir, path, mode) as isize;
+    unsafe { syscall_c_int(ret) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _rmdir(path: *const c_char) -> c_int {
-    bk_syscall!(Rmdir, path) as c_int
+    let ret = bk_syscall!(Rmdir, path) as isize;
+    unsafe { syscall_c_int(ret) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _unlink(path: *const c_char) -> c_int {
-    bk_syscall!(Unlink, path) as c_int
+    let ret = bk_syscall!(Unlink, path) as isize;
+    unsafe { syscall_c_int(ret) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _getcwd(buf: *mut c_char, size: size_t) -> *mut c_char {
-    let rc = bk_syscall!(Getcwd, buf, size) as c_int;
-    if rc != 0 {
+    let rc = bk_syscall!(Getcwd, buf, size) as isize;
+    if rc < 0 {
+        let _ = unsafe { syscall_c_int(rc) };
         return core::ptr::null_mut();
     }
     buf
@@ -101,21 +92,27 @@ pub unsafe extern "C" fn _getcwd(buf: *mut c_char, size: size_t) -> *mut c_char 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _fcntl(fd: c_int, cmd: c_int, arg: c_int) -> c_int {
-    bk_syscall!(Fcntl, fd, cmd, arg as usize) as c_int
+    let ret = bk_syscall!(Fcntl, fd, cmd, arg as usize) as isize;
+    unsafe { syscall_c_int(ret) }
 }
 
 // newlib's close() wrapper calls _close; quickjs-libc's js_free_message_pipe
 // calls the non-underscore close() directly.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn close(fd: c_int) -> c_int {
-    _close(fd)
+    unsafe { _close(fd) }
 }
 
-// newlib's exit() calls _exit() at the end. On this embedded single-process
-// target there is nowhere to exit to; park the thread forever (qjs's main
-// returns through exit() when the REPL quits).
+// newlib's exit() calls _exit() after running atexit handlers. Standalone
+// loader applications coordinate shutdown with the application group; shell
+// fork/exec children have no group and retire their thread so wait4 reaps them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _exit(_code: c_int) -> ! {
+pub unsafe extern "C" fn _exit(code: c_int) -> ! {
+    let began = bk_syscall!(ApplicationBeginExit, code) as isize;
+    if began == 0 {
+        bk_syscall!(ApplicationFinishExit);
+    }
+    bk_syscall!(ExitThread, code);
     loop {
         bk_syscall!(SchedYield);
     }
@@ -132,20 +129,21 @@ pub unsafe extern "C" fn _exit(_code: c_int) -> ! {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn clock_gettime(clock_id: clockid_t, tp: *mut timespec) -> c_int {
     if tp.is_null() {
-        return fail(libc::EFAULT);
+        return unsafe { fail(libc::EFAULT) };
     }
     const NEWLIB_CLOCK_REALTIME: clockid_t = 1;
     const NEWLIB_CLOCK_MONOTONIC: clockid_t = 4;
     const NEWLIB_CLOCK_PROCESS_CPUTIME_ID: clockid_t = 2;
     const NEWLIB_CLOCK_THREAD_CPUTIME_ID: clockid_t = 3;
     let kernel_id = match clock_id {
-        NEWLIB_CLOCK_REALTIME => CLOCK_REALTIME,
-        NEWLIB_CLOCK_MONOTONIC => CLOCK_MONOTONIC,
+        NEWLIB_CLOCK_REALTIME => KERNEL_CLOCK_REALTIME,
+        NEWLIB_CLOCK_MONOTONIC => KERNEL_CLOCK_MONOTONIC,
         NEWLIB_CLOCK_PROCESS_CPUTIME_ID => 2,
         NEWLIB_CLOCK_THREAD_CPUTIME_ID => 3,
-        _ => return fail(libc::EINVAL),
+        _ => return unsafe { fail(libc::EINVAL) },
     };
-    bk_syscall!(ClockGetTime, kernel_id, tp) as c_int
+    let ret = bk_syscall!(ClockGetTime, kernel_id, tp) as isize;
+    unsafe { syscall_c_int(ret) }
 }
 
 // -- terminal settings -------------------------------------------------------
@@ -188,9 +186,12 @@ unsafe fn get_kernel_termios(fd: c_int) -> Result<KernelTermios, c_int> {
         ispeed: 0,
         ospeed: 0,
     };
-    let ret = bk_syscall!(Ioctl, fd, TCGETS, &mut settings as *mut KernelTermios);
+    let ret = bk_syscall!(Ioctl, fd, TCGETS, &mut settings as *mut KernelTermios) as isize;
+    if ret < 0 {
+        return Err(unsafe { fail((-ret) as c_int) });
+    }
     if ret != 0 {
-        return Err(fail(libc::EINVAL));
+        return Err(unsafe { fail(libc::EIO) });
     }
     Ok(settings)
 }
@@ -198,7 +199,7 @@ unsafe fn get_kernel_termios(fd: c_int) -> Result<KernelTermios, c_int> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tcgetattr(fd: c_int, termios_p: *mut c_void) -> c_int {
     if termios_p.is_null() {
-        return fail(libc::EINVAL);
+        return unsafe { fail(libc::EFAULT) };
     }
     let settings = match unsafe { get_kernel_termios(fd) } {
         Ok(settings) => settings,
@@ -220,7 +221,7 @@ pub unsafe extern "C" fn tcgetattr(fd: c_int, termios_p: *mut c_void) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tcsetattr(fd: c_int, _action: c_int, termios_p: *const c_void) -> c_int {
     if termios_p.is_null() {
-        return fail(libc::EINVAL);
+        return unsafe { fail(libc::EINVAL) };
     }
     // Start from what the terminal has now so the control characters and speeds
     // the caller cannot express survive the update.
@@ -235,9 +236,12 @@ pub unsafe extern "C" fn tcsetattr(fd: c_int, _action: c_int, termios_p: *const 
         settings.cflag = core::ptr::read_unaligned(inp.add(8) as *const u32);
         settings.lflag = core::ptr::read_unaligned(inp.add(12) as *const u32);
     }
-    let ret = bk_syscall!(Ioctl, fd, TCSETS, &settings as *const KernelTermios);
+    let ret = bk_syscall!(Ioctl, fd, TCSETS, &settings as *const KernelTermios) as isize;
+    if ret < 0 {
+        return unsafe { fail((-ret) as c_int) };
+    }
     if ret != 0 {
-        return fail(libc::EINVAL);
+        return unsafe { fail(libc::EIO) };
     }
     0
 }
@@ -249,7 +253,7 @@ pub unsafe extern "C" fn tcsetattr(fd: c_int, _action: c_int, termios_p: *const 
 pub unsafe extern "C" fn poll(fds: *mut c_void, nfds: nfds_t, timeout: c_int) -> c_int {
     match unsafe { crate::poll::poll_raw(fds, nfds, timeout) } {
         Ok(n) => n,
-        Err(errno) => fail(errno),
+        Err(errno) => unsafe { fail(errno) },
     }
 }
 
@@ -261,7 +265,7 @@ pub unsafe extern "C" fn select(
     _exceptfds: *mut c_void,
     _timeout: *mut c_void,
 ) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 // Process creation / management: the kernel is a single-process embedded RTOS,
@@ -269,12 +273,12 @@ pub unsafe extern "C" fn select(
 // unconditionally, so they must resolve at link time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fork() -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn execvp(_file: *const c_char, _argv: *const *const c_char) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 #[unsafe(no_mangle)]
@@ -283,24 +287,24 @@ pub unsafe extern "C" fn execvpe(
     _argv: *const *const c_char,
     _envp: *const *const c_char,
 ) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn waitpid(_pid: c_int, _status: *mut c_int, _options: c_int) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn system(_command: *const c_char) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 // Dynamic loading: no dlopen on a statically-linked embedded image. quickjs-libc
 // only uses these for native modules, which we never load.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dlopen(_filename: *const c_char, _flags: c_int) -> *mut c_void {
-    fail(ENOSYS);
+    unsafe { fail(ENOSYS) };
     core::ptr::null_mut()
 }
 
@@ -311,7 +315,7 @@ pub unsafe extern "C" fn dlsym(_handle: *mut c_void, _symbol: *const c_char) -> 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dlclose(_handle: *mut c_void) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 #[unsafe(no_mangle)]
@@ -338,17 +342,17 @@ pub unsafe extern "C" fn unsetenv(_name: *const c_char) -> c_int {
 // File-descriptor duplication / pipes: no per-process fd table to alias into.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dup(_oldfd: c_int) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dup2(_oldfd: c_int, _newfd: c_int) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pipe(_pipefd: *mut c_int) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 // ---------------------------------------------------------------------------
@@ -368,48 +372,48 @@ pub unsafe extern "C" fn pipe(_pipefd: *mut c_int) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: c_int) -> c_int {
-    _open(path as *const u8, flags, mode)
+    unsafe { _open(path as *const u8, flags, mode) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, len: size_t) -> ssize_t {
-    _read(fd, buf, len)
+    unsafe { _read(fd, buf, len) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, len: size_t) -> ssize_t {
-    _write(fd, buf, len)
+    unsafe { _write(fd, buf, len) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t {
-    _lseek(fd, offset, whence)
+    unsafe { _lseek(fd, offset, whence) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fstat(fd: c_int, st: *mut c_void) -> c_int {
-    _fstat(fd, st)
+    unsafe { _fstat(fd, st) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn stat(path: *const c_char, st: *mut c_void) -> c_int {
-    _stat(path, st)
+    unsafe { _stat(path, st) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lstat(path: *const c_char, st: *mut c_void) -> c_int {
     // No symlink support; lstat is stat for our purposes.
-    _stat(path, st)
+    unsafe { _stat(path, st) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
-    _chdir(path)
+    unsafe { _chdir(path) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mkdir(path: *const c_char, mode: mode_t) -> c_int {
-    _mkdir(path, mode)
+    unsafe { _mkdir(path, mode) }
 }
 
 #[unsafe(no_mangle)]
@@ -419,33 +423,42 @@ pub unsafe extern "C" fn getpid() -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kill(pid: c_int, sig: c_int) -> c_int {
-    _kill(pid, sig)
+    unsafe { _kill(pid, sig) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn getdents(fd: c_int, buf: *mut c_char, size: size_t) -> ssize_t {
-    bk_syscall!(GetDents, fd, buf as *mut c_void, size) as ssize_t
+    let ret = bk_syscall!(GetDents, fd, buf as *mut c_void, size) as isize;
+    (unsafe { syscall_ret(ret) }) as ssize_t
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _link(oldpath: *const c_char, newpath: *const c_char) -> c_int {
-    bk_syscall!(Link, oldpath, newpath) as c_int
+    let ret = bk_syscall!(Link, oldpath, newpath) as isize;
+    unsafe { syscall_c_int(ret) }
 }
 
 // Strong nanosleep for the QuickJS app.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nanosleep(rqtp: *const timespec, rmtp: *mut timespec) -> c_int {
     if rqtp.is_null() {
-        return fail(libc::EFAULT);
+        return unsafe { fail(libc::EFAULT) };
     }
-    bk_syscall!(ClockNanoSleep, CLOCK_MONOTONIC, 0 as c_int, rqtp, rmtp) as c_int
+    let ret = bk_syscall!(
+        ClockNanoSleep,
+        KERNEL_CLOCK_MONOTONIC,
+        0 as c_int,
+        rqtp,
+        rmtp
+    ) as isize;
+    unsafe { syscall_c_int(ret) }
 }
 
 // -- ENOSYS stubs for kernel-unsupported features (dead code in the app) -----
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ioctl(_fd: c_int, _request: usize, _arg: *mut c_void) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 #[unsafe(no_mangle)]
@@ -454,23 +467,23 @@ pub unsafe extern "C" fn execve(
     _argv: *const *const c_char,
     _envp: *const *const c_char,
 ) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn popen(_command: *const c_char, _mode: *const c_char) -> *mut c_void {
-    fail(ENOSYS);
+    unsafe { fail(ENOSYS) };
     core::ptr::null_mut()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pclose(_stream: *mut c_void) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn realpath(_path: *const c_char, _resolved: *mut c_char) -> *mut c_char {
-    fail(ENOSYS);
+    unsafe { fail(ENOSYS) };
     core::ptr::null_mut()
 }
 
@@ -480,42 +493,42 @@ pub unsafe extern "C" fn readlink(
     _buf: *mut c_char,
     _bufsize: size_t,
 ) -> ssize_t {
-    fail(ENOSYS) as ssize_t
+    (unsafe { fail(ENOSYS) }) as ssize_t
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn symlink(_target: *const c_char, _linkpath: *const c_char) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn utimes(_path: *const c_char, _times: *const c_void) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn getrusage(_who: c_int, _usage: *mut c_void) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _times(_buf: *mut c_void) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn setuid(_uid: c_int) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn setgid(_gid: c_int) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn setgroups(_ngroups: c_int, _gidset: *const c_int) -> c_int {
-    fail(ENOSYS)
+    unsafe { fail(ENOSYS) }
 }
 
 // quickjs-libc's js_std_urlGet / worker code queries the page size.
