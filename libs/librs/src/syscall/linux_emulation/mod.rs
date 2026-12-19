@@ -235,6 +235,9 @@ impl Syscall for Sys {
     unsafe fn mq_unlink(name: *const c_char) -> Result<()> {
         to_result(unsafe { bk_syscall!(SYS_MQ_UNLINK, name) }).map(|_| ())
     }
+    unsafe fn mq_close(mqdes: c_int) -> Result<()> {
+        to_result(unsafe { bk_syscall!(SYS_CLOSE, mqdes) }).map(|_| ())
+    }
 
     unsafe fn mq_timedsend(
         mqdes: c_int,

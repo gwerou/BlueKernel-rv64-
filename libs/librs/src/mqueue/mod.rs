@@ -13,11 +13,11 @@
 // limitations under the License.
 
 use crate::{
-    errno::SysCallFailed,
+    errno::{Errno, SysCallFailed, ERRNO},
     syscall::{Sys, Syscall},
 };
 use core::ptr;
-use libc::{c_char, c_int, c_long, c_uint, mode_t, size_t, timespec};
+use libc::{c_char, c_int, c_long, c_uint, mode_t, size_t, ssize_t, timespec};
 
 #[repr(C)]
 pub struct mq_attr {
@@ -30,7 +30,22 @@ pub struct mq_attr {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mq_close(mq: c_int) -> c_int {
-    Sys::close(mq).map(|_| 0).syscall_failed()
+    // mqueue descriptors live in the kernel's mqueue registry, not the VFS fd
+    // table, so this must use MqClose rather than close(2).
+    Sys::mq_close(mq).map(|()| 0).syscall_failed()
+}
+
+fn canonical_name(name: *const c_char) -> Result<*const c_char, Errno> {
+    if name.is_null() {
+        return Err(Errno(libc::EINVAL));
+    }
+    // SAFETY: non-null and checked like the C string entry points below.
+    let first = unsafe { *name };
+    if first == b'/' as c_char {
+        Ok(unsafe { name.add(1) })
+    } else {
+        Ok(name)
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -40,11 +55,11 @@ pub unsafe extern "C" fn mq_open(
     mode: mode_t,
     attr: *const mq_attr,
 ) -> c_int {
-    let canonical = unsafe {
-        if name.read() == b'/' as c_char {
-            name.add(1)
-        } else {
-            name
+    let canonical = match canonical_name(name) {
+        Ok(name) => name,
+        Err(Errno(errno)) => {
+            ERRNO.set(errno);
+            return -1;
         }
     };
 
@@ -55,11 +70,11 @@ pub unsafe extern "C" fn mq_open(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mq_unlink(name: *const c_char) -> c_int {
-    let canonical = unsafe {
-        if name.read() == b'/' as c_char {
-            name.add(1)
-        } else {
-            name
+    let canonical = match canonical_name(name) {
+        Ok(name) => name,
+        Err(Errno(errno)) => {
+            ERRNO.set(errno);
+            return -1;
         }
     };
     unsafe { Sys::mq_unlink(canonical) }
@@ -70,6 +85,7 @@ pub unsafe extern "C" fn mq_unlink(name: *const c_char) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mq_getattr(mqdes: c_int, attr: *mut mq_attr) -> c_int {
     if attr.is_null() {
+        ERRNO.set(libc::EINVAL);
         return -1;
     }
     unsafe { Sys::mq_getsetattr(mqdes, ptr::null_mut(), attr) }
@@ -115,9 +131,9 @@ pub unsafe extern "C" fn mq_receive(
     msg_ptr: *mut c_char,
     msg_len: size_t,
     msg_prio: *mut c_uint,
-) -> c_int {
-    unsafe { Sys::mq_timedsend(mqdes, msg_ptr, msg_len, *msg_prio, ptr::null()) }
-        .map(|_| 0)
+) -> ssize_t {
+    unsafe { Sys::mq_timedreceive(mqdes, msg_ptr, msg_len, msg_prio, ptr::null()) }
+        .map(|n| n as ssize_t)
         .syscall_failed()
 }
 
@@ -128,8 +144,8 @@ pub unsafe extern "C" fn mq_timedreceive(
     msg_len: size_t,
     msg_prio: *mut c_uint,
     timeout: *const timespec,
-) -> c_int {
+) -> ssize_t {
     unsafe { Sys::mq_timedreceive(mqdes, msg_ptr, msg_len, msg_prio, timeout) }
-        .map(|_| 0)
+        .map(|n| n as ssize_t)
         .syscall_failed()
 }

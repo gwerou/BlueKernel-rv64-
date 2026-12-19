@@ -81,6 +81,7 @@ pub trait Syscall {
     ) -> Result<c_int>;
     unsafe fn mq_getsetattr(mqdes: c_int, new: *mut mq_attr, old: *mut mq_attr) -> Result<()>;
     unsafe fn mq_unlink(name: *const c_char) -> Result<()>;
+    unsafe fn mq_close(mqdes: c_int) -> Result<()>;
     unsafe fn mq_timedsend(
         mqdes: c_int,
         msg_ptr: *const c_char,

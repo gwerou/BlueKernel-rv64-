@@ -214,6 +214,31 @@ pub(super) fn dispatch(ctx: &Context) -> Option<usize> {
         // user-side trampoline this kernel does not have yet. Refuse cleanly
         // rather than dereferencing the user pointer the native handler
         // expects to be kernel memory.
+        n if n == NR::MqOpen as usize => {
+            let root = current_root()?;
+            do_mq_open(root, a[0], a[1] as c_int, a[2] as mode_t, a[3])
+        }
+        n if n == NR::MqUnlink as usize => {
+            let root = current_root()?;
+            do_mq_unlink(root, a[0])
+        }
+        n if n == NR::MqTimedSend as usize => {
+            let root = current_root()?;
+            do_mq_timedsend(root, a[0] as c_int, a[1], a[2] as size_t, a[3] as u32, a[4])
+        }
+        n if n == NR::MqTimedReceive as usize => {
+            let root = current_root()?;
+            do_mq_timedreceive(root, a[0] as c_int, a[1], a[2] as size_t, a[3], a[4])
+        }
+        n if n == NR::MqGetSetAttr as usize => {
+            let root = current_root()?;
+            do_mq_getsetattr(root, a[0] as c_int, a[1], a[2])
+        }
+        // `CreateThread` takes a `SpawnArgs` whose hooks the kernel calls as
+        // function pointers; those would have to run in U-mode through a
+        // user-side trampoline this kernel does not have yet. Refuse cleanly
+        // rather than dereferencing the user pointer the native handler
+        // expects to be kernel memory.
         n if n == NR::CreateThread as usize => -(libc::ENOSYS as c_long),
         _ => return None,
     };
@@ -757,6 +782,208 @@ fn copy_in_raw(root: usize, va: usize, dst: &mut [u8]) -> Result<(), c_long> {
 
 fn copy_out_raw(root: usize, va: usize, src: &[u8]) -> Result<(), c_long> {
     user_access::copy_to_user(root, va, src).map_err(neg)
+}
+
+// ------------------------------------------------------------- mqueue staging
+
+/// Largest single mqueue message staged through user memory. The kernel queue
+/// nodes are heap-backed; this bound keeps a user-supplied length from
+/// producing an unbounded kernel allocation while covering normal POSIX
+/// message sizes.
+const MQ_STAGE_MAX: usize = 64 * 1024;
+
+/// `mq_attr` as exchanged with the kernel: four `c_long` fields plus four
+/// reserved words (64 bytes on RV64), matching both librs and the kernel's
+/// `libc::mq_attr` prefix.
+#[repr(C)]
+struct MqAttr {
+    mq_flags: c_long,
+    mq_maxmsg: c_long,
+    mq_msgsize: c_long,
+    mq_curmsgs: c_long,
+    pad: [c_long; 4],
+}
+
+impl MqAttr {
+    fn zeroed() -> Self {
+        Self {
+            mq_flags: 0,
+            mq_maxmsg: 0,
+            mq_msgsize: 0,
+            mq_curmsgs: 0,
+            pad: [0; 4],
+        }
+    }
+}
+
+fn stage_timespec(root: usize, ptr: usize) -> Result<Option<timespec>, c_long> {
+    if ptr == 0 {
+        return Ok(None);
+    }
+    let mut ts = core::mem::MaybeUninit::<timespec>::zeroed();
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(ts.as_mut_ptr().cast::<u8>(), size_of::<timespec>())
+    };
+    copy_in_raw(root, ptr, bytes)?;
+    // SAFETY: every byte was staged from user memory.
+    Ok(Some(unsafe { ts.assume_init() }))
+}
+
+fn do_mq_open(root: usize, name: usize, oflag: c_int, mode: mode_t, attr: usize) -> c_long {
+    let mut name_buf = [0u8; PATH_MAX];
+    let name = match stage_path(root, name, &mut name_buf) {
+        Ok(p) => p,
+        Err(e) => return neg(e),
+    };
+    let mut attr_buf = MqAttr::zeroed();
+    let attr_ptr = if attr == 0 {
+        core::ptr::null()
+    } else {
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                (&mut attr_buf as *mut MqAttr).cast::<u8>(),
+                size_of::<MqAttr>(),
+            )
+        };
+        if let Err(e) = copy_in_raw(root, attr, bytes) {
+            return e;
+        }
+        (&attr_buf as *const MqAttr).cast::<libc::mq_attr>()
+    };
+    super::posix_mqueue::mq_open(name, oflag, mode, attr_ptr) as c_long
+}
+
+fn do_mq_unlink(root: usize, name: usize) -> c_long {
+    let mut name_buf = [0u8; PATH_MAX];
+    let name = match stage_path(root, name, &mut name_buf) {
+        Ok(p) => p,
+        Err(e) => return neg(e),
+    };
+    super::posix_mqueue::mq_unlink(name) as c_long
+}
+
+fn do_mq_timedsend(
+    root: usize,
+    fd: c_int,
+    msg_ptr: usize,
+    msg_len: size_t,
+    msg_prio: u32,
+    timeout: usize,
+) -> c_long {
+    if msg_len == 0 {
+        return -(libc::EINVAL as c_long);
+    }
+    if msg_len > MQ_STAGE_MAX {
+        return -(libc::EMSGSIZE as c_long);
+    }
+    let mut msg = alloc::vec![0u8; msg_len];
+    if let Err(e) = copy_in_raw(root, msg_ptr, &mut msg) {
+        return e;
+    }
+    let ts = match stage_timespec(root, timeout) {
+        Ok(ts) => ts,
+        Err(e) => return e,
+    };
+    let timeout_ptr = match &ts {
+        Some(ts) => ts as *const timespec,
+        None => core::ptr::null(),
+    };
+    super::posix_mqueue::mq_timedsend(
+        fd,
+        msg.as_ptr() as *const c_char,
+        msg_len,
+        msg_prio,
+        timeout_ptr,
+    ) as c_long
+}
+
+fn do_mq_timedreceive(
+    root: usize,
+    fd: c_int,
+    msg_ptr: usize,
+    msg_len: size_t,
+    msg_prio: usize,
+    timeout: usize,
+) -> c_long {
+    if msg_len == 0 {
+        return -(libc::EINVAL as c_long);
+    }
+    if msg_len > MQ_STAGE_MAX {
+        return -(libc::EMSGSIZE as c_long);
+    }
+    let ts = match stage_timespec(root, timeout) {
+        Ok(ts) => ts,
+        Err(e) => return e,
+    };
+    let timeout_ptr = match &ts {
+        Some(ts) => ts as *const timespec,
+        None => core::ptr::null(),
+    };
+    let mut msg = alloc::vec![0u8; msg_len];
+    let mut prio: u32 = 0;
+    let prio_ptr = if msg_prio == 0 {
+        core::ptr::null_mut()
+    } else {
+        &mut prio as *mut u32
+    };
+    let ret = super::posix_mqueue::mq_timedrecv(
+        fd,
+        msg.as_mut_ptr() as *mut c_char,
+        msg_len,
+        prio_ptr,
+        timeout_ptr,
+    ) as c_long;
+    if ret < 0 {
+        return ret;
+    }
+    let got = (ret as usize).min(msg_len);
+    if let Err(e) = copy_out_raw(root, msg_ptr, &msg[..got]) {
+        return e;
+    }
+    if msg_prio != 0 {
+        let prio_bytes = prio.to_ne_bytes();
+        if let Err(e) = copy_out_raw(root, msg_prio, &prio_bytes) {
+            return e;
+        }
+    }
+    ret
+}
+
+fn do_mq_getsetattr(root: usize, fd: c_int, new: usize, old: usize) -> c_long {
+    let mut new_attr = MqAttr::zeroed();
+    let new_ptr = if new == 0 {
+        core::ptr::null()
+    } else {
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                (&mut new_attr as *mut MqAttr).cast::<u8>(),
+                size_of::<MqAttr>(),
+            )
+        };
+        if let Err(e) = copy_in_raw(root, new, bytes) {
+            return e;
+        }
+        (&new_attr as *const MqAttr).cast::<libc::mq_attr>()
+    };
+    let mut old_attr = MqAttr::zeroed();
+    let old_ptr = if old == 0 {
+        core::ptr::null_mut()
+    } else {
+        (&mut old_attr as *mut MqAttr).cast::<libc::mq_attr>()
+    };
+    let ret = super::posix_mqueue::mq_getsetattr(fd, new_ptr, old_ptr) as c_long;
+    if ret == 0 && old != 0 {
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&old_attr as *const MqAttr).cast::<u8>(),
+                size_of::<MqAttr>(),
+            )
+        };
+        if let Err(e) = copy_out_raw(root, old, bytes) {
+            return e;
+        }
+    }
+    ret
 }
 
 fn do_clock_gettime(root: usize, clk_id: c_int, tp: usize) -> c_long {

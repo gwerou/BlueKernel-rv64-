@@ -807,6 +807,102 @@ fn test_periodic_overrun() {
     write_all(1, b"abi-demo: overrun ok\n");
 }
 
+const O_RDWR: usize = 2;
+const O_CREAT: usize = 512;
+
+#[repr(C)]
+struct MqAttr {
+    mq_flags: isize,
+    mq_maxmsg: isize,
+    mq_msgsize: isize,
+    mq_curmsgs: isize,
+    pad: [isize; 4],
+}
+
+fn test_mqueue_staging() {
+    let name = b"/abi_mq\0";
+    let attr = MqAttr {
+        mq_flags: 0,
+        mq_maxmsg: 4,
+        mq_msgsize: 32,
+        mq_curmsgs: 0,
+        pad: [0; 4],
+    };
+    let mq = unsafe {
+        raw_syscall6(
+            NR::MqOpen as usize,
+            name.as_ptr() as usize,
+            O_CREAT | O_RDWR,
+            0o600,
+            &attr as *const MqAttr as usize,
+            0,
+            0,
+        ) as isize
+    };
+    if mq < 0 {
+        fail(b"mq open");
+    }
+    let mq = mq as usize;
+    let msg = b"hello";
+    if unsafe {
+        raw_syscall6(
+            NR::MqTimedSend as usize,
+            mq,
+            msg.as_ptr() as usize,
+            msg.len(),
+            1,
+            0,
+            0,
+        ) as isize
+    } != 0
+    {
+        fail(b"mq send");
+    }
+    let mut buf = [0u8; 5];
+    let mut prio: u32 = 0;
+    let got = unsafe {
+        raw_syscall6(
+            NR::MqTimedReceive as usize,
+            mq,
+            buf.as_mut_ptr() as usize,
+            buf.len(),
+            &mut prio as *mut u32 as usize,
+            0,
+            0,
+        ) as isize
+    };
+    if got != 5 || &buf != msg {
+        fail(b"mq receive");
+    }
+    let mut old = MqAttr {
+        mq_flags: 0,
+        mq_maxmsg: 0,
+        mq_msgsize: 0,
+        mq_curmsgs: 0,
+        pad: [0; 4],
+    };
+    if unsafe {
+        raw_syscall(
+            NR::MqGetSetAttr as usize,
+            mq,
+            0,
+            &mut old as *mut MqAttr as usize,
+        ) as isize
+    } != 0
+        || old.mq_maxmsg != 4
+        || old.mq_msgsize != 32
+    {
+        fail(b"mq getattr");
+    }
+    if unsafe { raw_syscall(NR::MqClose as usize, mq, 0, 0) as isize } != 0 {
+        fail(b"mq close");
+    }
+    if unsafe { raw_syscall(NR::MqUnlink as usize, name.as_ptr() as usize, 0, 0) as isize } != 0 {
+        fail(b"mq unlink");
+    }
+    write_all(1, b"abi-demo: mqueue ok\n");
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn abi_demo_main() -> ! {
     let pid = getpid();
@@ -817,6 +913,7 @@ unsafe extern "C" fn abi_demo_main() -> ! {
     test_altstack_and_layout(pid);
     test_sigtimedwait(pid);
     test_periodic_overrun();
+    test_mqueue_staging();
     write_all(1, b"abi-demo: all ok\n");
     exit(0)
 }

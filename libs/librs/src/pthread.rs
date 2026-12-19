@@ -525,10 +525,18 @@ pub extern "C" fn pthread_getconcurrency() -> c_int {
 
 #[linkage = "weak"]
 #[unsafe(no_mangle)]
-pub extern "C" fn pthread_getcpuclockid(_thread: pthread_t, clock_id: *mut clockid_t) -> c_int {
-    // todo
+pub extern "C" fn pthread_getcpuclockid(thread: pthread_t, clock_id: *mut clockid_t) -> c_int {
+    if clock_id.is_null() {
+        return EINVAL;
+    }
+    // The kernel only exposes the calling thread's CPU-time clock; report an
+    // unsupported operation for another thread rather than lying with an
+    // invalid clock ID.
+    if thread != pthread_self() {
+        return libc::ENOTSUP;
+    }
     unsafe {
-        *clock_id = 0;
+        *clock_id = crate::time::CLOCK_THREAD_CPUTIME_ID as clockid_t;
     }
     0
 }
