@@ -199,7 +199,7 @@ impl Syscall for Sys {
             f_spare: [c_ulong; 4],
         }
         let mut kfs = core::mem::MaybeUninit::<KernelStatfs>::zeroed();
-        let ret = bk_syscall!(FStatfs, _fildes, kfs.as_mut_ptr()) as c_int;
+        let ret = bk_syscall!(FStatfs, _fildes, kfs.as_mut_ptr().cast::<c_char>()) as c_int;
         if ret < 0 {
             return Err(Errno(-ret));
         }
@@ -308,9 +308,21 @@ impl Syscall for Sys {
         // pause() == sigsuspend(current mask). The kernel's RtSigSuspend
         // returns -EINTR once a handler runs; a terminating default signal
         // never comes back here.
+        // Keep an 8-byte mask slot even if libc's sigset_t typedef differs in
+        // width, because the kernel's native handler casts the pointer to u64.
         let mut mask: u64 = 0;
-        to_result(bk_syscall!(RtSigProcmask, 0 as c_int, 0usize, &mut mask as *mut u64) as usize)?;
-        unsafe { to_result(bk_syscall!(RtSigSuspend, &mask as *const u64) as usize).map(|_| ()) }
+        to_result(bk_syscall!(
+            RtSigProcmask,
+            0 as c_int,
+            core::ptr::null::<libc::sigset_t>(),
+            (&mut mask as *mut u64).cast::<libc::sigset_t>()
+        ) as usize)?;
+        unsafe {
+            to_result(
+                bk_syscall!(RtSigSuspend, (&mask as *const u64).cast::<libc::sigset_t>()) as usize,
+            )
+            .map(|_| ())
+        }
     }
     fn nice(_inc: c_int) -> Result<c_int> {
         Err(Errno(libc::ENOSYS))
@@ -346,10 +358,17 @@ impl Syscall for Sys {
         _mode: mode_t,
         _attr: *const mq_attr,
     ) -> Result<c_int> {
-        to_result(bk_syscall!(MqOpen, _name, _oflag, _mode, _attr) as usize).map(|fd| fd as c_int)
+        to_result(bk_syscall!(MqOpen, _name, _oflag, _mode, _attr as *const c_void) as usize)
+            .map(|fd| fd as c_int)
     }
     unsafe fn mq_getsetattr(_mqdes: c_int, _new: *mut mq_attr, _old: *mut mq_attr) -> Result<()> {
-        to_result(bk_syscall!(MqGetSetAttr, _mqdes, _new, _old) as usize).map(|_| ())
+        to_result(bk_syscall!(
+            MqGetSetAttr,
+            _mqdes,
+            _new as *const c_void,
+            _old as *mut c_void
+        ) as usize)
+        .map(|_| ())
     }
     unsafe fn mq_unlink(_name: *const c_char) -> Result<()> {
         to_result(bk_syscall!(MqUnlink, _name) as usize).map(|_| ())
