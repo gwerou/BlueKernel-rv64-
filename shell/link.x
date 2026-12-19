@@ -60,7 +60,13 @@ SECTIONS
     *(.data .data.*)
   } > RAM :data
 
-  .bss (NOLOAD) : ALIGN(4)
+  /* Keep the RW PT_LOAD's first page off the RX text page even when `.data`
+     is empty: lld may drop a zero-size `.data`, and an ALIGN(4) `.bss` would
+     then begin inside the last text page. The loader protects segments in
+     order, so the RW segment would clear X on the entry page and the first
+     instruction fetch would fault. Aligning `.bss` itself to a page prevents
+     that for images with only BSS (e.g. `/bin/abi-demo`). */
+  .bss (NOLOAD) : ALIGN(4096)
   {
     *(.sbss .sbss.*)
     *(.bss .bss.*)

@@ -70,6 +70,7 @@ blueos_board("qemu_riscv64") {
     _check_all += [
       "//shell:run_shell_user_check",
       "//shell:run_shell_solo_check",
+      "//shell:run_abi_demo_check",
     ]
   }
   check_all = filter_exclude(_check_all, [ "//kernel/adapter*" ])

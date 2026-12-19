@@ -41,18 +41,43 @@ const fn is_supported_clock(clock_id: clockid_t) -> bool {
     )
 }
 
-// POSIX required REALTIME and MONOTONIC clocks, currently, we treat PROCESS_CPUTIME_ID and THREAD_CPUTIME_ID
-// same, it maybe affect clock_nanosleep behavior in some cases.
-pub const CLOCK_REALTIME: clockid_t = 0;
-pub const CLOCK_MONOTONIC: clockid_t = 1;
+// User-visible clock IDs follow the newlib / Rust libc ABI used by this
+// target (CLOCK_REALTIME = 1, CLOCK_MONOTONIC = 4). The BlueOS native kernel
+// has its own numbering (REALTIME = 0, MONOTONIC = 1, ...), so every C entry
+// point below translates at the syscall boundary; callers never pass the
+// kernel IDs directly through this API.
+pub const CLOCK_REALTIME: clockid_t = 1;
 pub const CLOCK_PROCESS_CPUTIME_ID: clockid_t = 2;
 pub const CLOCK_THREAD_CPUTIME_ID: clockid_t = 3;
+pub const CLOCK_MONOTONIC: clockid_t = 4;
+
+// Kernel clock IDs (see kernel/kernel/src/syscall_handlers/posix_timers.rs).
+const KERNEL_CLOCK_REALTIME: clockid_t = 0;
+const KERNEL_CLOCK_MONOTONIC: clockid_t = 1;
+const KERNEL_CLOCK_PROCESS_CPUTIME_ID: clockid_t = 2;
+const KERNEL_CLOCK_THREAD_CPUTIME_ID: clockid_t = 3;
+
+/// Translate a newlib/libc clock ID into the BlueOS kernel's clock ID.
+#[inline]
+pub(crate) const fn to_kernel_clock(clock_id: clockid_t) -> Option<clockid_t> {
+    match clock_id {
+        CLOCK_REALTIME => Some(KERNEL_CLOCK_REALTIME),
+        CLOCK_MONOTONIC => Some(KERNEL_CLOCK_MONOTONIC),
+        CLOCK_PROCESS_CPUTIME_ID => Some(KERNEL_CLOCK_PROCESS_CPUTIME_ID),
+        CLOCK_THREAD_CPUTIME_ID => Some(KERNEL_CLOCK_THREAD_CPUTIME_ID),
+        _ => None,
+    }
+}
 
 pub const CLOCKS_PER_SEC: c_long = 1_000_000;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn clock_gettime(clock_id: clockid_t, tp: *mut timespec) -> c_int {
-    let ret = bk_syscall!(ClockGetTime, clock_id, tp) as isize;
+    let Some(kernel_id) = to_kernel_clock(clock_id) else {
+        ERRNO.set(EINVAL);
+        return -1;
+    };
+    let ret = bk_syscall!(ClockGetTime, kernel_id, tp) as isize;
     if ret >= 0 {
         0
     } else {
@@ -101,7 +126,11 @@ pub unsafe extern "C" fn clock_getres(clock_id: clockid_t, tp: *mut timespec) ->
 pub unsafe extern "C" fn clock_settime(clock_id: clockid_t, tp: *const timespec) -> c_int {
     // we havn't support wall clock source or rtc, now , it's an workaround, when user setting
     // CLOCK_REALTIME, we get the real system time, then the realtime offset to monotonic time
-    let ret = bk_syscall!(ClockSetTime, clock_id, tp) as isize;
+    let Some(kernel_id) = to_kernel_clock(clock_id) else {
+        ERRNO.set(EINVAL);
+        return -1;
+    };
+    let ret = bk_syscall!(ClockSetTime, kernel_id, tp) as isize;
     if ret >= 0 {
         0
     } else {
@@ -118,7 +147,11 @@ pub unsafe extern "C" fn clock_nanosleep(
     rqtp: *const timespec,
     rmtp: *mut timespec,
 ) -> c_int {
-    let ret = bk_syscall!(ClockNanoSleep, clock_id, flags, rqtp, rmtp) as isize;
+    let Some(kernel_id) = to_kernel_clock(clock_id) else {
+        ERRNO.set(EINVAL);
+        return -1;
+    };
+    let ret = bk_syscall!(ClockNanoSleep, kernel_id, flags, rqtp, rmtp) as isize;
     if ret >= 0 {
         0
     } else {
@@ -130,13 +163,7 @@ pub unsafe extern "C" fn clock_nanosleep(
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/nanosleep.html>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nanosleep(rqtp: *const timespec, rmtp: *mut timespec) -> c_int {
-    let ret = bk_syscall!(ClockNanoSleep, CLOCK_MONOTONIC, 0, rqtp, rmtp) as isize;
-    if ret >= 0 {
-        0
-    } else {
-        ERRNO.set((-ret) as c_int);
-        -1
-    }
+    unsafe { clock_nanosleep(CLOCK_MONOTONIC, 0, rqtp, rmtp) }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/clock.html>.
@@ -197,7 +224,11 @@ pub unsafe extern "C" fn timer_create(
     evp: *mut sigevent,
     timerid: *mut timer_t,
 ) -> c_int {
-    let ret = bk_syscall!(TimerCreate, clock_id, evp, timerid) as isize;
+    let Some(kernel_id) = to_kernel_clock(clock_id) else {
+        ERRNO.set(EINVAL);
+        return -1;
+    };
+    let ret = bk_syscall!(TimerCreate, kernel_id, evp, timerid) as isize;
     if ret >= 0 {
         0
     } else {

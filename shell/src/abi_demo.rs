@@ -307,7 +307,23 @@ fn sigaction_install(signo: i32, act: &SigAction, old: Option<&mut SigAction>) -
 }
 
 fn queue_signal(pid: usize, signo: i32) -> isize {
-    unsafe { raw_syscall(NR::RtSigQueueInfo as usize, pid, signo as usize, 0) as isize }
+    let mut info = SigInfo {
+        signo,
+        err: 0,
+        code: -1, // SI_QUEUE
+        _pad0: 0,
+        pid: 0,
+        uid: 0,
+        _rest: [0; 104],
+    };
+    unsafe {
+        raw_syscall(
+            NR::RtSigQueueInfo as usize,
+            pid,
+            signo as usize,
+            &mut info as *mut SigInfo as usize,
+        ) as isize
+    }
 }
 
 fn sigsuspend(set: u64) -> isize {
@@ -432,7 +448,8 @@ fn test_timer_pending_and_handler(pid: usize) {
     if timer_gettime(id, &mut cur) != 0 {
         fail(b"timer_gettime armed");
     }
-    if ts_ns(&cur.interval) != 30_000_000 || ts_ns(&cur.value) <= 0 {
+    let remaining = ts_ns(&cur.value);
+    if ts_ns(&cur.interval) != 0 || remaining <= 0 || remaining > 30_000_000 {
         fail(b"timer_gettime values");
     }
     sleep_ms(100);
@@ -701,7 +718,7 @@ fn test_sigtimedwait(pid: usize) {
     if ret != SIGUSR1 as isize
         || info.signo != SIGUSR1
         || info.err != 0
-        || info.code != 0
+        || info.code != -1
         || info.pid != pid as i32
         || info.uid != 0
         || sigpending() & set_mask != 0

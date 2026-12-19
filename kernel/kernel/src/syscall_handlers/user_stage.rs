@@ -197,6 +197,10 @@ pub(super) fn dispatch(ctx: &Context) -> Option<usize> {
             let root = current_root()?;
             do_sigprocmask(root, a[0] as c_int, a[1], a[2])
         }
+        n if n == NR::RtSigQueueInfo as usize => {
+            let root = current_root()?;
+            do_sigqueueinfo(root, a[0] as c_int, a[1] as c_int, a[2])
+        }
         n if n == NR::RtSigSuspend as usize => {
             let root = current_root()?;
             do_sigsuspend(root, a[0])
@@ -1034,6 +1038,25 @@ fn do_sigprocmask(root: usize, how: c_int, set: usize, oldset: usize) -> c_long 
         return e;
     }
     ret as c_long
+}
+
+fn do_sigqueueinfo(root: usize, tid: c_int, sig: c_int, info: usize) -> c_long {
+    let mut staged = core::mem::MaybeUninit::<super::siginfo_t>::zeroed();
+    let info_ptr = if info == 0 {
+        core::ptr::null()
+    } else {
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                staged.as_mut_ptr().cast::<u8>(),
+                size_of::<super::siginfo_t>(),
+            )
+        };
+        if let Err(e) = copy_in_raw(root, info, bytes) {
+            return e;
+        }
+        staged.as_ptr()
+    };
+    super::posix_signals::sigqueueinfo(tid, sig, info_ptr)
 }
 
 fn do_sigsuspend(root: usize, set: usize) -> c_long {
