@@ -188,9 +188,9 @@ impl KernelAllocator {
 /// page buddy can return has an in-range metadata slot.
 ///
 /// # FDT / DTB Note
-/// The physical memory range is currently hard-coded per board via
-/// `PHYS_DRAM_BASE` and `PHYS_DRAM_SIZE`. This should be replaced with
-/// FDT/DTB dynamic detection in a future update.
+/// Buddy builds use the DRAM window parsed from the DTB at boot, falling back
+/// to the board's `PHYS_DRAM_BASE`..`PHYS_DRAM_BASE + PHYS_DRAM_SIZE` range
+/// only when no usable device tree was supplied.
 #[cfg(any(not(paging), target_arch = "riscv64"))]
 pub fn init_heap(start: *mut u8, end: *mut u8) {
     let start_addr = start as usize;

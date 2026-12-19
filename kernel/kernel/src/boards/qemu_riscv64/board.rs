@@ -171,7 +171,14 @@ mod device_tree_tests {
         };
 
         assert_eq!(parsed.dram.len(), BOARD.dram.len(), "dram window count");
-        assert_eq!(parsed.dram[0], BOARD.dram[0], "dram window");
+        assert_eq!(parsed.dram[0].start, BOARD.dram[0].start, "dram window");
+        // The DTB reports the memory QEMU was actually started with, which
+        // may be larger than the board fallback when `-m` is set.
+        assert_eq!(
+            crate::allocator::memory_info().total,
+            parsed.dram[0].len(),
+            "heap should cover the DTB DRAM window"
+        );
         assert_eq!(parsed.timebase_hz, BOARD.timebase_hz, "timebase frequency");
 
         let from_tree = parsed.uart.expect("the tree describes a console");

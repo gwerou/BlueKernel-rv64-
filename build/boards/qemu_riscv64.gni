@@ -36,6 +36,11 @@ declare_args() {
   # boot without oversubscribing a desktop: 32 TCG vCPUs starved the runner
   # and the SMP boot path hung before printing anything.
   qemu_vcpus = 4
+
+  # Guest RAM size passed as QEMU `-m`. The kernel discovers the resulting
+  # DRAM window from the DTB at boot, so override this in `gn args` (for
+  # example `qemu_memory = "1G"`) to test larger memory configurations.
+  qemu_memory = "512M"
 }
 
 qemu_exe = "qemu-system-riscv64"
@@ -51,6 +56,8 @@ qemu_extra_args = [
   "none",
   "-smp",
   "${qemu_vcpus}",
+  "-m",
+  "${qemu_memory}",
   "-device",
   "virtio-keyboard-device",
   "-device",
