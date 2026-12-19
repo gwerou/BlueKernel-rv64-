@@ -1013,6 +1013,9 @@ fn do_sigpending(root: usize, set: usize) -> c_long {
 }
 
 fn do_sigprocmask(root: usize, how: c_int, set: usize, oldset: usize) -> c_long {
+    // `mask` must outlive the `set_ptr` branch: taking a pointer to a
+    // block-local here is a dangling pointer, and the compiler is free to
+    // reuse the slot for `old` before the call.
     let mut mask: u64 = 0;
     let set_ptr = if set == 0 {
         core::ptr::null()
