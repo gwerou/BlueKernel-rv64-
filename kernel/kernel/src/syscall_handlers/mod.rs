@@ -366,15 +366,14 @@ nop() -> c_long {
 define_syscall_handler!(
 get_tid() -> c_long {
     let t = scheduler::current_thread();
-    let handle = Thread::id(&t);
-    handle as c_long
+    t.tid() as c_long
 });
 
 define_syscall_handler!(
 get_sched_param(tid: usize) -> c_long {
 
     let target = thread::GlobalQueueVisitor::find_if(|t| {
-        thread::Thread::id(t) == tid
+        t.tid() == tid
     });
     let Some(target) = target else {
         return -(ESRCH as c_long);
@@ -390,7 +389,7 @@ set_sched_param(tid: usize, prio: c_int) -> c_long {
     let p = prio as crate::types::ThreadPriority;
     let mut was_ready = false;
     let target = thread::GlobalQueueVisitor::find_if(|t| {
-        if thread::Thread::id(t) == tid {
+        if t.tid() == tid {
             was_ready = t.state() == thread::READY;
             if !was_ready {
                 let mut w = t.lock();
@@ -423,16 +422,17 @@ set_sched_param(tid: usize, prio: c_int) -> c_long {
 define_syscall_handler!(
 create_thread(spawn_args_ptr: *const SpawnArgs) -> c_long {
     if spawn_args_ptr.is_null() {
-        return -1;
+        return -(libc::EFAULT as c_long);
     }
     let spawn_args = unsafe {&*spawn_args_ptr};
     let Some(stack) = Stack::from_raw(spawn_args.stack_start, spawn_args.stack_size) else {
-        return -1;
+        return -(libc::EINVAL as c_long);
     };
     let mut t = Builder::new(Entry::Posix(spawn_args.entry, spawn_args.arg))
                 .set_stack(stack)
                 .build();
     let handle = Thread::id(&t);
+    let tid = t.tid();
     #[cfg(loader_backend)]
     let group = crate::loader::application::for_thread(scheduler::current_thread_id());
     #[cfg(loader_backend)]
@@ -441,11 +441,11 @@ create_thread(spawn_args_ptr: *const SpawnArgs) -> c_long {
         // caller owning its stack; never invoke its C cleanup on this path.
         let Ok(cleanup) = group.child_cleanup(handle, spawn_args.cleanup, spawn_args.arg as usize) else {
             thread::GlobalQueueVisitor::remove(&mut t);
-            return -1;
+            return -(libc::EAGAIN as c_long);
         };
         if group.attach(t.clone()).is_err() {
             thread::GlobalQueueVisitor::remove(&mut t);
-            return -1;
+            return -(libc::EAGAIN as c_long);
         }
         t.lock().set_deferred_cleanup(cleanup);
     } else if let Some(cleanup) = spawn_args.cleanup {
@@ -466,16 +466,15 @@ create_thread(spawn_args_ptr: *const SpawnArgs) -> c_long {
         drop(cleanup);
         #[cfg(loader_backend)]
         if let Some(group) = &group { group.finish(handle); }
-        return -1;
+        return -(libc::EAGAIN as c_long);
     }
-    if let Some(f) = spawn_args.spawn_hook { f(handle, spawn_args_ptr as *mut _); }
+    // The hook receives the small user-visible tid (pthread_t), not the
+    // internal Thread handle.
+    if let Some(f) = spawn_args.spawn_hook { f(tid, spawn_args_ptr as *mut _); }
     // This fresh, unpublished IDLE thread cannot already be on a ready queue.
     // The spawn hook registers libc metadata before another CPU can execute it.
     assert_eq!(scheduler::queue_ready_thread(thread::IDLE, t), Ok(()));
-    // Same-width integer cast (usize -> c_long): c_long matches the pointer
-    // width on every target of this repo (i64 on LP64, i32 on ILP32/cortex-m),
-    // so it stays value-identical to the previous transmute, but safe.
-    handle as c_long
+    tid as c_long
 });
 
 define_syscall_handler!(

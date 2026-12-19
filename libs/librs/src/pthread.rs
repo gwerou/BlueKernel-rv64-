@@ -392,7 +392,9 @@ pub extern "C" fn pthread_create(
     let storage_size = stack_size + core::mem::size_of::<PosixRoutineInfo>();
     let layout = Layout::from_size_align(storage_size, STACK_ALIGN).unwrap();
     let storage_start = unsafe { system_alloc(layout) };
-    assert_ne!(storage_start, core::ptr::null_mut());
+    if storage_start.is_null() {
+        return libc::ENOMEM;
+    }
     let posix_routine_info_ptr = unsafe { storage_start.add(stack_size) as *mut c_void };
     assert_eq!(
         posix_routine_info_ptr.align_offset(core::mem::align_of::<PosixRoutineInfo>()),
@@ -413,18 +415,16 @@ pub extern "C" fn pthread_create(
         trampoline: Some(user_thread_trampoline),
     };
     let raw_tid = bk_syscall!(CreateThread, &mut spawn_args as *mut SpawnArgs) as isize;
-    // The kernel returns a non-zero thread id on success and a negative errno
-    // on failure. Only checking `tid == !0` treated -ENOSYS and every other
-    // negative error as a valid tid, so a failed spawn looked like success.
-    if raw_tid <= 0 {
+    // Kernel convention: success is a small positive tid, failure is -errno.
+    // POSIX pthread_create returns an error number directly (not -1, and it
+    // does not set errno).
+    if raw_tid < 0 {
         unsafe { system_dealloc(storage_start, layout) };
-        let err = if raw_tid == 0 {
-            libc::EAGAIN
-        } else {
-            (-raw_tid) as c_int
-        };
-        crate::errno::ERRNO.set(err);
-        return -1;
+        return (-raw_tid) as c_int;
+    }
+    if raw_tid == 0 {
+        unsafe { system_dealloc(storage_start, layout) };
+        return libc::EAGAIN;
     }
     let tid = raw_tid as pthread_t;
     unsafe { thread.write_volatile(tid) };

@@ -49,6 +49,7 @@ pub mod line;
 pub mod misc;
 pub mod mqueue;
 pub mod net;
+pub mod poll;
 pub mod pthread;
 pub mod random;
 pub mod sched;
@@ -81,6 +82,22 @@ pub extern "C" fn __librs_start_main() {
     }
     unsafe {
         main();
+    }
+}
+
+#[linkage = "weak"]
+#[unsafe(export_name = "poll")]
+pub unsafe extern "C" fn poll_c(
+    fds: *mut core::ffi::c_void,
+    nfds: libc::nfds_t,
+    timeout: libc::c_int,
+) -> libc::c_int {
+    match unsafe { crate::poll::poll_raw(fds, nfds, timeout) } {
+        Ok(n) => n,
+        Err(errno) => {
+            crate::errno::ERRNO.set(errno);
+            -1
+        }
     }
 }
 
