@@ -61,6 +61,12 @@ pub(crate) const MSTATUS_MPP_MASK: usize = 0b11 << 11;
 pub(crate) const MSTATUS_MPP_U: usize = 0b00 << 11;
 pub(crate) const MSTATUS_MPP_S: usize = 0b01 << 11;
 pub(crate) const MSTATUS_MPP_M: usize = 0b11 << 11;
+/// `mstatus.FS` (bits 13..14): floating-point context status.
+/// `0b01` = Initial: FP instructions are legal and the hardware tracks dirty
+/// state from here. Every context that can run rv64gc user code must carry a
+/// non-Off FS value, because the trap save/restore path itself uses `fsd`/`fld`.
+pub(crate) const MSTATUS_FS_MASK: usize = 0b11 << 13;
+pub(crate) const MSTATUS_FS_INITIAL: usize = 0b01 << 13;
 pub(crate) const MIE_SSIE: usize = 1 << 1;
 pub(crate) const MIE_MSIE: usize = 1 << 3;
 pub(crate) const MIE_STIE: usize = 1 << 5;
@@ -280,6 +286,43 @@ macro_rules! rv_restore_context {
         "
         ld t0, {mstatus}(sp)
         csrw mstatus, t0
+        .option push
+        .option arch, +f, +d
+        fld f0, {f0}(sp)
+        fld f1, {f1}(sp)
+        fld f2, {f2}(sp)
+        fld f3, {f3}(sp)
+        fld f4, {f4}(sp)
+        fld f5, {f5}(sp)
+        fld f6, {f6}(sp)
+        fld f7, {f7}(sp)
+        fld f8, {f8}(sp)
+        fld f9, {f9}(sp)
+        fld f10, {f10}(sp)
+        fld f11, {f11}(sp)
+        fld f12, {f12}(sp)
+        fld f13, {f13}(sp)
+        fld f14, {f14}(sp)
+        fld f15, {f15}(sp)
+        fld f16, {f16}(sp)
+        fld f17, {f17}(sp)
+        fld f18, {f18}(sp)
+        fld f19, {f19}(sp)
+        fld f20, {f20}(sp)
+        fld f21, {f21}(sp)
+        fld f22, {f22}(sp)
+        fld f23, {f23}(sp)
+        fld f24, {f24}(sp)
+        fld f25, {f25}(sp)
+        fld f26, {f26}(sp)
+        fld f27, {f27}(sp)
+        fld f28, {f28}(sp)
+        fld f29, {f29}(sp)
+        fld f30, {f30}(sp)
+        fld f31, {f31}(sp)
+        ld t0, {fcsr}(sp)
+        fscsr t0
+        .option pop
         ld t0, {mscratch}(sp)
         csrw mscratch, t0
         ld t0, {mepc}(sp)
@@ -401,6 +444,43 @@ macro_rules! rv_save_context {
         sd t0, {mscratch}(sp)
         csrr t0, mstatus
         sd t0, {mstatus}(sp)
+        .option push
+        .option arch, +f, +d
+        fsd f0, {f0}(sp)
+        fsd f1, {f1}(sp)
+        fsd f2, {f2}(sp)
+        fsd f3, {f3}(sp)
+        fsd f4, {f4}(sp)
+        fsd f5, {f5}(sp)
+        fsd f6, {f6}(sp)
+        fsd f7, {f7}(sp)
+        fsd f8, {f8}(sp)
+        fsd f9, {f9}(sp)
+        fsd f10, {f10}(sp)
+        fsd f11, {f11}(sp)
+        fsd f12, {f12}(sp)
+        fsd f13, {f13}(sp)
+        fsd f14, {f14}(sp)
+        fsd f15, {f15}(sp)
+        fsd f16, {f16}(sp)
+        fsd f17, {f17}(sp)
+        fsd f18, {f18}(sp)
+        fsd f19, {f19}(sp)
+        fsd f20, {f20}(sp)
+        fsd f21, {f21}(sp)
+        fsd f22, {f22}(sp)
+        fsd f23, {f23}(sp)
+        fsd f24, {f24}(sp)
+        fsd f25, {f25}(sp)
+        fsd f26, {f26}(sp)
+        fsd f27, {f27}(sp)
+        fsd f28, {f28}(sp)
+        fsd f29, {f29}(sp)
+        fsd f30, {f30}(sp)
+        fsd f31, {f31}(sp)
+        csrr t0, fcsr
+        sd t0, {fcsr}(sp)
+        .option pop
         // Clear `mscratch` once the user `sp` is safely in the frame: a
         // *synchronous* trap raised while handling this one (bad kernel
         // pointer, misaligned access) would otherwise still see the non-zero
@@ -615,6 +695,15 @@ pub(crate) struct Context {
     /// that on trap), `MPIE` holding the pre-trap `MIE`, `MPP` holding the
     /// pre-trap privilege.
     pub mstatus: usize,
+    /// Floating-point register file, saved/restored with every trap and
+    /// context switch. The kernel is built soft-float, but U-mode rv64gc code
+    /// executes FP instructions as soon as `mstatus.FS` is Initial, so the
+    /// state must travel with the thread context and the signal frame.
+    #[cfg(target_pointer_width = "64")]
+    pub f: [u64; 32],
+    /// Floating-point control and status register (`fcsr`).
+    #[cfg(target_pointer_width = "64")]
+    pub fcsr: u64,
 }
 
 #[repr(C, align(16))]
@@ -632,7 +721,7 @@ impl Context {
         self.gp = Self::__global_pointer();
         // First entry of a kernel thread: `mret` must land back in M-mode with
         // interrupts enabled (`mret` reloads `MIE` from `MPIE`).
-        self.mstatus = MSTATUS_MPP_M | MSTATUS_MPIE;
+        self.mstatus = MSTATUS_MPP_M | MSTATUS_MPIE | MSTATUS_FS_INITIAL;
         self
     }
 
@@ -699,7 +788,7 @@ fn bootstrap_csr_setup() {
         core::arch::asm!(
             "csrs mstatus, {mstatus}",
             "csrs mie, {mie}",
-            mstatus = in(reg) MSTATUS_MPP_M | MSTATUS_MPIE,
+            mstatus = in(reg) MSTATUS_MPP_M | MSTATUS_MPIE | MSTATUS_FS_INITIAL,
             mie = in(reg) MIE_MTIE|MIE_MSIE|MIE_MEIE,
             options(nostack),
         )
@@ -708,7 +797,7 @@ fn bootstrap_csr_setup() {
     unsafe {
         core::arch::asm!(
             "csrs mstatus, {mstatus}",
-            mstatus = in(reg) MSTATUS_MPP_M | MSTATUS_MPIE,
+            mstatus = in(reg) MSTATUS_MPP_M | MSTATUS_MPIE | MSTATUS_FS_INITIAL,
             options(nostack),
         )
     };

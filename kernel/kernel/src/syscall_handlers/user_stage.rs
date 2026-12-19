@@ -47,8 +47,17 @@ use crate::{
     time::Tick,
 };
 use alloc::sync::Arc;
-use blueos_header::syscalls::NR;
-use core::{alloc::Layout, ffi::c_ulong, mem::size_of, sync::atomic::AtomicUsize};
+use blueos_header::{
+    syscalls::NR,
+    thread::{SpawnArgs, UserThreadStart},
+    PollFd,
+};
+use core::{
+    alloc::Layout,
+    ffi::c_ulong,
+    mem::{offset_of, size_of},
+    sync::atomic::AtomicUsize,
+};
 use libc::{c_char, c_int, c_long, c_void, mode_t, size_t, timespec};
 
 /// Page granularity: the unit `AddressSpace` lays mappings down in.
@@ -234,15 +243,209 @@ pub(super) fn dispatch(ctx: &Context) -> Option<usize> {
             let root = current_root()?;
             do_mq_getsetattr(root, a[0] as c_int, a[1], a[2])
         }
-        // `CreateThread` takes a `SpawnArgs` whose hooks the kernel calls as
-        // function pointers; those would have to run in U-mode through a
-        // user-side trampoline this kernel does not have yet. Refuse cleanly
-        // rather than dereferencing the user pointer the native handler
-        // expects to be kernel memory.
-        n if n == NR::CreateThread as usize => -(libc::ENOSYS as c_long),
+        n if n == NR::CreateThread as usize => {
+            let root = current_root()?;
+            create_thread_user(root, a[0])
+        }
+        n if n == NR::Poll as usize => {
+            let root = current_root()?;
+            poll_user(root, a[0], a[1], a[2] as isize as c_int)
+        }
         _ => return None,
     };
     Some(ret as usize)
+}
+
+/// `poll(2)` for a U-mode caller: stage the descriptor array into kernel
+/// memory, run the shared readiness loop, and copy `revents` back.
+fn poll_user(root: usize, fds_ptr: usize, nfds: usize, timeout_ms: c_int) -> c_long {
+    if nfds > super::POLL_MAX_NFDS {
+        return -(libc::EINVAL as c_long);
+    }
+    if nfds != 0 && fds_ptr == 0 {
+        return -(libc::EFAULT as c_long);
+    }
+    let mut fds = [PollFd::default(); super::POLL_MAX_NFDS];
+    let bytes = nfds * size_of::<PollFd>();
+    let raw = unsafe { core::slice::from_raw_parts_mut(fds.as_mut_ptr() as *mut u8, bytes) };
+    if let Err(e) = user_access::copy_from_user(root, raw, fds_ptr) {
+        return neg(e);
+    }
+    let ready = super::poll_slice(&mut fds[..nfds], timeout_ms);
+    if ready < 0 {
+        return ready;
+    }
+    let raw = unsafe { core::slice::from_raw_parts_mut(fds.as_mut_ptr() as *mut u8, bytes) };
+    if let Err(e) = user_access::copy_to_user(root, fds_ptr, raw) {
+        return neg(e);
+    }
+    ready
+}
+
+/// Extra user stack reserved for the U-mode exit trampoline. The cleanup
+/// callback frees the thread's own stack, so it must not run there.
+const USER_EXIT_STACK_SIZE: usize = 16 * 1024;
+
+fn read_usize(bytes: &[u8], offset: usize) -> usize {
+    let mut word = [0u8; size_of::<usize>()];
+    word.copy_from_slice(&bytes[offset..offset + size_of::<usize>()]);
+    usize::from_ne_bytes(word)
+}
+
+/// Kernel-side `CreateThread` for a U-mode caller.
+///
+/// The hooks in `SpawnArgs` (`spawn_hook`, `entry`, `cleanup`) are user
+/// function pointers, so the kernel stages the arguments onto the new thread's
+/// user stack and starts it at the user-supplied `trampoline`. That trampoline
+/// runs the hooks in U-mode. `ExitThread` from the new thread is redirected
+/// once to the same trampoline's exit arm on a separate stack, so `cleanup`
+/// can release the thread storage without freeing the stack it is running on.
+fn create_thread_user(root: usize, spawn_args_ptr: usize) -> c_long {
+    if spawn_args_ptr == 0 {
+        return -(libc::EFAULT as c_long);
+    }
+    let mut raw = [0u8; size_of::<SpawnArgs>()];
+    if let Err(e) = user_access::copy_from_user(root, &mut raw, spawn_args_ptr) {
+        return neg(e);
+    }
+    let stack_start = read_usize(&raw, offset_of!(SpawnArgs, stack_start));
+    let stack_size = read_usize(&raw, offset_of!(SpawnArgs, stack_size));
+    let entry = read_usize(&raw, offset_of!(SpawnArgs, entry));
+    let arg = read_usize(&raw, offset_of!(SpawnArgs, arg));
+    let cleanup = read_usize(&raw, offset_of!(SpawnArgs, cleanup));
+    let trampoline = read_usize(&raw, offset_of!(SpawnArgs, trampoline));
+    if stack_start == 0
+        || stack_size < size_of::<UserThreadStart>()
+        || entry == 0
+        || trampoline == 0
+    {
+        return -(libc::EINVAL as c_long);
+    }
+    let Some(stack_top) = stack_start.checked_add(stack_size) else {
+        return -(libc::EINVAL as c_long);
+    };
+    let Some(descriptor_va) = stack_top
+        .checked_sub(size_of::<UserThreadStart>())
+        .map(|v| v & !15usize)
+    else {
+        return -(libc::EINVAL as c_long);
+    };
+    if descriptor_va < stack_start {
+        return -(libc::EINVAL as c_long);
+    }
+    let Some((process, space)) = scheduler::current_thread_ref()
+        .process()
+        .map(|p| (p.clone(), p.address_space().clone()))
+    else {
+        return -(libc::EPERM as c_long);
+    };
+
+    // Reserve the separate exit stack before creating the thread so failure
+    // needs no rollback.
+    let exit_stack = if cleanup != 0 {
+        match reserve_block(&space, USER_EXIT_STACK_SIZE, PAGE) {
+            Ok(start) => Some(start),
+            Err(e) => return e,
+        }
+    } else {
+        None
+    };
+    let mut t =
+        crate::thread::Builder::user_start(trampoline, descriptor_va, descriptor_va).build();
+    let handle = crate::thread::Thread::id(&t);
+    {
+        let mut w = t.lock();
+        if let Some(start) = exit_stack {
+            w.set_user_exit(trampoline, cleanup, arg, start + USER_EXIT_STACK_SIZE);
+        }
+    }
+    let mut descriptor = [0u8; size_of::<UserThreadStart>()];
+    descriptor[..size_of::<SpawnArgs>()].copy_from_slice(&raw);
+    descriptor
+        [offset_of!(UserThreadStart, tid)..offset_of!(UserThreadStart, tid) + size_of::<usize>()]
+        .copy_from_slice(&handle.to_ne_bytes());
+    if let Err(e) = user_access::copy_to_user(root, descriptor_va, &descriptor) {
+        crate::thread::GlobalQueueVisitor::remove(&mut t);
+        if let Some(start) = exit_stack {
+            abandon(&space, start, USER_EXIT_STACK_SIZE);
+        }
+        return neg(e);
+    }
+
+    // Attach to the loader application group (if any) and install the
+    // retirement callback that releases the exit stack before publishing the
+    // thread as runnable.
+    #[cfg(loader_backend)]
+    let group = crate::loader::application::for_thread(scheduler::current_thread_id());
+    #[cfg(loader_backend)]
+    if let Some(group) = &group
+        && group.attach(t.clone()).is_err()
+    {
+        crate::thread::GlobalQueueVisitor::remove(&mut t);
+        if let Some(start) = exit_stack {
+            abandon(&space, start, USER_EXIT_STACK_SIZE);
+        }
+        return -(libc::EAGAIN as c_long);
+    }
+    #[cfg(loader_backend)]
+    let group_weak = group.as_ref().map(Arc::downgrade);
+    #[cfg(not(loader_backend))]
+    let group_weak: Option<Arc<()>> = None;
+
+    let space_for_cleanup = space.clone();
+    let release = move || {
+        if let Some(start) = exit_stack
+            && space_for_cleanup
+                .release_range(start, USER_EXIT_STACK_SIZE)
+                .is_err()
+        {
+            log::warn!(
+                "user thread exit: failed to release stack [0x{:x}, +0x{:x})",
+                start,
+                USER_EXIT_STACK_SIZE
+            );
+        }
+        #[cfg(loader_backend)]
+        if let Some(group) = group_weak.and_then(|g| g.upgrade()) {
+            group.finish(handle);
+        }
+    };
+    let cleanup_slot = match crate::thread::DeferredCleanup::new(release) {
+        Ok(slot) => slot,
+        Err(_) => {
+            crate::thread::GlobalQueueVisitor::remove(&mut t);
+            #[cfg(loader_backend)]
+            if let Some(group) = &group {
+                group.finish(handle);
+            }
+            if let Some(start) = exit_stack {
+                abandon(&space, start, USER_EXIT_STACK_SIZE);
+            }
+            return -(libc::ENOMEM as c_long);
+        }
+    };
+    t.lock().set_deferred_cleanup(cleanup_slot);
+    if !process.add_thread(t.clone()) {
+        crate::thread::GlobalQueueVisitor::remove(&mut t);
+        #[cfg(loader_backend)]
+        if let Some(group) = &group {
+            group.finish(handle);
+        }
+        // `t` still owns its deferred cleanup; running it drops the exit
+        // stack. Take it and execute it on this thread rather than leaking.
+        let cleanup = t.lock().take_cleanup();
+        drop(t);
+        if let Some(crate::thread::Cleanup::Deferred(slot)) = cleanup {
+            slot.run();
+        }
+        return -(libc::EAGAIN as c_long);
+    }
+    if scheduler::queue_ready_thread(crate::thread::IDLE, t).is_err() {
+        // Thread already attached; remove it and let the group/process see
+        // the failure. This path is unexpected; report EAGAIN.
+        return -(libc::EAGAIN as c_long);
+    }
+    handle as c_long
 }
 
 /// Root table of the calling thread's process. `None` means the caller is not

@@ -464,6 +464,14 @@ impl InodeOps for TmpInode {
         Ok(())
     }
 
+    fn poll_ready(&self, events: i16) -> i16 {
+        let inner = self.inner.read();
+        if let Some(device) = inner.as_device() {
+            return device.poll_ready(events);
+        }
+        events & (crate::vfs::file::POLLIN | crate::vfs::file::POLLOUT)
+    }
+
     fn read_at(&self, offset: usize, buf: &mut [u8], nonblock: bool) -> Result<usize, Error> {
         // Device I/O can block (a console read waits for input) and must not
         // hold the inode lock: a concurrent writer to the same device would
@@ -473,9 +481,7 @@ impl InodeOps for TmpInode {
             let inner = self.inner.read();
             inner.as_device().cloned()
         } {
-            return device
-                .read(offset as u64, buf, nonblock)
-                .map_err(Error::from);
+            return device.read_with_error(offset as u64, buf, nonblock);
         }
 
         let inner = self.inner.read();

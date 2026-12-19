@@ -199,23 +199,20 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             return None;
         }
         let mut cursor = floor.checked_add(align - 1)? & !(align - 1);
-        while cursor <= ceil.checked_sub(len)? {
+        let limit = ceil.checked_sub(len)?;
+        while cursor <= limit {
             let end = cursor.checked_add(len)?;
-            // The first VMA whose start is >= cursor bounds this hole on the
-            // right; any VMA overlapping [cursor, end) forces a skip past it.
-            let conflict = self
-                .vmas
-                .range(cursor..end)
-                .next()
-                .map(|(start, vma)| (*start, vma.end()));
-            match conflict {
-                None => return Some(cursor),
-                Some((vma_start, vma_end)) => {
-                    // Resume scanning at the end of the conflicting VMA,
-                    // re-aligned upward.
-                    cursor = vma_end.max(vma_start.checked_add(1)?);
-                    cursor = cursor.checked_add(align - 1)? & !(align - 1);
+            // VMAs are non-overlapping and keyed by start. The rightmost VMA
+            // starting below `end` is the only candidate that can cover
+            // `cursor`: any earlier VMA ends before it starts, and any later
+            // VMA starts at or after `end`. Inspecting a predecessor that
+            // begins before `cursor` is what lets one step jump over a mapped
+            // range instead of retrying the same placement from the floor.
+            match self.vmas.range(..end).next_back() {
+                Some((_, vma)) if vma.end() > cursor => {
+                    cursor = vma.end().checked_add(align - 1)? & !(align - 1);
                 }
+                _ => return Some(cursor),
             }
         }
         None
@@ -704,5 +701,21 @@ mod tests {
         };
         assert_eq!(space.user_stack(), Some(winner));
         assert_eq!(space.count(), 2);
+    }
+
+    #[test]
+    fn find_free_range_skips_predecessor_covering_floor() {
+        let fixture = Fixture::new([FrameState::Free; 16]);
+        let allocator = fixture.frame_allocator();
+        let mut state = AddressSpaceState::new(allocator).unwrap();
+        state
+            .vmas
+            .insert(P, Vma::new(P, 4 * P, MemFlags::READ).unwrap());
+        // The VMA starts below the aligned floor `2P`; its predecessor check
+        // must skip the whole mapping in one step instead of returning it.
+        assert_eq!(state.find_free_range(2 * P, 16 * P, 2 * P, P), Some(4 * P));
+        assert_eq!(state.find_free_range(0, 16 * P, P, P), Some(0));
+        assert_eq!(state.find_free_range(0, 16 * P, 2 * P, 2 * P), Some(4 * P));
+        assert_eq!(state.find_free_range(P, 3 * P, P, P), None);
     }
 }

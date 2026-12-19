@@ -851,7 +851,7 @@ fn fork_impl() -> core::ffi::c_long {
         #[cfg(target_arch = "aarch64")]
         let (pc, sp) = (child_ctx.elr, child_ctx.sp_el0);
 
-        let child_thread = Builder::new(Entry::User { pc, sp }).build();
+        let child_thread = Builder::new(Entry::User { pc, sp, arg: 0 }).build();
         {
             let mut w = child_thread.lock();
             let dst = w.initial_context_ptr();
@@ -1379,6 +1379,61 @@ define_syscall_handler!(
     }
 );
 
+/// Upper bound on the descriptor count accepted by one `poll(2)` call. The
+/// user-mode handler stages the array on its kernel stack, so this is sized to
+/// keep the frame small.
+pub(crate) const POLL_MAX_NFDS: usize = 64;
+
+/// Shared `poll(2)` loop over an already-in-kernel-memory descriptor array.
+/// A positive timeout is in milliseconds; zero checks once; negative waits
+/// indefinitely. Returns the number of descriptors with non-zero `revents`.
+pub(crate) fn poll_slice(fds: &mut [blueos_header::PollFd], timeout_ms: c_int) -> c_long {
+    let deadline = if timeout_ms > 0 {
+        Some(crate::time::Tick::after(crate::time::Tick::from_millis(
+            timeout_ms as u64,
+        )))
+    } else {
+        None
+    };
+    loop {
+        let mut ready = 0usize;
+        for p in fds.iter_mut() {
+            let revents = vfs_syscalls::poll_ready(p.fd, p.events);
+            p.revents = revents;
+            if revents != 0 {
+                ready += 1;
+            }
+        }
+        if ready != 0 || timeout_ms == 0 {
+            return ready as c_long;
+        }
+        if let Some(deadline) = deadline
+            && deadline.is_elapsed()
+        {
+            return 0;
+        }
+        scheduler::yield_me();
+    }
+}
+
+define_syscall_handler!(
+    poll(fds: *mut blueos_header::PollFd, nfds: usize, timeout: c_int) -> c_long {
+        if nfds > POLL_MAX_NFDS {
+            return -(EINVAL as c_long);
+        }
+        if nfds != 0 && fds.is_null() {
+            return -(libc::EFAULT as c_long);
+        }
+        let fds = if nfds == 0 {
+            &mut []
+        } else {
+            // SAFETY: caller promises `nfds` writable `PollFd` entries.
+            unsafe { core::slice::from_raw_parts_mut(fds, nfds) }
+        };
+        poll_slice(fds, timeout) as c_long
+    }
+);
+
 define_syscall_handler!(
     ioctl(fd: c_int, request: c_ulong, out: *mut core::ffi::c_void) -> c_int {
         vfs_syscalls::ioctl(fd, request as core::ffi::c_ulong, out)
@@ -1470,6 +1525,7 @@ syscall_table! {
     (Ioctl, ioctl),
     (Mmap, mmap),
     (GetRandom, getrandom),
+    (Poll, poll),
 }
 
 #[cfg(all(enable_syscall, syscall_mode = "linux_abi"))]

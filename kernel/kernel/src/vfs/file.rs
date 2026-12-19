@@ -150,6 +150,13 @@ impl FileAttr {
     }
 }
 
+/// Readiness bits for [`FileOps::poll_ready`].
+pub const POLLIN: i16 = 0x0001;
+pub const POLLOUT: i16 = 0x0004;
+pub const POLLERR: i16 = 0x0008;
+pub const POLLHUP: i16 = 0x0010;
+pub const POLLNVAL: i16 = 0x0020;
+
 pub trait FileOps: Send + Sync + Any {
     fn read(&self, buf: &mut [u8]) -> Result<usize, Error> {
         warn!("read is not implemented");
@@ -184,6 +191,12 @@ pub trait FileOps: Send + Sync + Any {
     fn stat(&self) -> FileAttr;
     fn flags(&self) -> OpenFlags;
     fn set_flags(&self, flags: OpenFlags);
+    /// Non-blocking readiness query used by `poll`. The default treats a
+    /// descriptor as always readable/writable, which is correct for regular
+    /// files; devices override it through their inode.
+    fn poll_ready(&self, events: i16) -> i16 {
+        events & (POLLIN | POLLOUT)
+    }
 }
 
 // system file handler
@@ -355,6 +368,10 @@ impl FileOps for File {
 
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<i32, Error> {
         self.dcache.inode().ioctl(cmd, arg)
+    }
+
+    fn poll_ready(&self, events: i16) -> i16 {
+        self.dcache.inode().poll_ready(events)
     }
 
     fn flush(&self) -> Result<(), Error> {

@@ -23,7 +23,8 @@
 //! `boot::boot_dtb_addr`, ...) resolves exactly as before.
 
 use super::{
-    bootstrap_csr_setup, isa, mmu, pmp, Context, MSTATUS_MPIE, MSTATUS_MPP_MASK, MSTATUS_MPP_U,
+    bootstrap_csr_setup, isa, mmu, pmp, Context, MSTATUS_FS_INITIAL, MSTATUS_MPIE,
+    MSTATUS_MPP_MASK, MSTATUS_MPP_U,
 };
 use crate::mm::PhysicalAddress;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -34,7 +35,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 /// mode named there, and it defaults to M-mode after `bootstrap` set it. `MPIE`
 /// is set because `mret` reloads `MIE` from it; without it the new process could
 /// never be preempted by the timer.
-pub(crate) const USER_MSTATUS: usize = MSTATUS_MPP_U | MSTATUS_MPIE;
+pub(crate) const USER_MSTATUS: usize = MSTATUS_MPP_U | MSTATUS_MPIE | MSTATUS_FS_INITIAL;
 // A typo here would silently put the "user" program back in M-mode, where the
 // page table is ignored and every CSR is writable, so check it at compile time.
 const _: () = assert!(USER_MSTATUS & MSTATUS_MPP_MASK == MSTATUS_MPP_U);
@@ -99,6 +100,13 @@ impl Context {
     /// Every other register stays at the zeroed frame the thread builder handed
     /// us, which is exactly what a program's `_start` expects.
     pub(crate) fn init_user(&mut self, pc: usize, sp: usize) -> &mut Self {
+        self.init_user_with_arg(pc, sp, 0)
+    }
+
+    /// First entry of a user thread with a first argument in `a0`.
+    /// Used by `CreateThread` to hand the user-side trampoline a pointer to
+    /// its startup descriptor; ordinary program entry passes zero.
+    pub(crate) fn init_user_with_arg(&mut self, pc: usize, sp: usize, arg: usize) -> &mut Self {
         self.init();
         // `init` loads the kernel's `__global_pointer$` so a kernel thread can
         // run C-ABI code; a user program must not inherit it. Two reasons: it
@@ -110,6 +118,7 @@ impl Context {
         self.gp = 0;
         self.mepc = pc;
         self.mscratch = sp;
+        self.a0 = arg;
         // `mret` returns to `MPP` and reloads `MIE` from `MPIE`. Without this
         // the thread would enter U-mode... never: `MPP` would still hold the
         // M-mode value `bootstrap` left, and the "user" program would run with

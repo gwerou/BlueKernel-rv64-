@@ -82,6 +82,7 @@ extern "C" fn switch_stack_with_hook(
 }
 
 // trap_handler decides whether nested interrupt is allowed.
+#[cfg(target_pointer_width = "64")]
 #[rustc_align(4)]
 #[unsafe(link_section = ".trap.handler")]
 #[unsafe(naked)]
@@ -160,6 +161,122 @@ pub(crate) unsafe extern "C" fn trap_entry() {
         mepc = const offset_of!(Context, mepc),
         mscratch = const offset_of!(Context, mscratch),
         mstatus = const offset_of!(Context, mstatus),
+        f0 = const offset_of!(Context, f),
+        f1 = const offset_of!(Context, f) + 8,
+        f2 = const offset_of!(Context, f) + 16,
+        f3 = const offset_of!(Context, f) + 24,
+        f4 = const offset_of!(Context, f) + 32,
+        f5 = const offset_of!(Context, f) + 40,
+        f6 = const offset_of!(Context, f) + 48,
+        f7 = const offset_of!(Context, f) + 56,
+        f8 = const offset_of!(Context, f) + 64,
+        f9 = const offset_of!(Context, f) + 72,
+        f10 = const offset_of!(Context, f) + 80,
+        f11 = const offset_of!(Context, f) + 88,
+        f12 = const offset_of!(Context, f) + 96,
+        f13 = const offset_of!(Context, f) + 104,
+        f14 = const offset_of!(Context, f) + 112,
+        f15 = const offset_of!(Context, f) + 120,
+        f16 = const offset_of!(Context, f) + 128,
+        f17 = const offset_of!(Context, f) + 136,
+        f18 = const offset_of!(Context, f) + 144,
+        f19 = const offset_of!(Context, f) + 152,
+        f20 = const offset_of!(Context, f) + 160,
+        f21 = const offset_of!(Context, f) + 168,
+        f22 = const offset_of!(Context, f) + 176,
+        f23 = const offset_of!(Context, f) + 184,
+        f24 = const offset_of!(Context, f) + 192,
+        f25 = const offset_of!(Context, f) + 200,
+        f26 = const offset_of!(Context, f) + 208,
+        f27 = const offset_of!(Context, f) + 216,
+        f28 = const offset_of!(Context, f) + 224,
+        f29 = const offset_of!(Context, f) + 232,
+        f30 = const offset_of!(Context, f) + 240,
+        f31 = const offset_of!(Context, f) + 248,
+        fcsr = const offset_of!(Context, fcsr),
+    )
+}
+
+#[cfg(target_pointer_width = "32")]
+#[rustc_align(4)]
+#[unsafe(link_section = ".trap.handler")]
+#[unsafe(naked)]
+pub(crate) unsafe extern "C" fn trap_entry() {
+    core::arch::naked_asm!(
+        concat!(
+            // Get onto a kernel stack before touching memory when the trap came
+            // from U-mode: `rv_save_context_prologue!` stores at the *current*
+            // `sp`, which is safe for an M-mode trap (a thread stack) but fatal
+            // for a U-mode one, where it would be the user stack.
+            rv_user_entry_swap!(),
+            rv_save_context_prologue!(),
+            rv_save_context!(),
+            "
+            .option push
+            .option norelax
+            la gp, __global_pointer$
+            .option pop
+            mv s1, sp
+            csrr s2, mcause
+            csrr s3, mtval
+            call {enter_irq}
+            mv a0, s1
+            mv a1, s2
+            mv a2, s3
+            auipc a3, 0
+            addi a3, a3, 14 // Get the address of instruction which is after calling handle_trap.
+            call {handle_trap}
+            mv sp, a0
+            call {leave_irq}
+            ",
+            rv_restore_context!(),
+            rv_restore_context_epilogue!(),
+            // Undo the entry swap: `mscratch` was just refilled from the frame
+            // (user `sp`, or zero for a kernel thread), so this restores `sp`
+            // and re-arms the next trap in one step.
+            rv_user_exit_swap!(),
+            "
+            mret
+            "
+        ),
+        enter_irq = sym enter_irq,
+        leave_irq = sym leave_irq,
+        handle_trap = sym handle_trap,
+        ra = const offset_of!(Context, ra),
+        stack_size = const core::mem::size_of::<Context>(),
+        gp = const offset_of!(Context, gp),
+        tp = const offset_of!(Context, tp),
+        t0 = const offset_of!(Context, t0),
+        t1 = const offset_of!(Context, t1),
+        t2 = const offset_of!(Context, t2),
+        t3 = const offset_of!(Context, t3),
+        t4 = const offset_of!(Context, t4),
+        t5 = const offset_of!(Context, t5),
+        t6 = const offset_of!(Context, t6),
+        a0 = const offset_of!(Context, a0),
+        a1 = const offset_of!(Context, a1),
+        a2 = const offset_of!(Context, a2),
+        a3 = const offset_of!(Context, a3),
+        a4 = const offset_of!(Context, a4),
+        a5 = const offset_of!(Context, a5),
+        a6 = const offset_of!(Context, a6),
+        a7 = const offset_of!(Context, a7),
+        fp = const offset_of!(Context, fp),
+        s1 = const offset_of!(Context, s1),
+        s2 = const offset_of!(Context, s2),
+        s3 = const offset_of!(Context, s3),
+        s4 = const offset_of!(Context, s4),
+        s5 = const offset_of!(Context, s5),
+        s6 = const offset_of!(Context, s6),
+        s7 = const offset_of!(Context, s7),
+        s8 = const offset_of!(Context, s8),
+        s9 = const offset_of!(Context, s9),
+        s10 = const offset_of!(Context, s10),
+        s11 = const offset_of!(Context, s11),
+        mepc = const offset_of!(Context, mepc),
+        mscratch = const offset_of!(Context, mscratch),
+        mstatus = const offset_of!(Context, mstatus),
+        fcsr = const offset_of!(Context, fcsr),
     )
 }
 
@@ -256,6 +373,30 @@ extern "C" fn handle_ecall(ctx: &mut Context, cont: usize) -> usize {
             return sp;
         }
         return handle_ecall_switch(ctx, cont);
+    }
+    #[cfg(target_arch = "riscv64")]
+    if ctx.a7 == blueos_header::syscalls::NR::ExitThread as usize
+        && arch::previous_privilege() == super::MSTATUS_MPP_U
+    {
+        // Run the user-mode cleanup callback on the thread's separate exit
+        // stack before actually retiring it. The kernel cannot call a user
+        // function from M-mode, so redirect the trap frame to the user
+        // trampoline once; its second ExitThread finds no pending cleanup and
+        // falls through to the normal retire path.
+        let current = scheduler::current_thread_ref();
+        let pending = current.lock().take_user_exit();
+        if let Some((trampoline, cleanup, cleanup_arg, exit_sp)) = pending {
+            let status = ctx.a0;
+            ctx.mepc = trampoline;
+            ctx.a0 = cleanup;
+            ctx.a1 = cleanup_arg;
+            ctx.a2 = status;
+            ctx.a3 = 1;
+            ctx.ra = 0;
+            ctx.mscratch = exit_sp;
+            compiler_fence(Ordering::SeqCst);
+            return sp;
+        }
     }
     {
         compiler_fence(Ordering::SeqCst);

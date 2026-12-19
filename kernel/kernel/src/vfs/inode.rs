@@ -147,6 +147,10 @@ pub trait InodeOps: Any + Sync + Send {
         warn!("read_at is not implemented");
         Err(code::EINVAL)
     }
+    /// Non-blocking readiness query for `poll(2)`.
+    fn poll_ready(&self, events: i16) -> i16 {
+        events & (crate::vfs::file::POLLIN | crate::vfs::file::POLLOUT)
+    }
     fn write_at(&self, offset: usize, buf: &[u8], nonblock: bool) -> Result<usize, Error> {
         warn!("write_at is not implemented");
         Err(code::EINVAL)

@@ -49,6 +49,10 @@ pub mod tty;
 pub mod virtio;
 mod zero;
 
+/// Readiness bits shared with `poll(2)`.
+pub(crate) const POLLIN: i16 = 0x0001;
+pub(crate) const POLLOUT: i16 = 0x0004;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum DeviceClass {
@@ -199,7 +203,21 @@ pub trait Device: Send + Sync {
         Ok(())
     }
     fn read(&self, pos: u64, buf: &mut [u8], is_nonblocking: bool) -> Result<usize, ErrorKind>;
+    /// Read variant that can report errno values `embedded_io::ErrorKind`
+    /// cannot express, notably `EAGAIN` for a non-blocking read with no data.
+    fn read_with_error(
+        &self,
+        pos: u64,
+        buf: &mut [u8],
+        is_nonblocking: bool,
+    ) -> Result<usize, crate::error::Error> {
+        self.read(pos, buf, is_nonblocking).map_err(Into::into)
+    }
     fn write(&self, pos: u64, buf: &[u8], is_nonblocking: bool) -> Result<usize, ErrorKind>;
+    /// Report which of `events` are currently ready without blocking.
+    fn poll_ready(&self, events: i16) -> i16 {
+        events & (POLLIN | POLLOUT)
+    }
     fn ioctl(&self, request: u32, arg: usize) -> Result<(), ErrorKind> {
         Err(ErrorKind::Unsupported)
     }
