@@ -300,7 +300,11 @@ pub(crate) fn sigtimedwait(
         let observed = waker.load(Ordering::Acquire);
         {
             let mut sig = proc.signal().irqsave_lock();
-            let matching = sig.sigpending & wait_mask & !sig.sigmask;
+            // `set` is the signal set `sigtimedwait` waits for; it replaces the
+            // caller's mask for the duration of the call rather than being
+            // filtered by it, so a signal blocked by sigprocmask must still be
+            // consumable here.
+            let matching = sig.sigpending & wait_mask;
             if matching != 0 {
                 let signo = (1..=63)
                     .find(|s| matching & signal_bit(*s) != 0)
