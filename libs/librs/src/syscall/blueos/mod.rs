@@ -19,10 +19,11 @@ use crate::{
     mqueue::mq_attr,
 };
 use blueos_header::syscalls::NR::{
-    Accept, Bind, Chdir, ClockGetTime, ClockNanoSleep, Close, Connect, Dup2, FStat, Fcntl,
-    FreeAddrinfo, Ftruncate, GetAddrinfo, GetDents, Getcwd, Getsockopt, Ioctl, Link, Listen, Lseek,
-    Mkdir, Mmap, Open, Read, Recv, Recvfrom, Recvmsg, Rename, Rmdir, Send, Sendmsg, Sendto,
-    Setsockopt, Shutdown, Socket, Statfs, Unlink, Write,
+    Accept, Bind, Chdir, ClockGetTime, ClockNanoSleep, ClockSetTime, Close, Connect, Dup2, FStat,
+    FStatfs, Fcntl, FreeAddrinfo, Ftruncate, GetAddrinfo, GetDents, Getcwd, Getsockopt, Ioctl,
+    Link, Listen, Lseek, Mkdir, Mmap, MqClose, MqGetSetAttr, MqOpen, MqTimedReceive, MqTimedSend,
+    MqUnlink, Open, Read, Recv, Recvfrom, Recvmsg, Rename, Rmdir, RtSigProcmask, RtSigSuspend,
+    SchedYield, Send, Sendmsg, Sendto, Setsockopt, Shutdown, Socket, Statfs, Unlink, Write,
 };
 use blueos_scal::bk_syscall;
 use libc::{
@@ -71,46 +72,74 @@ impl Syscall for Sys {
         let Some(kernel_id) = crate::time::to_kernel_clock(clk_id) else {
             return Err(Errno(libc::EINVAL));
         };
-        match bk_syscall!(ClockGetTime, kernel_id, tp) {
-            0 => Ok(()),
-            _ => Err(Errno(-1)),
-        }
+        to_result(bk_syscall!(ClockGetTime, kernel_id, tp) as usize).map(|_| ())
     }
     fn write(fildes: c_int, buf: &[u8]) -> Result<usize> {
         to_result(bk_syscall!(Write, fildes, buf.as_ptr(), buf.len()) as usize)
     }
-    unsafe fn clock_getres(_clk_id: clockid_t, _tp: *mut timespec) -> Result<()> {
-        // blueos is not valid for this syscall now
+    unsafe fn clock_getres(clk_id: clockid_t, tp: *mut timespec) -> Result<()> {
+        if crate::time::to_kernel_clock(clk_id).is_none() {
+            return Err(Errno(libc::EINVAL));
+        }
+        if !tp.is_null() {
+            // Matches the C entry point in time/mod.rs; the kernel reports
+            // nanosecond-resolution timestamps even though scheduling ticks are
+            // coarser.
+            unsafe {
+                *tp = timespec {
+                    tv_sec: 0,
+                    tv_nsec: 1,
+                }
+            };
+        }
         Ok(())
     }
-    unsafe fn clock_settime(_clk_id: clockid_t, _tp: *const timespec) -> Result<()> {
-        // blueos is not valid for this syscall now
-        Ok(())
+    unsafe fn clock_settime(clk_id: clockid_t, tp: *const timespec) -> Result<()> {
+        let Some(kernel_id) = crate::time::to_kernel_clock(clk_id) else {
+            return Err(Errno(libc::EINVAL));
+        };
+        to_result(bk_syscall!(ClockSetTime, kernel_id, tp) as usize).map(|_| ())
     }
     unsafe fn nanosleep(rqtp: *const timespec, rmtp: *mut timespec) -> Result<()> {
         if rqtp.is_null() {
-            return Err(Errno(-1));
+            return Err(Errno(libc::EFAULT));
         }
-        // blueos is not valid for this syscall now
-        match bk_syscall!(ClockNanoSleep, 1, 0, rqtp, rmtp) {
-            0 => Ok(()),
-            _ => Err(Errno(-1)),
-        }
+        // nanosleep is clock_nanosleep(CLOCK_MONOTONIC, 0, ...).
+        unsafe { Self::clock_nanosleep(crate::time::CLOCK_MONOTONIC, 0, rqtp, rmtp) }
     }
     unsafe fn clock_nanosleep(
-        _clk_id: clockid_t,
-        _flags: c_int,
-        _rqtp: *const timespec,
-        _rmtp: *mut timespec,
+        clk_id: clockid_t,
+        flags: c_int,
+        rqtp: *const timespec,
+        rmtp: *mut timespec,
     ) -> Result<()> {
-        // blueos is not valid for this syscall now
-        Ok(())
+        let Some(kernel_id) = crate::time::to_kernel_clock(clk_id) else {
+            return Err(Errno(libc::EINVAL));
+        };
+        to_result(bk_syscall!(ClockNanoSleep, kernel_id, flags, rqtp, rmtp) as usize).map(|_| ())
     }
     fn read(fildes: c_int, buf: &mut [u8]) -> Result<usize> {
         to_result(bk_syscall!(Read, fildes, buf.as_mut_ptr() as *mut c_void, buf.len()) as usize)
     }
     fn access(_path: CStr, _mode: c_int) -> Result<()> {
-        // blueos is not valid for this syscall now
+        // The kernel has no access(2) syscall. Probe the same capability open(2)
+        // would use and close the probe fd immediately; X_OK degrades to an
+        // existence check because the VFS does not expose execute checks here.
+        const ACCESS_MASK: c_int = libc::F_OK | libc::R_OK | libc::W_OK | libc::X_OK;
+        if _mode & !ACCESS_MASK != 0 {
+            return Err(Errno(libc::EINVAL));
+        }
+        let write_only = _mode & libc::W_OK != 0 && _mode & libc::R_OK == 0;
+        let flags = if write_only {
+            libc::O_WRONLY
+        } else {
+            libc::O_RDONLY
+        };
+        let fd = bk_syscall!(Open, _path.as_ptr(), flags, 0 as mode_t) as c_int;
+        if fd < 0 {
+            return Err(Errno(-fd));
+        }
+        let _ = bk_syscall!(Close, fd);
         Ok(())
     }
     fn chdir(_path: CStr) -> Result<usize> {
@@ -121,8 +150,7 @@ impl Syscall for Sys {
         to_result(bk_syscall!(Getcwd, buf, size) as usize).map(|_| ())
     }
     fn chmod(_path: CStr, _mode: mode_t) -> Result<()> {
-        // blueos is not valid for this syscall now
-        Ok(())
+        Err(Errno(libc::ENOSYS))
     }
     fn fcntl(fildes: c_int, cmd: c_int, arg: usize) -> Result<c_int> {
         to_result(bk_syscall!(Fcntl, fildes, cmd, arg) as usize).map(|e| e as c_int)
@@ -133,8 +161,7 @@ impl Syscall for Sys {
         )
     }
     fn fchmod(_fildes: c_int, _mode: mode_t) -> Result<()> {
-        // blueos is not valid for this syscall now
-        Ok(())
+        Err(Errno(libc::ENOSYS))
     }
     fn fdatasync(_fildes: c_int) -> Result<()> {
         // blueos is not valid for this syscall now
@@ -145,7 +172,48 @@ impl Syscall for Sys {
         to_result(bk_syscall!(FStat, _fildes, _buf) as usize).map(|_| ())
     }
     unsafe fn fstatvfs(_fildes: c_int, _buf: *mut statvfs) -> Result<()> {
-        // blueos is not valid for this syscall now
+        if _buf.is_null() {
+            return Err(Errno(libc::EFAULT));
+        }
+        // Mirror of kernel `vfs::syscalls::Statfs`. The kernel returns statfs
+        // layout; libc's statvfs has a different field order and no f_type/
+        // f_spare, so translate instead of exposing raw bytes.
+        #[repr(C)]
+        struct KernelStatfs {
+            f_type: c_ulong,
+            f_bsize: c_ulong,
+            f_blocks: libc::fsblkcnt_t,
+            f_bfree: libc::fsblkcnt_t,
+            f_bavail: libc::fsblkcnt_t,
+            f_files: libc::fsfilcnt_t,
+            f_ffree: libc::fsfilcnt_t,
+            f_fsid: u64,
+            f_namelen: c_ulong,
+            f_frsize: c_ulong,
+            f_flags: c_ulong,
+            f_spare: [c_ulong; 4],
+        }
+        let mut kfs = core::mem::MaybeUninit::<KernelStatfs>::zeroed();
+        let ret = bk_syscall!(FStatfs, _fildes, kfs.as_mut_ptr()) as c_int;
+        if ret < 0 {
+            return Err(Errno(-ret));
+        }
+        let kfs = unsafe { kfs.assume_init() };
+        unsafe {
+            *_buf = statvfs {
+                f_bsize: kfs.f_bsize,
+                f_frsize: kfs.f_frsize,
+                f_blocks: kfs.f_blocks,
+                f_bfree: kfs.f_bfree,
+                f_bavail: kfs.f_bavail,
+                f_files: kfs.f_files,
+                f_ffree: kfs.f_ffree,
+                f_favail: kfs.f_ffree,
+                f_fsid: kfs.f_fsid as c_ulong,
+                f_flag: kfs.f_flags,
+                f_namemax: kfs.f_namelen,
+            };
+        }
         Ok(())
     }
     fn link(path1: CStr, path2: CStr) -> Result<()> {
@@ -167,7 +235,39 @@ impl Syscall for Sys {
         to_result(bk_syscall!(Dup2, oldfd, newfd) as usize).map(|fd| fd as c_int)
     }
     unsafe fn uname(_utsname: *mut utsname) -> Result<()> {
-        // blueos is not valid for this syscall now
+        if _utsname.is_null() {
+            return Err(Errno(libc::EFAULT));
+        }
+        let machine: &[u8] = if cfg!(target_arch = "riscv64") {
+            b"riscv64"
+        } else if cfg!(target_arch = "riscv32") {
+            b"riscv32"
+        } else if cfg!(target_arch = "aarch64") {
+            b"aarch64"
+        } else if cfg!(target_arch = "arm") {
+            b"arm"
+        } else {
+            b"unknown"
+        };
+        let base = _utsname as *mut u8;
+        unsafe {
+            core::ptr::write_bytes(base, 0, core::mem::size_of::<utsname>());
+        }
+        let fields: [(usize, &[u8]); 6] = [
+            (core::mem::offset_of!(utsname, sysname), b"BlueOS"),
+            (core::mem::offset_of!(utsname, nodename), b"blueos"),
+            (core::mem::offset_of!(utsname, release), b"1.0"),
+            (core::mem::offset_of!(utsname, version), b"BlueKernel"),
+            (core::mem::offset_of!(utsname, machine), machine),
+            (core::mem::offset_of!(utsname, domainname), b""),
+        ];
+        for (offset, value) in fields {
+            if !value.is_empty() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(value.as_ptr(), base.add(offset), value.len());
+                }
+            }
+        }
         Ok(())
     }
     fn open(path: CStr, oflag: c_int, mode: mode_t) -> c_int {
@@ -187,32 +287,31 @@ impl Syscall for Sys {
         to_result(bk_syscall!(Mkdir, _path.as_ptr(), _mode) as usize).map(|_| ())
     }
     fn mkfifo(_path: CStr, _mode: mode_t) -> Result<()> {
-        // blueos is not valid for this syscall now
-        Ok(())
+        Err(Errno(libc::ENOSYS))
     }
     fn rmdir(path: CStr) -> Result<()> {
         // blueos is not valid for this syscall now
         to_result(bk_syscall!(Rmdir, path.as_ptr()) as usize).map(|_| ())
     }
     fn mknod(_path: CStr, _mode: mode_t, _dev: dev_t) -> Result<()> {
-        // blueos is not valid for this syscall now
-        Ok(())
+        Err(Errno(libc::ENOSYS))
     }
     fn mknodat(_dir_fildes: c_int, _path: CStr, _mode: mode_t, _dev: dev_t) -> Result<()> {
-        // blueos is not valid for this syscall now
-        Ok(())
+        Err(Errno(libc::ENOSYS))
     }
     fn pause() -> Result<()> {
-        // blueos is not valid for this syscall now
-        Ok(())
+        // pause() == sigsuspend(current mask). The kernel's RtSigSuspend
+        // returns -EINTR once a handler runs; a terminating default signal
+        // never comes back here.
+        let mut mask: u64 = 0;
+        to_result(bk_syscall!(RtSigProcmask, 0 as c_int, 0usize, &mut mask as *mut u64) as usize)?;
+        unsafe { to_result(bk_syscall!(RtSigSuspend, &mask as *const u64) as usize).map(|_| ()) }
     }
     fn nice(_inc: c_int) -> Result<c_int> {
-        // blueos is not valid for this syscall now
-        Ok(0)
+        Err(Errno(libc::ENOSYS))
     }
     fn readlink(_path: CStr, _buf: &mut [u8]) -> Result<usize> {
-        // blueos is not valid for this syscall now
-        Ok(0)
+        Err(Errno(libc::ENOSYS))
     }
     fn lseek(fildes: c_int, offset: off_t, whence: c_int) -> off_t {
         // blueos is not valid for this syscall now
@@ -226,8 +325,7 @@ impl Syscall for Sys {
         to_result(bk_syscall!(Unlink, _path.as_ptr()) as usize).map(|_| ())
     }
     fn symlink(_path1: CStr, _path2: CStr) -> Result<()> {
-        // blueos is not valid for this syscall now
-        Ok(())
+        Err(Errno(libc::ENOSYS))
     }
     fn sync() -> Result<()> {
         // blueos is not valid for this syscall now
@@ -243,16 +341,16 @@ impl Syscall for Sys {
         _mode: mode_t,
         _attr: *const mq_attr,
     ) -> Result<c_int> {
-        // blueos is not valid for this syscall now
-        Err(Errno(-1))
+        to_result(bk_syscall!(MqOpen, _name, _oflag, _mode, _attr) as usize).map(|fd| fd as c_int)
     }
     unsafe fn mq_getsetattr(_mqdes: c_int, _new: *mut mq_attr, _old: *mut mq_attr) -> Result<()> {
-        // blueos is not valid for this syscall now
-        Ok(())
+        to_result(bk_syscall!(MqGetSetAttr, _mqdes, _new, _old) as usize).map(|_| ())
     }
     unsafe fn mq_unlink(_name: *const c_char) -> Result<()> {
-        // blueos is not valid for this syscall now
-        Ok(())
+        to_result(bk_syscall!(MqUnlink, _name) as usize).map(|_| ())
+    }
+    unsafe fn mq_close(_mqdes: c_int) -> Result<()> {
+        to_result(bk_syscall!(MqClose, _mqdes) as usize).map(|_| ())
     }
     unsafe fn mq_timedsend(
         _mqdes: c_int,
@@ -261,8 +359,10 @@ impl Syscall for Sys {
         _msg_prio: c_uint,
         _timeout: *const timespec,
     ) -> Result<c_int> {
-        // blueos is not valid for this syscall now
-        Err(Errno(-1))
+        to_result(
+            bk_syscall!(MqTimedSend, _mqdes, _msg_ptr, _msg_len, _msg_prio, _timeout) as usize,
+        )
+        .map(|r| r as c_int)
     }
     unsafe fn mq_timedreceive(
         _mqdes: c_int,
@@ -271,36 +371,39 @@ impl Syscall for Sys {
         _msg_prio: *mut c_uint,
         _timeout: *const timespec,
     ) -> Result<ssize_t> {
-        // blueos is not valid for this syscall now
-        Err(Errno(-1))
+        to_result(bk_syscall!(
+            MqTimedReceive,
+            _mqdes,
+            _msg_ptr,
+            _msg_len,
+            _msg_prio,
+            _timeout
+        ) as usize)
+        .map(|r| r as ssize_t)
     }
     fn sched_yield() -> Result<()> {
-        // blueos is not valid for this syscall now
-        Ok(())
+        to_result(bk_syscall!(SchedYield) as usize).map(|_| ())
     }
     unsafe fn sched_rr_get_interval(_pid: c_int, _interval: *mut timespec) -> Result<()> {
-        // blueos is not valid for this syscall now
-        Ok(())
+        Err(Errno(libc::ENOSYS))
     }
     fn sched_get_priority_min(_policy: c_int) -> c_int {
-        // blueos is not valid for this syscall now
+        // Kernel priority space is 0..=config::MAX_THREAD_PRIORITY (31 with
+        // ThreadPriority = u32); lower values are higher priority, matching
+        // pthread_setschedparam's existing pass-through contract.
         0
     }
     fn sched_get_priority_max(_policy: c_int) -> c_int {
-        // blueos is not valid for this syscall now
-        0
+        31
     }
     fn pipe2(_fds: &mut [c_int], _flags: c_int) -> Result<()> {
-        // blueos is not valid for this syscall now
-        Err(Errno(-1))
+        Err(Errno(libc::ENOSYS))
     }
     fn pread(_fildes: c_int, _buf: &mut [u8], _off: off_t) -> Result<usize> {
-        // blueos is not valid for this syscall now
-        Err(Errno(-1))
+        Err(Errno(libc::ENOSYS))
     }
     fn pwrite(_fildes: c_int, _buf: &[u8], _off: off_t) -> Result<usize> {
-        // blueos is not valid for this syscall now
-        Err(Errno(-1))
+        Err(Errno(libc::ENOSYS))
     }
 
     unsafe fn socket(domain: c_int, type_: c_int, protocol: c_int) -> Result<c_int> {
