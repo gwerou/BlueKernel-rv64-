@@ -63,6 +63,9 @@ const KERNEL_CLOCK_MONOTONIC: usize = 1;
 
 /// Linux input-event record layout emitted by the kernel evdev bridge.
 const EVENT_SIZE: usize = 24;
+/// Probe `/dev/input0..3` so both keyboard-first and mouse-first enumeration
+/// find the pointer automatically.
+const MAX_INPUTS: usize = 4;
 const EV_KEY: u16 = 0x01;
 const EV_REL: u16 = 0x02;
 const REL_X: u16 = 0x00;
@@ -645,7 +648,7 @@ struct BufferInfo {
 }
 
 struct MouseState {
-    fd: isize,
+    fds: [isize; MAX_INPUTS],
     x: i32,
     y: i32,
     events: u32,
@@ -659,17 +662,30 @@ struct MouseState {
 
 impl MouseState {
     fn open(min_x: i32, max_x: i32, min_y: i32, max_y: i32) -> Self {
-        let path = b"/dev/input0\0";
-        let flags = (O_RDONLY | O_NONBLOCK) as usize;
-        let fd =
-            unsafe { raw_syscall(NR::Open as usize, path.as_ptr() as usize, flags, 0) as isize };
+        let mut fds = [-1isize; MAX_INPUTS];
+        let mut ready = false;
+        for index in 0..MAX_INPUTS {
+            let mut path = [0u8; 16];
+            let prefix = b"/dev/input";
+            path[..prefix.len()].copy_from_slice(prefix);
+            path[prefix.len()] = b'0' + index as u8;
+            path[prefix.len() + 1] = 0;
+            let flags = (O_RDONLY | O_NONBLOCK) as usize;
+            let fd = unsafe {
+                raw_syscall(NR::Open as usize, path.as_ptr() as usize, flags, 0) as isize
+            };
+            fds[index] = fd;
+            if fd >= 0 {
+                ready = true;
+            }
+        }
         Self {
-            fd,
+            fds,
             x: (min_x + max_x) / 2,
             y: (min_y + max_y) / 2,
             events: 0,
             clicks: 0,
-            ready: fd >= 0,
+            ready,
             min_x,
             max_x,
             min_y,
@@ -693,47 +709,51 @@ impl MouseState {
     }
 
     fn drain(&mut self) {
-        if self.fd < 0 {
-            return;
-        }
         let mut records = [0u8; EVENT_SIZE * 16];
-        loop {
-            let count = unsafe {
-                raw_syscall(
-                    NR::Read as usize,
-                    self.fd as usize,
-                    records.as_mut_ptr() as usize,
-                    records.len(),
-                ) as isize
-            };
-            if count <= 0 {
-                break;
+        for fd_index in 0..MAX_INPUTS {
+            let fd = self.fds[fd_index];
+            if fd < 0 {
+                continue;
             }
-            let count = count as usize;
-            let events = count / EVENT_SIZE;
-            for event_index in 0..events {
-                let offset = event_index * EVENT_SIZE;
-                let event_type = u16::from_ne_bytes([records[offset + 16], records[offset + 17]]);
-                let code = u16::from_ne_bytes([records[offset + 18], records[offset + 19]]);
-                let value = i32::from_ne_bytes([
-                    records[offset + 20],
-                    records[offset + 21],
-                    records[offset + 22],
-                    records[offset + 23],
-                ]);
-                self.events = self.events.saturating_add(1);
-                if event_type == EV_REL && code == REL_X {
-                    self.x = self.x.saturating_add(value);
-                    self.clamp();
-                } else if event_type == EV_REL && code == REL_Y {
-                    self.y = self.y.saturating_add(value);
-                    self.clamp();
-                } else if event_type == EV_KEY && code == BTN_LEFT && value != 0 {
-                    self.clicks = self.clicks.saturating_add(1);
+            loop {
+                let count = unsafe {
+                    raw_syscall(
+                        NR::Read as usize,
+                        fd as usize,
+                        records.as_mut_ptr() as usize,
+                        records.len(),
+                    ) as isize
+                };
+                if count <= 0 {
+                    break;
                 }
-            }
-            if count < records.len() {
-                break;
+                let count = count as usize;
+                let events = count / EVENT_SIZE;
+                for event_index in 0..events {
+                    let offset = event_index * EVENT_SIZE;
+                    let event_type =
+                        u16::from_ne_bytes([records[offset + 16], records[offset + 17]]);
+                    let code = u16::from_ne_bytes([records[offset + 18], records[offset + 19]]);
+                    let value = i32::from_ne_bytes([
+                        records[offset + 20],
+                        records[offset + 21],
+                        records[offset + 22],
+                        records[offset + 23],
+                    ]);
+                    self.events = self.events.saturating_add(1);
+                    if event_type == EV_REL && code == REL_X {
+                        self.x = self.x.saturating_add(value);
+                        self.clamp();
+                    } else if event_type == EV_REL && code == REL_Y {
+                        self.y = self.y.saturating_add(value);
+                        self.clamp();
+                    } else if event_type == EV_KEY && code == BTN_LEFT && value != 0 {
+                        self.clicks = self.clicks.saturating_add(1);
+                    }
+                }
+                if count < records.len() {
+                    break;
+                }
             }
         }
     }
