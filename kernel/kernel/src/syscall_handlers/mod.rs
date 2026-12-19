@@ -1203,7 +1203,7 @@ define_syscall_handler!(
 );
 define_syscall_handler!(
     sigqueueinfo(tid: c_int, sig: c_int, info: *const c_void) -> c_int {
-        posix_signals::sigqueueinfo(tid, sig, info)
+        posix_signals::sigqueueinfo(tid, sig, info.cast::<siginfo_t>())
     }
 );
 define_syscall_handler!(

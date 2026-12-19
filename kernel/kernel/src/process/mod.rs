@@ -100,6 +100,11 @@ pub(crate) struct SignalState {
     pub sigaction: [SignalAction; 64],
     /// Signals that have been delivered but not yet acted on.
     pub sigpending: u64,
+    /// First 32 bytes of the queued `siginfo_t` for each pending signal
+    /// (SI_QUEUE payload: si_signo/errno/code + pid/uid/sigval). Zero when the
+    /// signal was queued without payload (`kill` / timer expiry); standard
+    /// signals coalesce, so the first payload stays until the bit is consumed.
+    pub pending_info: [[u8; 32]; 64],
     /// Signals currently masked by this thread's `sigprocmask`.
     pub sigmask: u64,
     /// Alternate signal stack (`sigaltstack`): base, size and flags
@@ -134,6 +139,7 @@ impl SignalState {
                 sa_restorer: 0,
             }; 64],
             sigpending: 0,
+            pending_info: [[0u8; 32]; 64],
             sigmask: 0,
             altstack_sp: 0,
             altstack_size: 0,
@@ -158,6 +164,13 @@ impl SignalState {
 /// aligned — we hand it directly to the user side.  `saved_onstack` occupies
 /// the padding slot that used to sit between `signo` and `saved_mask`, so the
 /// frame size and alignment are unchanged.
+///
+/// Floating-point state (`f0`–`f31` and `fcsr`) is intentionally not part of
+/// this frame yet: the current rv64 build is soft-float (`-mabi=lp64`) and
+/// leaves `mstatus.FS` off, so user mode has no live FP registers. Before
+/// enabling FP (hard-float target or setting `FS` for rv64gc), extend both the
+/// thread `Context` switch and this signal frame with the FP save area and
+/// track `mstatus.FS` dirty/clean state.
 #[repr(C)]
 pub(crate) struct SignalFrame {
     /// Saved trap-time context.  `sigreturn` restores from this.
@@ -227,6 +240,7 @@ pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
         }
         let bit = signal_bit(signo);
         sig.sigpending &= !bit; // consume — we're acting on it now
+        sig.pending_info[signo as usize] = [0u8; 32];
         let action = sig.sigaction[signo as usize]; // Copy
         if action.sa_handler == SIG_DFL_HANDLER
             || action.sa_handler == SIG_IGN_HANDLER
@@ -391,24 +405,39 @@ pub(crate) fn restore_signal_frame(ctx: &mut crate::arch::riscv::Context) -> Res
 
 /// Queue `signo` on `proc` and wake any thread blocked in `sigsuspend` /
 /// `sigtimedwait` on it.
-pub(crate) fn queue_pending_signal(proc: &Process, signo: i32) {
+fn queue_pending_signal_with_payload(proc: &Process, signo: i32, info: Option<[u8; 32]>) {
     if !(1..=63).contains(&signo) {
         return;
     }
     {
         let mut sig = proc.signal().irqsave_lock();
-        sig.sigpending |= signal_bit(signo);
+        let bit = signal_bit(signo);
+        if sig.sigpending & bit == 0 {
+            sig.pending_info[signo as usize] = info.unwrap_or([0u8; 32]);
+        }
+        sig.sigpending |= bit;
     }
     proc.signal_waker().fetch_add(1, Ordering::Release);
     let _wake = crate::sync::atomic_wake(proc.signal_waker(), usize::MAX);
 }
 
+/// Queue `signo` without an accompanying `siginfo_t` payload.
+pub(crate) fn queue_pending_signal(proc: &Process, signo: i32) {
+    queue_pending_signal_with_payload(proc, signo, None);
+}
+
+/// Queue `signo` together with the first 32 bytes of a `siginfo_t` supplied by
+/// `rt_sigqueueinfo`.
+pub(crate) fn queue_pending_signal_with_info(proc: &Process, signo: i32, info: [u8; 32]) {
+    queue_pending_signal_with_payload(proc, signo, Some(info));
+}
+
 /// Queue `signo` on the process with `pid`, if it exists.
-pub(crate) fn queue_pending_signal_to_pid(pid: u32, signo: i32) -> bool {
+pub(crate) fn queue_pending_signal_to_pid_with_info(pid: u32, signo: i32, info: [u8; 32]) -> bool {
     let Some(proc) = ProcessManager::get().process_table().get(Pid(pid)) else {
         return false;
     };
-    queue_pending_signal(&proc, signo);
+    queue_pending_signal_with_info(&proc, signo, info);
     true
 }
 
@@ -756,6 +785,7 @@ impl Process {
         let parent_sig = parent.signal.irqsave_lock();
         let mut child_sig = *parent_sig;
         child_sig.sigpending = 0;
+        child_sig.pending_info = [[0u8; 32]; 64];
         child_sig.deferred_restore_valid = false;
         child_sig.deferred_restore_mask = 0;
         drop(parent_sig);

@@ -68,7 +68,10 @@ impl Syscall for Sys {
     }
 
     unsafe fn clock_gettime(clk_id: clockid_t, tp: *mut timespec) -> Result<()> {
-        match bk_syscall!(ClockGetTime, clk_id, tp) {
+        let Some(kernel_id) = crate::time::to_kernel_clock(clk_id) else {
+            return Err(Errno(libc::EINVAL));
+        };
+        match bk_syscall!(ClockGetTime, kernel_id, tp) {
             0 => Ok(()),
             _ => Err(Errno(-1)),
         }

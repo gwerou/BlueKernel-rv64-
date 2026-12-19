@@ -26,7 +26,7 @@ use crate::{
     time::Tick,
 };
 use core::{ffi::c_int, ptr, sync::atomic::Ordering};
-use libc::{c_long, EAGAIN, EINTR, EINVAL, EPERM, ESRCH};
+use libc::{c_long, EAGAIN, EFAULT, EINTR, EINVAL, EPERM, ESRCH};
 
 const SIG_BLOCK: c_int = 0;
 const SIG_UNBLOCK: c_int = 1;
@@ -180,20 +180,52 @@ pub(crate) fn sigprocmask(how: c_int, set: *const u64, oldset: *mut u64) -> c_in
     0
 }
 
-pub(crate) fn sigqueueinfo(tid: c_int, sig: c_int, _info: *const core::ffi::c_void) -> c_int {
+fn read_le_i32(bytes: &[u8], offset: usize) -> c_int {
+    let mut raw = [0u8; 4];
+    raw.copy_from_slice(&bytes[offset..offset + 4]);
+    i32::from_ne_bytes(raw)
+}
+
+pub(crate) fn sigqueueinfo(tid: c_int, sig: c_int, info: *const siginfo_t) -> c_int {
     if !(1..=63).contains(&sig) {
         return -(EINVAL as c_int);
+    }
+    if info.is_null() {
+        // Like Linux `rt_sigqueueinfo`, a valid `siginfo_t` is mandatory.
+        return -(EFAULT as c_int);
     }
     let Some(proc) = current_process() else {
         return -(EPERM as c_int);
     };
+    // Copy the meaningful prefix of the user `siginfo_t` (offset 0..32 covers
+    // si_signo/si_errno/si_code + the SI_QUEUE/SI_TIMER union including
+    // sigval). On rv64 `info` is the kernel staging copy; on other targets it
+    // is the raw user pointer the other signal handlers also read.
+    let mut raw = [0u8; 32];
+    for (i, byte) in raw.iter_mut().enumerate() {
+        // SAFETY: caller supplied a readable 128-byte `siginfo_t`.
+        *byte = unsafe { ptr::read_unaligned(info.cast::<u8>().add(i)) };
+    }
+    if read_le_i32(&raw, 0) != sig {
+        return -(EINVAL as c_int);
+    }
+    // Userspace cannot forge kernel-origin si_code values (>= 0); queued
+    // signals use a negative code such as SI_QUEUE (-1).
+    if read_le_i32(&raw, 8) >= 0 {
+        return -(EPERM as c_int);
+    }
+    // si_errno is always cleared; si_pid/si_uid identify this sender rather
+    // than trusting whatever the caller put in those fields.
+    raw[4..8].copy_from_slice(&0i32.to_ne_bytes());
+    raw[16..20].copy_from_slice(&(proc.pid().0 as c_int).to_ne_bytes());
+    raw[20..24].copy_from_slice(&0i32.to_ne_bytes());
     let my_pid = proc.pid().0 as c_int;
     let cur_tid = crate::thread::Thread::id(crate::scheduler::current_thread_ref()) as c_int;
     if tid == my_pid || tid == cur_tid || tid == 0 {
-        process::queue_pending_signal(&proc, sig);
+        process::queue_pending_signal_with_info(&proc, sig, raw);
         return 0;
     }
-    if tid > 0 && process::queue_pending_signal_to_pid(tid as u32, sig) {
+    if tid > 0 && process::queue_pending_signal_to_pid_with_info(tid as u32, sig, raw) {
         return 0;
     }
     -(ESRCH as c_int)
@@ -274,10 +306,12 @@ pub(crate) fn sigtimedwait(
                     .find(|s| matching & signal_bit(*s) != 0)
                     .unwrap_or(0);
                 sig.sigpending &= !signal_bit(signo);
+                let stored = sig.pending_info[signo as usize];
+                sig.pending_info[signo as usize] = [0u8; 32];
                 drop(sig);
                 if !info.is_null() {
                     let pid = proc.pid().0 as c_int;
-                    write_siginfo(info, signo as c_int, pid);
+                    write_siginfo(info, signo as c_int, pid, stored);
                 }
                 return signo as c_long;
             }
@@ -296,21 +330,22 @@ pub(crate) fn sigtimedwait(
     }
 }
 
-fn write_siginfo(info: *mut siginfo_t, signo: c_int, pid: c_int) {
-    // SAFETY: buffer is `size_of::<siginfo_t>()` bytes (user pointer on
-    // aarch64, kernel staging buffer on rv64).
-    unsafe {
-        let bytes =
-            core::slice::from_raw_parts_mut(info.cast::<u8>(), core::mem::size_of::<siginfo_t>());
-        bytes.fill(0);
-        let words = info.cast::<c_int>();
-        ptr::write_unaligned(words, signo);
-        ptr::write_unaligned(words.add(1), 0); // si_errno
-        ptr::write_unaligned(words.add(2), 0); // si_code = SI_USER
-        ptr::write_unaligned(words.add(3), 0); // __pad0
-                                               // First member of the Linux `_sifields` union for SI_USER: si_pid and
-                                               // si_uid; the remaining bytes stay zero.
-        ptr::write_unaligned(words.add(4), pid);
-        ptr::write_unaligned(words.add(5), 0);
+fn write_siginfo(info: *mut siginfo_t, signo: c_int, pid: c_int, stored: [u8; 32]) {
+    let mut buf = [0u8; 128];
+    if read_le_i32(&stored, 0) == signo {
+        // Payload captured from `rt_sigqueueinfo` (si_code/si_pid/si_uid/sigval
+        // already validated and stamped when it was queued).
+        buf[..32].copy_from_slice(&stored);
+    } else {
+        // No payload was attached (timer expiry or plain queue): synthesize
+        // the SI_USER fields with this process as the sender.
+        buf[0..4].copy_from_slice(&signo.to_ne_bytes());
+        buf[8..12].copy_from_slice(&0i32.to_ne_bytes()); // si_code = SI_USER
+        buf[16..20].copy_from_slice(&pid.to_ne_bytes());
+        buf[20..24].copy_from_slice(&0i32.to_ne_bytes());
     }
+    // SAFETY: `info` is a 128-byte staging buffer (rv64) or user `siginfo_t`
+    // (other targets); copying exactly one `siginfo_t`.
+    let n = core::mem::size_of::<siginfo_t>().min(buf.len());
+    unsafe { ptr::copy_nonoverlapping(buf.as_ptr(), info.cast::<u8>(), n) };
 }

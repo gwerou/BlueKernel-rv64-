@@ -123,23 +123,27 @@ pub unsafe extern "C" fn _exit(_code: c_int) -> ! {
 
 // quickjs.c's js__hrtime_ns (cutils.h) and quickjs-libc.c call clock_gettime
 // directly. Route it to the kernel clock syscall.
-// Clock-id translation: the toolchain's <time.h> numbers clocks the Linux
-// way (CLOCK_REALTIME=1, CLOCK_MONOTONIC=4), but the kernel's clock syscalls
-// use CLOCK_REALTIME=0 / CLOCK_MONOTONIC=1 (kernel posix_timers.rs). quickjs
-// compiled against the toolchain headers therefore passes CLOCK_MONOTONIC=4,
-// which the kernel rejects (EINVAL). Map the toolchain ids to the kernel ids
-// here; any other id is treated as monotonic (the only high-res clock the
-// engine asks for).
+// Clock-id translation: newlib's <time.h> numbers clocks as
+// CLOCK_REALTIME=1 / CLOCK_PROCESS_CPUTIME_ID=2 / CLOCK_THREAD_CPUTIME_ID=3 /
+// CLOCK_MONOTONIC=4, while the BlueOS kernel uses 0/2/3/1 respectively
+// (posix_timers.rs). quickjs passes the newlib ids from its C headers; map
+// them explicitly and reject unknown ids instead of silently treating them
+// as monotonic.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn clock_gettime(clock_id: clockid_t, tp: *mut timespec) -> c_int {
     if tp.is_null() {
         return fail(libc::EFAULT);
     }
-    const TOOLCHAIN_CLOCK_REALTIME: clockid_t = 1;
-    let kernel_id = if clock_id == TOOLCHAIN_CLOCK_REALTIME {
-        CLOCK_REALTIME
-    } else {
-        CLOCK_MONOTONIC
+    const NEWLIB_CLOCK_REALTIME: clockid_t = 1;
+    const NEWLIB_CLOCK_MONOTONIC: clockid_t = 4;
+    const NEWLIB_CLOCK_PROCESS_CPUTIME_ID: clockid_t = 2;
+    const NEWLIB_CLOCK_THREAD_CPUTIME_ID: clockid_t = 3;
+    let kernel_id = match clock_id {
+        NEWLIB_CLOCK_REALTIME => CLOCK_REALTIME,
+        NEWLIB_CLOCK_MONOTONIC => CLOCK_MONOTONIC,
+        NEWLIB_CLOCK_PROCESS_CPUTIME_ID => 2,
+        NEWLIB_CLOCK_THREAD_CPUTIME_ID => 3,
+        _ => return fail(libc::EINVAL),
     };
     bk_syscall!(ClockGetTime, kernel_id, tp) as c_int
 }

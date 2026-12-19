@@ -201,7 +201,27 @@ pub unsafe extern "C" fn sigprocmask(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sigqueue(pid: pid_t, sig: c_int, val: sigval) -> c_int {
-    syscall_result(bk_syscall!(RtSigQueueInfo, pid, sig, val.sival_ptr) as isize)
+    // `rt_sigqueueinfo` takes a pointer to a full `siginfo_t`, not the bare
+    // sigval pointer. Fill the SI_QUEUE prefix (si_code = SI_QUEUE) and put
+    // the caller's value in the union's sigval slot at offset 24; the kernel
+    // validates si_signo/si_code and stamps si_pid/si_uid on the way in.
+    let mut info: siginfo_t = unsafe { mem::zeroed() };
+    info.si_signo = sig;
+    info.si_errno = 0;
+    info.si_code = -1; // SI_QUEUE
+    unsafe {
+        let value_slot = (&mut info as *mut siginfo_t)
+            .cast::<u8>()
+            .add(24)
+            .cast::<usize>();
+        ptr::write_unaligned(value_slot, val.sival_ptr as usize);
+    }
+    syscall_result(bk_syscall!(
+        RtSigQueueInfo,
+        pid,
+        sig,
+        &info as *const siginfo_t as *const c_void
+    ) as isize)
 }
 
 #[unsafe(no_mangle)]
