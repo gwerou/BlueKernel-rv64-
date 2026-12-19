@@ -124,7 +124,14 @@ impl Builder {
     #[inline]
     #[cfg(user_mode)]
     pub fn user(pc: usize, sp: usize) -> Self {
-        Self::new(Entry::User { pc, sp })
+        Self::user_start(pc, sp, 0)
+    }
+
+    /// User thread whose first U-mode entry receives `arg` in `a0`.
+    #[inline]
+    #[cfg(user_mode)]
+    pub fn user_start(pc: usize, sp: usize, arg: usize) -> Self {
+        Self::new(Entry::User { pc, sp, arg })
     }
 
     #[inline]

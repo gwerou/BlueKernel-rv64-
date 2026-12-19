@@ -928,6 +928,21 @@ fn flags_to_string(flags: c_int) -> String {
     result
 }
 
+/// Non-blocking readiness query for one descriptor, used by `poll(2)`.
+/// Returns the subset of `events` that is ready plus `POLLNVAL` for an
+/// unknown descriptor; negative descriptors are ignored.
+pub fn poll_ready(fd: c_int, events: i16) -> i16 {
+    use crate::vfs::file::POLLNVAL;
+    if fd < 0 {
+        return 0;
+    }
+    current_fd!(table, err: POLLNVAL);
+    match table.get_file_ops(fd) {
+        Some(ops) => ops.poll_ready(events),
+        None => POLLNVAL,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

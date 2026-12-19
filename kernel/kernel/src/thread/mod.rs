@@ -97,6 +97,7 @@ pub enum Entry {
     User {
         pc: usize,
         sp: usize,
+        arg: usize,
     },
 }
 
@@ -354,6 +355,11 @@ pub struct Thread {
     // Exit status written by `ExitThread(status)` before the thread retires,
     // consumed by the process zombie path when this thread is the last one.
     exit_code: AtomicU32,
+    /// User-mode thread exit cleanup: (trampoline, cleanup, argument, exit sp).
+    /// `ExitThread` from U-mode redirects to `trampoline` once so `cleanup`
+    /// runs in U-mode on a separate stack before the thread actually retires.
+    #[cfg(all(user_mode, target_arch = "riscv64"))]
+    user_exit: Option<(usize, usize, usize, usize)>,
     #[cfg(round_robin)]
     rr: RoundRobin,
 }
@@ -543,6 +549,19 @@ impl Thread {
         self.cleanup.take()
     }
 
+    /// Record the U-mode exit cleanup for this thread. Returns whether a
+    /// previous record was replaced.
+    #[cfg(all(user_mode, target_arch = "riscv64"))]
+    pub fn set_user_exit(&mut self, trampoline: usize, cleanup: usize, arg: usize, sp: usize) {
+        self.user_exit = Some((trampoline, cleanup, arg, sp));
+    }
+
+    /// Take the pending U-mode exit cleanup, if any.
+    #[cfg(all(user_mode, target_arch = "riscv64"))]
+    pub fn take_user_exit(&mut self) -> Option<(usize, usize, usize, usize)> {
+        self.user_exit.take()
+    }
+
     #[inline]
     pub fn set_cleanup(&mut self, cleanup: Entry) {
         self.cleanup = Some(Cleanup::Inline(cleanup));
@@ -674,6 +693,8 @@ impl Thread {
             process_node: ThreadListNode::new(),
             wait_error: AtomicI32::new(0),
             exit_code: AtomicU32::new(0),
+            #[cfg(all(user_mode, target_arch = "riscv64"))]
+            user_exit: None,
             #[cfg(round_robin)]
             rr: RoundRobin::new(),
         }
@@ -874,7 +895,7 @@ impl Thread {
         // to run the function safely.
         match entry {
             #[cfg(user_mode)]
-            Entry::User { pc, sp } => {
+            Entry::User { pc, sp, arg } => {
                 // Forge a first-entry user context: spsr=EL0t, elr=pc,
                 // sp_el0=sp. The shared trap-return path (`eret`) drops to
                 // EL0 at `pc`; no kernel run wrapper is used. The pc/sp live
@@ -882,7 +903,7 @@ impl Thread {
                 // stack — they are the authority the switch path and trap
                 // return read (`saved_sp` as *mut Context), so the thread need
                 // not carry a separate copy.
-                ctx.init_user(pc, sp);
+                ctx.init_user_with_arg(pc, sp, arg);
             }
             Entry::C(f) => {
                 ctx.init();

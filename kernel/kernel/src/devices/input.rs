@@ -37,8 +37,8 @@
 //! resolution that a 100 Hz timer cannot offer anyway.
 
 use crate::{
-    devices::{virtio::VirtioHal, Device, DeviceClass, DeviceId, DeviceManager},
-    scheduler,
+    devices::{virtio::VirtioHal, Device, DeviceClass, DeviceId, DeviceManager, POLLIN},
+    error, scheduler,
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
 use blueos_infra::tinyrwlock::RwLock;
@@ -117,6 +117,16 @@ impl Device for InputDevice {
     }
 
     fn read(&self, _pos: u64, buf: &mut [u8], is_nonblocking: bool) -> Result<usize, ErrorKind> {
+        self.read_with_error(0, buf, is_nonblocking)
+            .map_err(|_| ErrorKind::Other)
+    }
+
+    fn read_with_error(
+        &self,
+        _pos: u64,
+        buf: &mut [u8],
+        is_nonblocking: bool,
+    ) -> Result<usize, error::Error> {
         // Whole records only: half an `input_event` is not an event, and a
         // reader that asks for less than one has a bug worth reporting rather
         // than silently truncating.
@@ -138,18 +148,27 @@ impl Device for InputDevice {
                     return Ok(count);
                 }
             }
-            // Nothing yet: let the device run and look again. The queue is
+            if is_nonblocking {
+                return Err(error::code::EAGAIN);
+            }
+            // Blocking read: let other threads run and look again. The queue is
             // re-armed on every pop, so this cannot spin on a busy device.
-            //
-            // `is_nonblocking` is deliberately ignored. `embedded_io`'s
-            // `ErrorKind` has no "would block", so the honest `EAGAIN` cannot
-            // be expressed through this trait — and the alternatives are worse
-            // than blocking: `Ok(0)` reads as end of input, and `EINTR` reads
-            // as "retry immediately", which turns a poll loop into a spin. A
-            // reader that needs a deadline should wait on a timer thread until
-            // the device layer can name EAGAIN.
-            let _ = is_nonblocking;
             scheduler::yield_me();
+        }
+    }
+
+    fn poll_ready(&self, events: i16) -> i16 {
+        if events & POLLIN == 0 {
+            return 0;
+        }
+        let mut inner = self.inner.write();
+        if inner.pending.is_empty() {
+            inner.drain();
+        }
+        if inner.pending.is_empty() {
+            0
+        } else {
+            POLLIN
         }
     }
 

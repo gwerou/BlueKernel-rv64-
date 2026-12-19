@@ -112,8 +112,19 @@ pub mod syscalls {
         GetRandom,
         // Restore the trap frame saved by signal delivery (handler trampoline).
         RtSigReturn,
+        // Wait for readiness on a set of file descriptors (`poll(2)`).
+        Poll,
         LastNR,
     }
+}
+
+/// `struct pollfd` shared by the native poll syscall and user libraries.
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug, Eq, PartialEq)]
+pub struct PollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
 }
 
 pub mod thread {
@@ -145,5 +156,24 @@ pub mod thread {
         pub entry: extern "C" fn(*mut core::ffi::c_void),
         pub arg: *mut core::ffi::c_void,
         pub cleanup: Option<extern "C" fn(*mut core::ffi::c_void)>,
+        /// User-mode only: address of a user-side trampoline that runs the
+        /// callbacks (`spawn_hook`, `entry`, `cleanup`) in U-mode. Kernel
+        /// threads ignore this field; a U-mode caller must supply it because
+        /// the kernel cannot execute user function pointers in M-mode.
+        ///
+        /// ABI: `trampoline(a0, a1, a2, a3)`; `a3 == 0` starts a thread with
+        /// `a0 = &UserThreadStart` stored on the new user stack, while
+        /// `a3 == 1` asks for the exit path `cleanup(a1)` (skipped when
+        /// `a0 == 0`) followed by `ExitThread(a2)`.
+        pub trampoline: Option<extern "C" fn(usize, usize, usize, usize)>,
+    }
+
+    /// Kernel-prepared startup descriptor for a U-mode thread. The kernel
+    /// copies this onto the new thread's user stack and passes its address in
+    /// `a0` to [`SpawnArgs::trampoline`].
+    #[repr(C)]
+    pub struct UserThreadStart {
+        pub args: SpawnArgs,
+        pub tid: usize,
     }
 }

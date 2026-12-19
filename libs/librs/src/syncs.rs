@@ -24,7 +24,7 @@ use alloc::{
 };
 use blueos_header::{
     syscalls::NR::{AtomicWait, AtomicWake, CreateThread, ExitThread, GetTid},
-    thread::{SpawnArgs, DEFAULT_STACK_SIZE, STACK_ALIGN},
+    thread::{SpawnArgs, UserThreadStart, DEFAULT_STACK_SIZE, STACK_ALIGN},
 };
 use blueos_scal::bk_syscall;
 use core::{
@@ -648,6 +648,31 @@ extern "C" fn posix_cleanup_routine(arg: *mut c_void) {
     unsafe { system_dealloc(routine.storage_start, layout) };
 }
 
+extern "C" fn user_thread_trampoline(a0: usize, a1: usize, a2: usize, a3: usize) {
+    if a3 != 0 {
+        if a0 != 0 {
+            let cleanup: extern "C" fn(*mut c_void) = unsafe { core::mem::transmute(a0) };
+            cleanup(a1 as *mut c_void);
+        }
+        unsafe {
+            bk_syscall!(ExitThread, a2 as c_int);
+        }
+        unreachable!();
+    }
+    let start = unsafe { &*(a0 as *const UserThreadStart) };
+    if let Some(hook) = start.args.spawn_hook {
+        hook(start.tid, &start.args as *const SpawnArgs as *mut SpawnArgs);
+    }
+    (start.args.entry)(start.args.arg);
+    if let Some(cleanup) = start.args.cleanup {
+        cleanup(start.args.arg);
+    }
+    unsafe {
+        bk_syscall!(ExitThread, 0 as c_int);
+    }
+    unreachable!();
+}
+
 // --- __getreent and externs for newlib ---
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __getreent() -> *mut _reent {
@@ -785,12 +810,20 @@ pub extern "C" fn pthread_create(
         cleanup: Some(posix_cleanup_routine),
         stack_start: storage_start,
         stack_size,
+        trampoline: Some(user_thread_trampoline),
     };
-    let tid = bk_syscall!(CreateThread, &mut spawn_args as *mut SpawnArgs) as pthread_t;
-    if tid == !0 {
+    let raw_tid = bk_syscall!(CreateThread, &mut spawn_args as *mut SpawnArgs) as isize;
+    if raw_tid <= 0 {
         unsafe { system_dealloc(storage_start, layout) };
+        let err = if raw_tid == 0 {
+            libc::EAGAIN
+        } else {
+            (-raw_tid) as c_int
+        };
+        crate::errno::ERRNO.set(err);
         return -1;
     }
+    let tid = raw_tid as pthread_t;
     unsafe { thread.write_volatile(tid) };
     0
 }
