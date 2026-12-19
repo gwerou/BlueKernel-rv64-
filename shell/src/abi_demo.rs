@@ -264,9 +264,13 @@ fn sleep_ms(ms: i64) {
 }
 
 fn sigprocmask_how(how: usize, set: Option<u64>, old: Option<&mut u64>) -> isize {
-    let set_ptr = match set {
-        Some(mask) => &mask as *const u64 as usize,
-        None => 0,
+    // Keep the copied mask alive through the syscall; taking the address of the
+    // `Some(mask)` binding inside the match arm is a dangling pointer.
+    let set_val = set.unwrap_or(0);
+    let set_ptr = if set.is_some() {
+        &set_val as *const u64 as usize
+    } else {
+        0
     };
     let old_ptr = match old {
         Some(slot) => slot as *mut u64 as usize,
