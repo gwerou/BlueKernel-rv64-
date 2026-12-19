@@ -822,10 +822,22 @@ fn do_mq_open(root: usize, name: usize, oflag: c_int, mode: mode_t, attr: usize)
             )
         };
         if let Err(e) = copy_in_raw(root, attr, bytes) {
+            log::warn!("mq_open: copy attr failed: {e}");
             return e;
         }
         attr_buf.as_ptr()
     };
+    if !attr_ptr.is_null() {
+        let a = unsafe { &*attr_ptr };
+        log::info!(
+            "mq_open debug: attr=0x{:x} flags={} maxmsg={} msgsize={} oflag={:#x}",
+            attr,
+            a.mq_flags,
+            a.mq_maxmsg,
+            a.mq_msgsize,
+            oflag
+        );
+    }
     super::posix_mqueue::mq_open(name, oflag, mode, attr_ptr) as c_long
 }
 
