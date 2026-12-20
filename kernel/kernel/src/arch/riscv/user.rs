@@ -203,7 +203,7 @@ pub(crate) extern "C" fn bootstrap(hart_id: usize, dtb: usize) {
     // its original instruction sequence byte-for-byte.
     //
     // SAFETY: early boot, before any thread can enter U-mode.
-    unsafe { pmp::open_user_window() };
+    unsafe { pmp::open_user_window(dtb as *const u8) };
 
     // Zicntr: let U-mode read `time`/`cycle`/`instret` instead of trapping on
     // every timestamp. Same per-hart, pre-U-mode window as the PMP write.

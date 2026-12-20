@@ -69,6 +69,44 @@ pub fn init(fdt: &Fdt<'_>) -> Option<&'static BoardDesc> {
     Some(BOARD_FROM_DT.call_once(|| desc))
 }
 
+/// Collect the usable DRAM regions described by a raw DTB pointer into `out`.
+///
+/// This early-boot entry point avoids depending on [`init`] having run: on
+/// RISC-V, PMP setup happens in `bootstrap` before `boot::init` parses and
+/// caches the board description, and high DRAM windows need PMP coverage from
+/// the first instruction of S/U-mode. Returns the number of regions written.
+///
+/// # Safety
+/// `dtb` must be null or point at a valid flattened device tree that remains
+/// readable for the duration of the call.
+pub fn dram_windows_from_dtb(dtb: *const u8, out: &mut [MemRange]) -> usize {
+    if dtb.is_null() {
+        return 0;
+    }
+    // SAFETY: caller passed a valid bootloader-provided DTB pointer.
+    let Ok(fdt) = (unsafe { Fdt::from_ptr(dtb) }) else {
+        return 0;
+    };
+    fill_dram_windows(&fdt, out)
+}
+
+fn fill_dram_windows(fdt: &Fdt<'_>, out: &mut [MemRange]) -> usize {
+    let mut len = 0;
+    if let Ok(memory) = fdt.memory() {
+        for region in memory.regions() {
+            if len == out.len() {
+                break;
+            }
+            let Some(range) = range_of(region) else {
+                continue;
+            };
+            out[len] = range;
+            len += 1;
+        }
+    }
+    len
+}
+
 /// Turn a device tree into a [`BoardDesc`].
 ///
 /// Returns `None` when the blob does not describe usable DRAM or a CPU node:
@@ -76,19 +114,7 @@ pub fn init(fdt: &Fdt<'_>) -> Option<&'static BoardDesc> {
 /// off falling back to its compile-time constants.
 pub fn desc_from_fdt(fdt: &Fdt<'_>) -> Option<BoardDesc> {
     let mut dram = [MemRange::EMPTY; MAX_WINDOWS];
-    let mut dram_len = 0;
-    if let Ok(memory) = fdt.memory() {
-        for region in memory.regions() {
-            if dram_len == MAX_WINDOWS {
-                break;
-            }
-            let Some(range) = range_of(region) else {
-                continue;
-            };
-            dram[dram_len] = range;
-            dram_len += 1;
-        }
-    }
+    let dram_len = fill_dram_windows(fdt, &mut dram);
     if dram_len == 0 {
         return None;
     }
