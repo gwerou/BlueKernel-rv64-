@@ -29,7 +29,7 @@ group("check_kernel") {
   if (syscall_mode != "linux_abi") {
     deps += [ ":run_integration_test" ]
   }
-  if (board == "qemu_riscv64") {
+  if (board == "riscv64") {
     deps += [ ":run_user_boot_check" ]
     if (syscall_mode == "linux_abi") {
       deps += [ ":run_user_fb_check" ]
@@ -115,7 +115,7 @@ if (_loader_backend_enabled) {
 # Embed the first user ELF (`exec_app`) directly into the kernel image via
 # `include_bytes!` so `boot::init_user_app` can validate the spawn chain without
 # the FAT/virtio/VFS pipeline. Boards with paging + a user-mode entry path wired
-# end to end embed it this way: qemu_virt64_aarch64 and qemu_riscv64 today. The
+# end to end embed it this way: qemu_virt64_aarch64 and riscv64 today. The
 # path is
 # resolved to the linked binary (`root_out_dir/bin/boot_exec_app`, the same
 # convention `postlink_action`/`gen_fat_image` use) and surfaced to rustc two
@@ -130,7 +130,7 @@ if (_loader_backend_enabled) {
 # `kernel_unittest` and `blueos` so each
 # can graft the ELF path into its rustenv under the same gate.
 _exec_app_embed_enabled =
-    board == "qemu_virt64_aarch64" || board == "qemu_riscv64"
+    board == "qemu_virt64_aarch64" || board == "riscv64"
 if (_exec_app_embed_enabled) {
   _exec_app_label = "//kernel/loader/tests/inputs/exec_app:boot_exec_app"
   _exec_app_path =
@@ -273,7 +273,7 @@ build_rust("kernel_image") {
   rustflags = [ "-Clink-arg=-Wl,-u,_start" ]
 }
 
-# Single-file qemu_riscv64 image: a built-in initramfs (Linux `newc` cpio)
+# Single-file riscv64 image: a built-in initramfs (Linux `newc` cpio)
 # carrying the system programs is embedded into the kernel via
 # `include_bytes!` (`INITRAMFS_CPIO_PATH`, cfg `embedded_initramfs`). At boot
 # the archive is unpacked into the tmpfs root and `/init` is started from that
@@ -283,7 +283,7 @@ build_rust("kernel_image") {
 # entry in the `initramfs` action below; the kernel side does not change.
 # The regular `blueos` / `kernel_image` targets are untouched: they still
 # embed `exec_launcher` and require the FAT image.
-_initramfs_enabled = board == "qemu_riscv64" && syscall_mode != "linux_abi"
+_initramfs_enabled = board == "riscv64" && syscall_mode != "linux_abi"
 if (_initramfs_enabled) {
   _shell_elf_label = "//shell:shell_user"
   _shell_elf_path =
@@ -387,7 +387,7 @@ if (defined(qemu_exe) && qemu_exe != "") {
     machine = qemu_machine
     qemu_args = qemu_extra_args
     block_args = qemu_block_args
-    if (board == "qemu_riscv64") {
+    if (board == "riscv64") {
       # The FAT mount is `Required` on this board, so the disk has to be a
       # filesystem and not the empty image the runner would `dd`. The image is
       # attached with `snapshot=on`, so the tests write into a throwaway copy.
@@ -402,7 +402,7 @@ if (defined(qemu_exe) && qemu_exe != "") {
 # above must keep its device set unchanged for the rest of the suite. Boot one
 # more copy of the same image with a virtio-gpu attached and assert that the
 # kernel brought a scanout up.
-if (defined(qemu_exe) && qemu_exe != "" && board == "qemu_riscv64") {
+if (defined(qemu_exe) && qemu_exe != "" && board == "riscv64") {
   gen_qemu_runner("kernel_runner_gpu") {
     img = ":kernel_image"
     qemu = qemu_exe
@@ -434,7 +434,7 @@ if (defined(qemu_exe) && qemu_exe != "" && board == "qemu_riscv64") {
 # `init_user_app`. Boot the actual kernel image as a separate check so the
 # user-process cold-start path cannot silently stop running while the rest of
 # the suite stays green.
-if (board == "qemu_riscv64") {
+if (board == "riscv64") {
   run_qemu_check("run_user_boot_check") {
     runner = ":kernel_runner"
     if (syscall_mode == "linux_abi") {
@@ -478,7 +478,7 @@ cbindgen("rust_wrapper") {
 # thread (see `exec_app/BUILD.gn`); `boot_exec_app` keeps the `NR::ExitThread`
 # exit required by the forged first user context. `exe_dst` decouples the
 # runtime name (`/fat/exec_app.elf`) from the build target name.
-if (board == "qemu_virt64_aarch64" || board == "qemu_riscv64") {
+if (board == "qemu_virt64_aarch64" || board == "riscv64") {
   _user_app_files = [
     {
       src = get_label_info(
@@ -496,7 +496,7 @@ if (board == "qemu_virt64_aarch64" || board == "qemu_riscv64") {
 
   # The shell as a standalone user-mode ELF: staged here so a booted image can
   # `execve("/fat/shell.elf")` instead of only running the loader payloads.
-  if (board == "qemu_riscv64") {
+  if (board == "riscv64") {
     _shell_bin =
         get_label_info("//shell:shell_user", "root_out_dir") + "/bin/shell_user"
     _user_app_files += [
@@ -549,7 +549,7 @@ if (defined(qemu_use_esp32_loader) && qemu_use_esp32_loader) {
     net_args = qemu_net_args
     block_img = "integration_test_block.img"
     block_args = qemu_block_args
-    if (board == "qemu_virt64_aarch64" || board == "qemu_riscv64") {
+    if (board == "qemu_virt64_aarch64" || board == "riscv64") {
       # Ship the populated FAT (with /fat/exec_app.elf) instead of an empty disk.
       prebuilt_block_img = ":user_app_fat"
     }
@@ -596,7 +596,7 @@ if (defined(use_defmt) && use_defmt) {
     block_img = "unittest_block.img"
     block_args = qemu_block_args
     semihosting = true
-    if (board == "qemu_virt64_aarch64" || board == "qemu_riscv64") {
+    if (board == "qemu_virt64_aarch64" || board == "riscv64") {
       # Ship the populated FAT (with /fat/exec_app.elf) instead of an empty disk.
       prebuilt_block_img = ":user_app_fat"
     }

@@ -18,6 +18,10 @@
 // https://github.com/eclipse-threadx/threadx/blob/master/ports/risc-v64/gnu/example_build/qemu_virt/uart.c
 // Copyright (c) 2024 - present Microsoft Corporation
 // SPDX-License-Identifier: MIT
+//
+// Generic RISC-V 64 support: the fallback literals describe the common `virt`
+// layout, while the real machine (DRAM, CLINT/ACLINT, PLIC and console) is
+// adopted from the device tree at boot. No board-specific build is required.
 
 mod board;
 mod config;
@@ -53,7 +57,7 @@ fn plic() -> &'static Plic {
     PLIC.get().expect("the PLIC is initialized by board::init")
 }
 
-/// Build the PLIC from the parsed description, or fall back to the board
+/// Build the PLIC from the parsed description, or fall back to the default
 /// literal when the tree names no interrupt controller.
 fn init_plic() -> Plic {
     let base = fdt_source::get()
@@ -67,7 +71,7 @@ fn init_plic() -> Plic {
 
 /// The console's register block and interrupt line.
 ///
-/// Both start at the board literal so the pre-`board::init` path is unchanged,
+/// Both start at the fallback literal so the pre-`board::init` path is unchanged,
 /// and `board::init` overwrites them from the parsed description when the
 /// firmware supplied one. The console device and its interrupt handler read
 /// them on every access instead of caching a value, so a single write here
@@ -97,7 +101,7 @@ fn uart0_irq() -> u32 {
 
 /// The CLINT's MTIMER registers and tick rate.
 ///
-/// Same treatment as the console: the board literal is the fallback, and
+/// Same treatment as the console: the fallback literal is used until
 /// `board::init` copies whatever the description says over it before anything
 /// programs the timer.
 static MTIME: AtomicUsize = AtomicUsize::new(board::CLINT_MTIME);
@@ -116,7 +120,7 @@ fn timebase() -> u64 {
     TIMEBASE.load(Ordering::Relaxed)
 }
 
-/// This board's clock: the MTIMER the description named, resolved on every
+/// The RISC-V 64 clock: the MTIMER the description named, resolved on every
 /// access so one write at boot moves every consumer.
 pub struct BoardClock;
 
@@ -152,8 +156,8 @@ fn adopt_parsed_description() {
     adopt_from_description(fdt_source::get());
 }
 
-/// Adopt what the description names, keeping the board literal for whatever it
-/// leaves out.
+/// Adopt what the description names, keeping the fallback literal for whatever
+/// it leaves out.
 fn adopt_from_description(desc: Option<&BoardDesc>) {
     let Some(desc) = desc else {
         return;
@@ -261,10 +265,9 @@ crate::define_peripheral! {
 ///
 /// Nothing here registers it: `virtio::init_virtio` claims whatever
 /// `virtio,mmio` node the device tree describes and registers the block
-/// transport under this name, the same way the aarch64 virt board gets its
-/// `virt-storage`. The runner attaches the image, so `Required` is honest for
-/// this board: a boot without the disk is a broken configuration, not a
-/// shrunken one.
+/// transport under this name. The runner attaches the image, so `Required` is
+/// honest for this configuration: a boot without the disk is a broken
+/// configuration, not a shrunken one.
 #[cfg(any(fatfs, rootfs_ext4))]
 pub const BLOCK_STORAGE_DEVICE_NAME: &str = "virt-storage";
 #[cfg(fatfs)]
@@ -287,8 +290,8 @@ pub const BLOCK_STORAGE_POLICY: crate::boards::BlockStoragePolicy = {
 
 crate::define_pin_states!(None);
 
-/// Where this board's software-interrupt registers are, resolved like the
-/// rest of the CLINT: the literal until the description says otherwise.
+/// Where the platform's software-interrupt registers are, resolved like the
+/// rest of the CLINT: the fallback literal until the description says otherwise.
 static MSIP_BASE: AtomicUsize = AtomicUsize::new(board::CLINT_BASE);
 static MSIP: Msip = Msip::dynamic(msip_base);
 

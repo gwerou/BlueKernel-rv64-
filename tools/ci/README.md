@@ -46,11 +46,16 @@ python3 tools/ci/check_changes.py --base BASE_COMMIT --head MERGE_COMMIT
 
 `--syscall-mode` accepts `swi`, `dsc`, and `linux_abi`; it passes the selected
 mode to GN as `syscall_mode`. The `linux_abi` option is available on
-`qemu_virt64_aarch64`, `rk3568`, and `qemu_riscv64`. These profiles generate
-both 64-bit Linux syscall tables through the `kernel/scal:gen_linux_syscalls`
-GN action. CI includes debug and release profiles for all three boards.
-Linux syscall dispatch integration remains pending, so these profiles verify
-generation and build integration only. Host profiles still support only `swi`.
+`qemu_virt64_aarch64`, `rk3568`, and `riscv64`. `riscv64` is the generic
+architecture build profile: one kernel image boots from the device tree rather
+than a board-named build, and its `debug`/`release` files under
+`kernel/kconfig/config/riscv64/` remain editable (override with the GN
+`defconfig_files` argument or `menuconfig` to trim features). These profiles
+generate both 64-bit Linux syscall tables through the
+`kernel/scal:gen_linux_syscalls` GN action. CI includes debug and release
+profiles for all three targets. Linux syscall dispatch integration remains
+pending, so these profiles verify generation and build integration only. Host
+profiles still support only `swi`.
 
 For changed-file checks, check out `MERGE_COMMIT` first. The script compares its
 tree with `BASE_COMMIT`, checks existing changed GN/Python/Rust/YAML files, and
@@ -62,6 +67,6 @@ Formatting excludes `external`; license checks cover `kernel`, `build`, `libs/li
 To reproduce the Miri job:
 
 ```sh
-gn gen out/qemu_mps2_an385.debug.miri --args='board="qemu_mps2_an385" build_type="debug" miri_path="/opt/sysroot/usr/local/bin/miri" miri_sysroot="/opt/sysroot/usr/local/lib/rustlib/x86_64-unknown-linux-gnu/miri-sysroot"'
-ninja -C out/qemu_mps2_an385.debug.miri kernel/allocator:check_allocator_by_miri
+gn gen out/miri.debug --args='board="riscv64" build_type="debug" miri_path="/opt/sysroot/usr/local/bin/miri" miri_sysroot="/opt/sysroot/usr/local/lib/rustlib/x86_64-unknown-linux-gnu/miri-sysroot"'
+ninja -C out/miri.debug kernel/allocator:check_allocator_by_miri
 ```

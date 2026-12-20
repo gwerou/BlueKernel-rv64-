@@ -437,10 +437,10 @@ jobs:
           script: |
             const { execFileSync } = require('child_process');
 
-            const outDir = 'out/qemu_mps2_an385.debug.miri';
+            const outDir = 'out/miri.debug';
             const miri = '/opt/sysroot/usr/local/bin/miri';
             const miriSysroot = '/opt/sysroot/usr/local/lib/rustlib/x86_64-unknown-linux-gnu/miri-sysroot';
-            const args = `board="qemu_mps2_an385" build_type="debug" miri_path="${miri}" miri_sysroot="${miriSysroot}"`;
+            const args = `board="riscv64" build_type="debug" miri_path="${miri}" miri_sysroot="${miriSysroot}"`;
 
             console.log(`Running allocator Miri check with Tree Borrows`);
             execFileSync('gn', ['gen', outDir, `--args=${args}`], { stdio: 'inherit' });
@@ -453,7 +453,7 @@ jobs:
       image: ghcr.io/${{ github.repository_owner }}/kernel:latest
     strategy:
       matrix:
-        board: [qemu_mps2_an385, qemu_mps3_an547, qemu_riscv64, qemu_virt64_aarch64, qemu_riscv32, gd32e507_eval, rk3568, gd32vw553_eval, seeed_xiao_esp32c3, raspberry_pico2_cortexm]
+        board: [qemu_mps2_an385, qemu_mps3_an547, riscv64, qemu_virt64_aarch64, qemu_riscv32, gd32e507_eval, rk3568, gd32vw553_eval, seeed_xiao_esp32c3, raspberry_pico2_cortexm]
         build_type: [release, debug]
         syscall_mode: [swi, dsc]
     steps:

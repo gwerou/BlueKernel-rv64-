@@ -112,8 +112,8 @@ impl Drop for RawMode {
 }
 
 /// Where the shell keeps its command history between boots. The FAT volume
-/// is persistent on `qemu_riscv64`; boards without one fall back to the
-/// current directory.
+/// is persistent on the generic `riscv64` profile; boards without one fall
+/// back to the current directory.
 fn history_path() -> &'static str {
     if fs::metadata("/fat")
         .map(|meta| meta.is_dir())

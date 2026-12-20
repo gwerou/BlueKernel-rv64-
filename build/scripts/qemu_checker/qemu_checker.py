@@ -431,7 +431,7 @@ class DirectiveParser(object):
 # carries no verdict about the code under test. Shared CI hosts are the usual
 # cause: the build competes for the same cores, and 4 TCG vCPUs starved of host
 # CPU hang the SMP boot path before the first line (see
-# build/boards/qemu_riscv64.gni). Measured runs need up to three launches before
+# build/boards/riscv64.gni). Measured runs need up to three launches before
 # one is scheduled cleanly, so budget four.
 MAX_LAUNCH_ATTEMPTS = 4
 

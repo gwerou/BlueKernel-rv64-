@@ -42,7 +42,7 @@ BOARDS = [
     # 'newlib_mps3_an547',
     'qemu_mps3_an547',
     'qemu_riscv32',
-    'qemu_riscv64',
+    'riscv64',
     'qemu_virt64_aarch64',
     'gd32vw553_eval',
     'rk3568',
