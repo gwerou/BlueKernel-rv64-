@@ -34,7 +34,7 @@
 //! # What the current policy is
 //!
 //! Entry 0 is one NAPOT window covering the low 4 GiB; memory above 4 GiB is
-//! discovered from the boot DTB and covered by entries 1..3, all `R | W | X`,
+//! discovered from the boot DTB and covered by entries 1..7, all `R | W | X`,
 //! `L = 0`:
 //!
 //! - `L = 0` keeps M-mode unrestricted. Per the spec, an M-mode access is only
@@ -71,9 +71,11 @@ const CFG_RWX_NAPOT: usize = 0b0001_1111;
 #[cfg(target_pointer_width = "64")]
 const LOW_WINDOW_END: usize = 1 << 32;
 
-/// Extra PMP entries available after entry 0 (`pmpaddr1..3` in `pmpcfg0`).
+/// Extra PMP entries available after entry 0. On RV64 `pmpcfg0` packs
+/// entries 0..7, so seven high-memory windows fit alongside the low-4-GiB
+/// entry; this covers up to 4 GiB + (4+8+...+256) GiB = 512 GiB of RAM.
 #[cfg(target_pointer_width = "64")]
-const EXTRA_PMP_ENTRIES: usize = 3;
+const EXTRA_PMP_ENTRIES: usize = 7;
 
 /// `pmpaddr0` for a NAPOT region of `2^32` bytes starting at 0.
 ///
@@ -140,6 +142,18 @@ unsafe fn write_extra_pmpaddr(index: usize, addr: usize) {
         3 => unsafe {
             core::arch::asm!("csrw pmpaddr3, {addr}", addr = in(reg) addr, options(nostack))
         },
+        4 => unsafe {
+            core::arch::asm!("csrw pmpaddr4, {addr}", addr = in(reg) addr, options(nostack))
+        },
+        5 => unsafe {
+            core::arch::asm!("csrw pmpaddr5, {addr}", addr = in(reg) addr, options(nostack))
+        },
+        6 => unsafe {
+            core::arch::asm!("csrw pmpaddr6, {addr}", addr = in(reg) addr, options(nostack))
+        },
+        7 => unsafe {
+            core::arch::asm!("csrw pmpaddr7, {addr}", addr = in(reg) addr, options(nostack))
+        },
         _ => {}
     }
 }
@@ -180,7 +194,7 @@ unsafe fn enable_extra_entry(index: usize, addr: usize) {
 /// happened to run the thread on.
 ///
 /// The low-4-GiB entry covers QEMU `virt` and small boards; memory above 4 GiB
-/// is discovered from the DTB passed in `a1` and covered with entries 1..3,
+/// is discovered from the DTB passed in `a1` and covered with entries 1..7,
 /// also NAPOT. The address is written before the config byte so the hart never
 /// sees a configured entry whose address is still whatever reset left there.
 ///
@@ -286,5 +300,15 @@ mod tests {
 
         let mut chunks = [(0usize, 0usize); 4];
         assert_eq!(split_high_dram(0, 0x8000_0000, &mut chunks), 0);
+
+        // 512 GiB guest: 4 GiB..512 GiB splits into seven aligned chunks
+        // (4+8+16+32+64+128+256 GiB), exactly the new PMP high-window count.
+        let mut chunks = [(0usize, 0usize); EXTRA_PMP_ENTRIES];
+        assert_eq!(
+            split_high_dram(0x8000_0000, 0x80_0000_0000, &mut chunks),
+            EXTRA_PMP_ENTRIES
+        );
+        assert_eq!(chunks[0], (0x1_0000_0000, 0x1_0000_0000));
+        assert_eq!(chunks[6], (0x40_0000_0000, 0x40_0000_0000));
     }
 }

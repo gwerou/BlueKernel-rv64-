@@ -188,6 +188,17 @@ fn report_boot_dtb() {
                         dram.len() >> 20
                     );
                 }
+                for dram in desc.dram.iter().skip(1) {
+                    crate::kearly_println!(
+                        "[board] dram: {:#x}..{:#x} ({} MiB)",
+                        dram.start,
+                        dram.end,
+                        dram.len() >> 20
+                    );
+                }
+                if desc.dram.len() > 1 {
+                    crate::kearly_println!("[board] dram total: {} MiB", desc.total_dram() >> 20);
+                }
                 let bootargs = desc.bootargs();
                 if !bootargs.is_empty() {
                     crate::kearly_println!("[board] cmdline: {}", bootargs);
