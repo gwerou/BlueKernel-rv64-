@@ -147,7 +147,7 @@ fn push(mmio: &mut [MemRange; MAX_WINDOWS], len: &mut usize, range: MemRange) {
 
 /// CLINT or ACLINT MTIMER, whichever the tree describes.
 fn timer_of(fdt: &Fdt<'_>, mmio: &mut [MemRange; MAX_WINDOWS], len: &mut usize) -> TimerDesc {
-    if let Some(node) = fdt.find_compatible(&["riscv,clint0"]) {
+    if let Some(node) = fdt.find_compatible(&["riscv,clint0", "sifive,clint0"]) {
         let window = node.reg().next().and_then(range_of);
         // A CLINT carries the MSIP registers at its own base.
         let msip = window.map(|w| w.start);
@@ -160,7 +160,7 @@ fn timer_of(fdt: &Fdt<'_>, mmio: &mut [MemRange; MAX_WINDOWS], len: &mut usize) 
             msip,
         );
     }
-    if let Some(node) = fdt.find_compatible(&["riscv,aclint-mtimer"]) {
+    if let Some(node) = fdt.find_compatible(&["riscv,aclint-mtimer", "sifive,aclint-mtimer"]) {
         return timer_from(
             node,
             mmio,
@@ -179,7 +179,12 @@ fn timer_of(fdt: &Fdt<'_>, mmio: &mut [MemRange; MAX_WINDOWS], len: &mut usize) 
 /// The window is not added to `mmio`: every layout we parse keeps it inside the
 /// CLINT/MTIMER window that is already recorded.
 fn aclint_msip(fdt: &Fdt<'_>) -> Option<usize> {
-    let node = fdt.find_compatible(&["riscv,aclint-msip", "riscv,aclint-sswi"])?;
+    let node = fdt.find_compatible(&[
+        "riscv,aclint-msip",
+        "riscv,aclint-sswi",
+        "sifive,aclint-msip",
+        "sifive,aclint-sswi",
+    ])?;
     let window = node.reg().next().and_then(range_of)?;
     Some(window.start)
 }
@@ -204,7 +209,7 @@ fn timer_from(
 }
 
 fn intc_of(fdt: &Fdt<'_>, mmio: &mut [MemRange; MAX_WINDOWS], len: &mut usize) -> IntcDesc {
-    let Some(node) = fdt.find_compatible(&["riscv,plic0"]) else {
+    let Some(node) = fdt.find_compatible(&["riscv,plic0", "sifive,plic-1.0.0"]) else {
         return IntcDesc::None;
     };
     let Some(window) = node.reg().next().and_then(range_of) else {

@@ -48,13 +48,22 @@ pub const EID_LEGACY_REMOTE_SFENCE_VMA: usize = 0x06;
 pub const EID_LEGACY_REMOTE_SFENCE_VMA_ASID: usize = 0x07;
 pub const EID_LEGACY_SHUTDOWN: usize = 0x08;
 
-// v0.2+ standard extension IDs ("TIME", "sIPI", "RFNC", "HSM", "SRST").
+// v0.2+ standard extension IDs ("BASE", "TIME", "sIPI", "RFNC", "HSM", "SRST").
+pub const EID_BASE: usize = 0x10;
 pub const EID_TIME: usize = 0x5449_4D45;
 pub const EID_SIPI: usize = 0x0073_4950;
 pub const EID_RFENCE: usize = 0x5246_4E43;
 pub const EID_HSM: usize = 0x0048_534D;
 pub const EID_SRST: usize = 0x5352_5354;
 
+// BASE extension.
+pub const FID_BASE_GET_SPEC_VERSION: usize = 0;
+pub const FID_BASE_GET_IMPL_ID: usize = 1;
+pub const FID_BASE_GET_IMPL_VERSION: usize = 2;
+pub const FID_BASE_PROBE_EXTENSION: usize = 3;
+pub const FID_BASE_GET_MVENDORID: usize = 4;
+pub const FID_BASE_GET_MARCHID: usize = 5;
+pub const FID_BASE_GET_MIMPID: usize = 6;
 // TIME extension.
 pub const FID_TIME_SET_TIMER: usize = 0;
 // sIPI extension.
@@ -110,6 +119,151 @@ pub unsafe fn sbi_ext(eid: usize, fid: usize, args: [usize; 6]) -> Result<usize,
         Ok(value)
     } else {
         Err(error)
+    }
+}
+
+/// SBI implementation IDs returned by BASE get_impl_id.
+pub const IMPL_BBL: usize = 0;
+pub const IMPL_OPEN_SBI: usize = 1;
+pub const IMPL_XSCALE: usize = 2;
+pub const IMPL_RUSTSBI: usize = 3;
+pub const IMPL_KVM: usize = 4;
+
+/// HSM hart states returned by HART_GET_STATUS.
+pub const HSM_STATE_STARTED: usize = 0;
+pub const HSM_STATE_STOPPED: usize = 1;
+pub const HSM_STATE_STARTING: usize = 2;
+pub const HSM_STATE_RETENTIVE: usize = 3;
+
+/// SRST reset types.
+pub const SRST_RESET_SHUTDOWN: usize = 0;
+pub const SRST_RESET_COLD: usize = 1;
+pub const SRST_RESET_WARM: usize = 2;
+
+/// SRST reset reasons.
+pub const SRST_REASON_NONE: usize = 0;
+pub const SRST_REASON_SYSTEM_FAILURE: usize = 1;
+
+/// Probe whether extension `eid` is implemented.
+pub unsafe fn probe_extension(eid: usize) -> Result<usize, isize> {
+    unsafe { sbi_ext(EID_BASE, FID_BASE_PROBE_EXTENSION, [eid, 0, 0, 0, 0, 0]) }
+}
+
+/// Return `(major, minor)` of the SBI specification implemented by firmware.
+pub unsafe fn spec_version() -> Result<(usize, usize), isize> {
+    let value = unsafe { sbi_ext(EID_BASE, FID_BASE_GET_SPEC_VERSION, [0; 6])? };
+    Ok((value >> 24, value & 0x00ff_ffff))
+}
+
+/// Return the SBI implementation ID (see `IMPL_*`).
+pub unsafe fn impl_id() -> Result<usize, isize> {
+    unsafe { sbi_ext(EID_BASE, FID_BASE_GET_IMPL_ID, [0; 6]) }
+}
+
+/// Return the SBI implementation-specific version.
+pub unsafe fn impl_version() -> Result<usize, isize> {
+    unsafe { sbi_ext(EID_BASE, FID_BASE_GET_IMPL_VERSION, [0; 6]) }
+}
+
+/// Send an IPI to one hart using the v0.2 sIPI extension.
+pub unsafe fn send_ipi_v02(hartid: usize) -> Result<(), isize> {
+    // A one-bit mask based at `hartid` addresses exactly that hart; this avoids
+    // shifting by `hartid` (which could exceed the register width).
+    match unsafe { sbi_ext(EID_SIPI, FID_SIPI_SEND_IPI, [1, hartid, 0, 0, 0, 0]) } {
+        Ok(_) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Request an I-cache fence on a hart mask using the v0.2 RFENCE extension.
+pub unsafe fn remote_fence_i_v02(hart_mask: usize) -> Result<(), isize> {
+    match unsafe {
+        sbi_ext(
+            EID_RFENCE,
+            FID_RFENCE_REMOTE_FENCE_I,
+            [hart_mask, 0, 0, 0, 0, 0],
+        )
+    } {
+        Ok(_) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Request a TLB flush on a hart mask through the v0.2 RFENCE extension.
+pub unsafe fn remote_sfence_vma_v02(
+    hart_mask: usize,
+    start_addr: usize,
+    size: usize,
+) -> Result<(), isize> {
+    match unsafe {
+        sbi_ext(
+            EID_RFENCE,
+            FID_RFENCE_REMOTE_SFENCE_VMA,
+            [hart_mask, start_addr, size, 0, 0, 0],
+        )
+    } {
+        Ok(_) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Request a TLB flush for one ASID on a hart mask through v0.2 RFENCE.
+pub unsafe fn remote_sfence_vma_asid_v02(
+    hart_mask: usize,
+    start_addr: usize,
+    size: usize,
+    asid: usize,
+) -> Result<(), isize> {
+    match unsafe {
+        sbi_ext(
+            EID_RFENCE,
+            FID_RFENCE_REMOTE_SFENCE_VMA_ASID,
+            [hart_mask, start_addr, size, asid, 0, 0],
+        )
+    } {
+        Ok(_) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Start a hart at `start_addr` with `opaque`, using the HSM extension.
+pub unsafe fn hart_start(hartid: usize, start_addr: usize, opaque: usize) -> Result<(), isize> {
+    match unsafe {
+        sbi_ext(
+            EID_HSM,
+            FID_HSM_HART_START,
+            [hartid, start_addr, opaque, 0, 0, 0],
+        )
+    } {
+        Ok(_) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Stop the calling hart through the HSM extension.
+pub unsafe fn hart_stop() -> Result<(), isize> {
+    match unsafe { sbi_ext(EID_HSM, FID_HSM_HART_STOP, [0; 6]) } {
+        Ok(_) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Query a hart's HSM state (see `HSM_STATE_*`).
+pub unsafe fn hart_get_status(hartid: usize) -> Result<usize, isize> {
+    unsafe { sbi_ext(EID_HSM, FID_HSM_HART_GET_STATUS, [hartid, 0, 0, 0, 0, 0]) }
+}
+
+/// Reset or shut down the system through the SRST extension.
+pub unsafe fn system_reset(reset_type: usize, reset_reason: usize) -> Result<(), isize> {
+    match unsafe {
+        sbi_ext(
+            EID_SRST,
+            FID_SRST_SYSTEM_RESET,
+            [reset_type, reset_reason, 0, 0, 0, 0],
+        )
+    } {
+        Ok(_) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -218,5 +372,18 @@ mod tests {
         assert_eq!(SBI_ERR_INVALID_PARAM, -3);
         assert_eq!(SBI_ERR_DENIED, -4);
         assert_eq!(SBI_ERR_INVALID_ADDRESS, -5);
+    }
+
+    #[test]
+    fn base_extension_ids_and_fids_match_the_specification() {
+        assert_eq!(EID_BASE, 0x10);
+        assert_eq!(FID_BASE_GET_SPEC_VERSION, 0);
+        assert_eq!(FID_BASE_GET_IMPL_ID, 1);
+        assert_eq!(FID_BASE_GET_IMPL_VERSION, 2);
+        assert_eq!(FID_BASE_PROBE_EXTENSION, 3);
+        assert_eq!(FID_HSM_HART_START, 0);
+        assert_eq!(FID_HSM_HART_STOP, 1);
+        assert_eq!(FID_HSM_HART_GET_STATUS, 2);
+        assert_eq!(FID_SRST_SYSTEM_RESET, 0);
     }
 }
