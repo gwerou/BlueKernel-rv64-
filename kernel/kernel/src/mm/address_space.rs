@@ -28,9 +28,10 @@ use crate::allocator::frame::BuddyPagingAlloc;
 #[cfg(all(paging, target_arch = "riscv64"))]
 use crate::allocator::BUDDY_ALLOC;
 #[cfg(all(paging, target_arch = "riscv64"))]
-use crate::arch::riscv::mmu::{flush_tlb, set_leaf_perms, translate, Perms};
-#[cfg(all(paging, target_arch = "riscv64"))]
-use crate::mm::cow;
+use crate::mm::{
+    cow,
+    paging::mapper::{protect_leaf_root, translate_root},
+};
 #[cfg(paging)]
 use crate::mm::{CachePolicy, MemType};
 #[cfg(paging)]
@@ -686,7 +687,7 @@ impl AddressSpace {
             return false;
         }
 
-        flush_tlb();
+        crate::arch::mmu::sync_kernel_mappings();
         true
     }
 
@@ -742,7 +743,7 @@ impl AddressSpace {
         if result.is_err() {
             return false;
         }
-        flush_tlb();
+        crate::arch::mmu::sync_kernel_mappings();
         true
     }
 
@@ -811,11 +812,12 @@ impl AddressSpace {
         // refcount before returning the frame to buddy (or skipping free if
         // still shared).
         unsafe {
-            state
-                .mapper
-                .release_owned_range(VirtualAddress::new(start), len, flush_tlb);
+            state.mapper.release_owned_range(
+                VirtualAddress::new(start),
+                len,
+                crate::arch::mmu::sync_kernel_mappings,
+            );
         }
-        flush_tlb();
         Ok(())
     }
 
@@ -956,16 +958,18 @@ impl AddressSpace {
                     continue;
                 }
                 for va in (start..end).step_by(PageEntry::PAGE_SIZE) {
-                    if let Some((_, perms)) = unsafe { translate(parent_root_copy, va) }
-                        && perms.contains(Perms::WRITE)
+                    if let Some((_, flags)) = translate_root::<PageEntry>(parent_root_copy, va)
+                        && flags.contains(MemFlags::WRITE)
                     {
-                        unsafe {
-                            set_leaf_perms(parent_root_copy, va, perms.without(Perms::WRITE));
-                        }
+                        protect_leaf_root::<PageEntry>(
+                            parent_root_copy,
+                            va,
+                            flags - MemFlags::WRITE,
+                        );
                     }
                 }
             }
-            flush_tlb();
+            crate::arch::mmu::sync_kernel_mappings();
         }
 
         // Inherit the user-stack layout so the child resumes on a copied stack.
@@ -1084,12 +1088,12 @@ mod tests {
         unsafe { core::ptr::write_bytes(direct as *mut u8, 0xa5, PAGE) };
         assert!(aspace.demand_page(BASE + 0x40, vma));
 
-        // SAFETY: the address space is inactive and its root table is live.
-        let (mapped, perms) =
-            unsafe { translate(aspace.root_address().into_raw(), BASE + 0x40) }.expect("leaf");
-        assert_eq!(mapped, frame + 0x40);
-        assert!(perms.contains(Perms::USER));
-        assert!(perms.contains(Perms::WRITE));
+        let (mapped, flags) =
+            translate_root::<PageEntry>(aspace.root_address().into_raw(), BASE + 0x40)
+                .expect("leaf");
+        assert_eq!(mapped.into_raw(), frame + 0x40);
+        assert!(flags.contains(MemFlags::USER));
+        assert!(flags.contains(MemFlags::WRITE));
         // The mapping points at the frame itself: no copy was made.
         // SAFETY: the frame is still owned by the test.
         assert_eq!(unsafe { (direct as *const u8).read() }, 0xa5);
@@ -1155,12 +1159,10 @@ mod tests {
         let child_root = child.root_address().into_raw();
         #[cfg(target_arch = "riscv64")]
         {
-            let (_, parent_perms) =
-                unsafe { crate::arch::mmu::translate(parent_root, BASE) }.unwrap();
-            let (_, child_perms) =
-                unsafe { crate::arch::mmu::translate(child_root, BASE) }.unwrap();
-            assert!(parent_perms.contains(crate::arch::mmu::Perms::EXEC));
-            assert_eq!(child_perms, parent_perms);
+            let (_, parent_flags) = translate_root::<PageEntry>(parent_root, BASE).unwrap();
+            let (_, child_flags) = translate_root::<PageEntry>(child_root, BASE).unwrap();
+            assert!(parent_flags.contains(MemFlags::EXECUTE));
+            assert_eq!(child_flags, parent_flags);
         }
         #[cfg(not(target_arch = "riscv64"))]
         {

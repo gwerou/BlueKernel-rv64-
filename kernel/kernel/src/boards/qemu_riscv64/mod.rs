@@ -28,7 +28,11 @@ use crate::{
         board_desc::{BoardDesc, IntcDesc, TimerDesc},
         fdt_source,
     },
-    drivers::{ic::plic::Plic, msip::Msip, timer::RiscvTimer},
+    drivers::{
+        ic::plic::{Plic, PlicPrivilege},
+        msip::Msip,
+        timer::RiscvTimer,
+    },
     irq, scheduler,
     support::SmpStagedInit,
     time,
@@ -198,7 +202,7 @@ fn init_vector_table() {
 /// we finish the handle_irq function.
 pub(crate) fn handle_plic_irq(ctx: &Context, mcause: usize, mtval: usize) {
     let cpu_id = arch::current_cpu_id();
-    let irq = plic().claim(cpu_id);
+    let irq = plic().claim_for(cpu_id, PlicPrivilege::Machine);
     if irq == 0 {
         // The PLIC reports "nothing pending" as line zero, and every real line
         // starts at one; completing zero would be a no-op at best.
@@ -209,7 +213,7 @@ pub(crate) fn handle_plic_irq(ctx: &Context, mcause: usize, mtval: usize) {
         // interrupt instead of letting it look like a device that went quiet.
         log::warn!("no handler for PLIC line {irq}");
     }
-    plic().complete(cpu_id, irq);
+    plic().complete_for(cpu_id, PlicPrivilege::Machine, irq);
 }
 
 static STAGING: SmpStagedInit = SmpStagedInit::new();
@@ -240,7 +244,7 @@ pub(crate) fn init() {
         // Priority before enable: a line acked at priority zero would never be
         // delivered, and the PLIC keeps the priority across a disable.
         plic().set_priority(line, 1);
-        plic().enable(arch::current_cpu_id(), line);
+        plic().enable_for(arch::current_cpu_id(), PlicPrivilege::Machine, line);
     });
     irq::request_irq(uart0_irq() as usize, "uart0", |_irq| {
         UART0_ISR.service_isr()

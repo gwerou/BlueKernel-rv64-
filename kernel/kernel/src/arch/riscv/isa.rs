@@ -199,6 +199,12 @@ impl fmt::Display for Isa {
 /// Setting a bit for a counter the hart does not implement is harmless: the
 /// read stays an illegal instruction, exactly as it is today.
 ///
+/// An S-mode kernel/payload needs the companion `scounteren` gate as well,
+/// because U-mode reads traverse both `mcounteren` and `scounteren` when the
+/// S extension is implemented. M-mode boot keeps its original sequence here;
+/// `arch::riscv::smode::open_counters_to_supervisor` prepares both CSRs for
+/// the future S-mode path.
+///
 /// # Safety
 ///
 /// Writes a per-hart CSR. Call once per hart from early boot, before any

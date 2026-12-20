@@ -28,9 +28,9 @@
 //! handler uses, so syscalls that fill user buffers keep working after fork.
 
 use crate::{
-    arch::riscv::mmu::{self, Perms},
+    arch::page::PageEntry,
     error,
-    mm::{kernel_phys_to_virt, PhysicalAddress},
+    mm::{kernel_phys_to_virt, paging::mapper::translate_root, MemFlags},
 };
 use core::cmp;
 
@@ -96,29 +96,30 @@ pub fn copy_string_from_user(
     dst: &mut [u8],
     src: usize,
 ) -> Result<usize, error::Error> {
-    for (index, slot) in dst.iter_mut().enumerate() {
-        let va = src.checked_add(index).ok_or(error::code::EFAULT)?;
-        let byte = read_user_byte(root, va)?;
-        if byte == 0 {
-            return Ok(index);
+    let mut done = 0;
+    while done < dst.len() {
+        let current = src.checked_add(done).ok_or(error::code::EFAULT)?;
+        let offset_in_page = current & (PAGE_SIZE - 1);
+        let chunk = cmp::min(PAGE_SIZE - offset_in_page, dst.len() - done);
+        // Translate once per page instead of once per byte: path strings are
+        // the hottest user-memory inputs to openat/execve.
+        let (phys, flags) =
+            translate_root::<PageEntry>(root, current).ok_or(error::code::EFAULT)?;
+        if !flags.contains(MemFlags::READ | MemFlags::USER) {
+            return Err(error::code::EFAULT);
         }
-        *slot = byte;
+        let kaddr = kernel_phys_to_virt(phys).into_raw() as *const u8;
+        // SAFETY: the leaf is user-readable, so the direct map covers this whole
+        // page chunk; clamping to the page boundary keeps every byte mapped.
+        let bytes = unsafe { core::slice::from_raw_parts(kaddr, chunk) };
+        if let Some(terminator) = bytes.iter().position(|&byte| byte == 0) {
+            dst[done..done + terminator].copy_from_slice(&bytes[..terminator]);
+            return Ok(done + terminator);
+        }
+        dst[done..done + chunk].copy_from_slice(bytes);
+        done += chunk;
     }
     Err(error::code::ENAMETOOLONG)
-}
-
-/// Read one byte through a user VA.
-fn read_user_byte(root: usize, va: usize) -> Result<u8, error::Error> {
-    // SAFETY: `root` is the live root of an address space owned by the caller's
-    // process; the walk only reads its tables.
-    let (phys, perms) = unsafe { mmu::translate(root, va) }.ok_or(error::code::EFAULT)?;
-    if !perms.contains(Perms::RO_USER) {
-        return Err(error::code::EFAULT);
-    }
-    let kaddr = kernel_phys_to_virt(PhysicalAddress::new(phys)).into_raw() as *const u8;
-    // SAFETY: a user-readable leaf implies a present frame at `phys`, and the
-    // direct map aliases all of physical memory.
-    Ok(unsafe { core::ptr::read(kaddr) })
 }
 
 /// Split `[va, va + len)` at page boundaries and hand each mapped chunk to
@@ -134,35 +135,34 @@ fn for_each_user_chunk(
     mut consume: impl FnMut(usize, usize),
 ) -> Result<(), error::Error> {
     let required = if write {
-        Perms::RW_USER
+        MemFlags::READ | MemFlags::WRITE | MemFlags::USER
     } else {
-        Perms::RO_USER
+        MemFlags::READ | MemFlags::USER
     };
     let mut done = 0;
     while done < len {
         let current = va.checked_add(done).ok_or(error::code::EFAULT)?;
         let offset_in_page = current & (PAGE_SIZE - 1);
         let chunk = cmp::min(PAGE_SIZE - offset_in_page, len - done);
-        // SAFETY: `root` is a live root table supplied by the caller.
-        let mut translated = unsafe { mmu::translate(root, current) };
+        let mut translated = translate_root::<PageEntry>(root, current);
         if write && translated.is_none() && resolve_demand_page(root, current) {
-            translated = unsafe { mmu::translate(root, current) };
+            translated = translate_root::<PageEntry>(root, current);
         }
         if write
-            && let Some((_, perms)) = translated
-            && !perms.contains(Perms::WRITE)
+            && let Some((_, flags)) = translated
+            && !flags.contains(MemFlags::WRITE)
         {
             // A page that `fork` left with the COW-cleared W bit is still a
             // legitimate destination for a kernel copy once it is resolved;
             // the user-store fault handler never sees this store.
             resolve_cow_page(root, current);
-            translated = unsafe { mmu::translate(root, current) };
+            translated = translate_root::<PageEntry>(root, current);
         }
-        let (phys, perms) = translated.ok_or(error::code::EFAULT)?;
-        if !perms.contains(required) {
+        let (phys, flags) = translated.ok_or(error::code::EFAULT)?;
+        if !flags.contains(required) {
             return Err(error::code::EFAULT);
         }
-        let kaddr = kernel_phys_to_virt(PhysicalAddress::new(phys)).into_raw();
+        let kaddr = kernel_phys_to_virt(phys).into_raw();
         consume(kaddr, chunk);
         done += chunk;
     }
@@ -173,8 +173,10 @@ fn for_each_user_chunk(
 /// it from the kernel. `try_handle_user_store_fault` acts on the active user
 /// root, so it is only invoked when that root is the space being copied to.
 fn resolve_cow_page(root: usize, va: usize) {
-    let satp = unsafe { mmu::read_satp() };
-    if satp == 0 || mmu::satp_root(satp) != root {
+    let Ok(current) = current_root() else {
+        return;
+    };
+    if current != root {
         return;
     }
     let _ = crate::mm::cow::try_handle_user_store_fault(va);
@@ -285,6 +287,30 @@ mod tests {
             copy_string_from_user(root, &mut small, bottom),
             Err(error::code::ENAMETOOLONG)
         );
+    }
+
+    #[test]
+    fn a_string_may_terminate_on_the_next_page() {
+        let (_aspace, root, bottom) = stack();
+        let straddle = bottom + PAGE - 4;
+        copy_to_user(root, straddle, b"tail\0").unwrap();
+
+        let mut path = [0u8; 16];
+        let len = copy_string_from_user(root, &mut path, straddle).unwrap();
+        assert_eq!(len, 4);
+        assert_eq!(&path[..len], b"tail");
+    }
+
+    #[test]
+    fn a_string_without_a_nul_in_the_first_page_continues() {
+        let (_aspace, root, bottom) = stack();
+        let straddle = bottom + PAGE - 4;
+        copy_to_user(root, straddle, b"abcdtail\0").unwrap();
+
+        let mut path = [0u8; 16];
+        let len = copy_string_from_user(root, &mut path, straddle).unwrap();
+        assert_eq!(len, 8);
+        assert_eq!(&path[..len], b"abcdtail");
     }
 
     #[test]

@@ -36,10 +36,11 @@
 
 use super::{vfs_syscalls, Context, Stat, StatFs};
 use crate::{
-    arch::riscv::mmu::{self, Perms},
+    arch::page::PageEntry,
     error,
     mm::{
-        address_space::AddressSpace, kernel_phys_to_virt, user_access, MemFlags, PhysicalAddress,
+        address_space::AddressSpace, kernel_phys_to_virt, paging::mapper::translate_root,
+        user_access, MemFlags,
     },
     scheduler,
     sync::atomic_wait as futex,
@@ -643,8 +644,7 @@ fn fault_in(space: &AddressSpace, root: usize, va: usize, len: usize) -> Result<
     let end = va.checked_add(len).ok_or(error::code::EFAULT)?;
     let mut page = va & !(PAGE - 1);
     while page < end {
-        // SAFETY: `root` is the live root table of the caller's own process.
-        if unsafe { mmu::translate(root, page) }.is_none() {
+        if translate_root::<PageEntry>(root, page).is_none() {
             let Some(vma) = space.find_containing(page) else {
                 return Err(error::code::EFAULT);
             };
@@ -916,12 +916,11 @@ fn user_word(root: usize, va: usize) -> Option<&'static AtomicUsize> {
     if va & (size_of::<usize>() - 1) != 0 {
         return None;
     }
-    // SAFETY: `root` is the live root table of the caller's own process.
-    let (phys, perms) = unsafe { mmu::translate(root, va) }?;
-    if !perms.contains(Perms::RO_USER) {
+    let (phys, flags) = translate_root::<PageEntry>(root, va)?;
+    if !flags.contains(MemFlags::READ | MemFlags::USER) {
         return None;
     }
-    let kaddr = kernel_phys_to_virt(PhysicalAddress::new(phys)).into_raw() as *const AtomicUsize;
+    let kaddr = kernel_phys_to_virt(phys).into_raw() as *const AtomicUsize;
     // SAFETY: the leaf is user-readable, so the word is mapped, and the
     // page offset is preserved by the translation.
     Some(unsafe { &*kaddr })
