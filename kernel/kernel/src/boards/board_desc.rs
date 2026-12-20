@@ -178,6 +178,13 @@ impl BoardDesc {
         self.dram.iter().copied().find(|r| r.contains(addr))
     }
 
+    /// Total DRAM bytes across every window described by the board.
+    pub fn total_dram(&self) -> usize {
+        self.dram
+            .iter()
+            .fold(0usize, |total, range| total.saturating_add(range.len()))
+    }
+
     /// The kernel command line as a string, empty when firmware gave none.
     pub fn bootargs(&self) -> &str {
         self.bootargs.as_str()

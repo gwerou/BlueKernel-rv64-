@@ -97,11 +97,15 @@ pub fn dram_windows_from_dtb(dtb: *const u8, out: &mut [MemRange]) -> usize {
 }
 
 fn fill_dram_windows(fdt: &Fdt<'_>, out: &mut [MemRange]) -> usize {
+    // Walk every root `/memory` node rather than `Fdt::memory()`, which only
+    // returns the first node. Firmware may describe non-contiguous RAM as
+    // several `/memory@...` nodes (or one node with multiple `reg` entries);
+    // PMP coverage and the board description must see all of them.
     let mut len = 0;
-    if let Ok(memory) = fdt.memory() {
-        for region in memory.regions() {
+    for node in fdt.find_all_nodes("/memory") {
+        for region in node.reg() {
             if len == out.len() {
-                break;
+                return len;
             }
             let Some(range) = range_of(region) else {
                 continue;
@@ -187,7 +191,8 @@ fn range_of(region: MemoryRegion) -> Option<MemRange> {
         return None;
     }
     let start = region.starting_address as usize;
-    Some(MemRange::new(start, start + size))
+    let end = start.checked_add(size)?;
+    Some(MemRange::new(start, end))
 }
 
 fn push(mmio: &mut [MemRange; MAX_WINDOWS], len: &mut usize, range: MemRange) {

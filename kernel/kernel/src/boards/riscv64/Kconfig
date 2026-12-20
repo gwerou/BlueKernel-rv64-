@@ -15,8 +15,10 @@ config SOC_RISCV64
     select HAS_MTIME
     select HAS_PLIC
 
-# Guest RAM can be well over 1 GiB. The default order 11 caps a single
-# contiguous buddy allocation at 8 MiB, which is too small for the slab page
-# metadata at larger RAM sizes; match the other buddy-backed configurations.
+# Guest RAM can be well over 1 GiB. Since a 32-byte buddy page descriptor per
+# 4 KiB page makes metadata ~1/128 of RAM, a full-RAM single allocation needs
+# order ~log2(RAM_pages/128): order 14 stops fitting around 8 GiB. Order 19
+# allows a 2 GiB contiguous metadata allocation, enough for guests up to
+# ~256 GiB, without changing the buddy algorithm.
 config BUDDY_MAX_ORDER
-    default 14
+    default 19
