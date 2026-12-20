@@ -477,6 +477,24 @@ pub(crate) fn timer_getoverrun(timerid: timer_t) -> c_long {
     }
 }
 
+/// Remaining time until the next expiry for a timer described by
+/// `deadline_ns` / `interval_ns` at `now_ns`.
+///
+/// POSIX `timer_gettime` reports the time until the next expiration, not a
+/// negative or zero delta for an expiry the worker hasn't advanced yet. Once
+/// the stored deadline is in the past, project periodic timers forward to the
+/// first strictly-future tick without mutating signal/overrun state.
+fn remaining_until_next_expiry(deadline_ns: i64, interval_ns: i64, now_ns: i64) -> i64 {
+    if deadline_ns > now_ns {
+        return deadline_ns.saturating_sub(now_ns);
+    }
+    if interval_ns <= 0 {
+        return 0;
+    }
+    let elapsed = now_ns.saturating_sub(deadline_ns);
+    interval_ns.saturating_sub(elapsed % interval_ns)
+}
+
 pub(crate) fn timer_gettime(timerid: timer_t, value: *mut itimerspec) -> c_long {
     if value.is_null() {
         return -EINVAL as c_long;
@@ -486,10 +504,11 @@ pub(crate) fn timer_gettime(timerid: timer_t, value: *mut itimerspec) -> c_long 
         return -EINVAL as c_long;
     };
     let remaining = if timer.armed {
-        timer
-            .deadline_ns
-            .saturating_sub(clock_now_ns(timer.clock_id))
-            .max(0)
+        remaining_until_next_expiry(
+            timer.deadline_ns,
+            timer.interval_ns,
+            clock_now_ns(timer.clock_id),
+        )
     } else {
         0
     };
@@ -531,7 +550,7 @@ pub(crate) fn timer_settime(
     let now = clock_now_ns(timer.clock_id);
     if !ovalue.is_null() {
         let old_remaining = if timer.armed {
-            timer.deadline_ns.saturating_sub(now).max(0)
+            remaining_until_next_expiry(timer.deadline_ns, timer.interval_ns, now)
         } else {
             0
         };
@@ -557,4 +576,20 @@ pub(crate) fn timer_settime(
     drop(timers);
     wake_worker();
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blueos_test_macro::test;
+
+    #[test]
+    fn remaining_time_is_positive_for_periodic_timers_at_or_after_deadline() {
+        assert_eq!(remaining_until_next_expiry(1_000, 200, 900), 100);
+        assert_eq!(remaining_until_next_expiry(1_000, 200, 1_000), 200);
+        assert_eq!(remaining_until_next_expiry(1_000, 200, 1_050), 150);
+        assert_eq!(remaining_until_next_expiry(1_000, 200, 1_200), 200);
+        assert_eq!(remaining_until_next_expiry(1_000, 0, 1_050), 0);
+        assert_eq!(remaining_until_next_expiry(1_000, 200, 1_350), 50);
+    }
 }
