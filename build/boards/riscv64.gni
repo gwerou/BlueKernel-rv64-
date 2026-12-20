@@ -23,6 +23,14 @@
 board_default_toolchain = "blueos_riscv64"
 default_linker_script = "//kernel/kernel/src/boards/${board}/link.x"
 
+# Build capabilities consumed by generic kernel/shell GN rules. Keep this list
+# about what the profile supports, not about which emulator runs it.
+board_features = [
+  "exec_app",
+  "framebuffer",
+  "user_shell",
+]
+
 # User ELF load region for `exec_app`/`exec_launcher`, the payloads of the
 # loader tests and of the first user process. Both are ET_EXEC, so the link-time
 # VA is the runtime PC. It sits in the low half of the Sv39 address space

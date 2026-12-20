@@ -55,6 +55,13 @@ import("//build/boards/${board}.gni")
 import("//build/config/build_config.gni")
 import("//build/toolchain/toolchain_info.gni")
 
+# Optional capability list declared by a board/profile (`board_features = [...]`).
+# Build files should branch on these capabilities rather than on board names so
+# enabling a feature on a new profile does not require touching generic rules.
+if (!defined(board_features)) {
+  board_features = []
+}
+
 # The board .gni selects one entry from toolchain_info.
 assert(defined(board_default_toolchain),
        "${board}.gni must set board_default_toolchain")
