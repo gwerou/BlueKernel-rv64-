@@ -262,7 +262,7 @@ mod tests {
         );
         assert_eq!(napot_address(0x1000, 0x1000), Some(0x400 | 0x1ff));
         assert_eq!(napot_address(0x1001, 0x1000), None);
-        assert_eq!(napot_address(0, 0x1000), None);
+        assert_eq!(napot_address(0, 0x1000), Some(0x1ff));
         assert_eq!(napot_address(0, 4), None);
     }
 
