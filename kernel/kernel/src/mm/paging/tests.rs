@@ -17,7 +17,7 @@ use crate::mm::{
     kernel_phys_to_virt, kernel_virt_to_phys,
     memory_bank::MemoryRegion,
     paging::{
-        mapper::{FrameInit, PageMapper},
+        mapper::{protect_leaf_root, replace_leaf_root, translate_root, FrameInit, PageMapper},
         FrameDeallocationError, FrameStats, PageFormat,
     },
     CachePolicy, MemAttribute, MemFlags, MemType, PhysicalAddress, VirtualAddress,
@@ -565,6 +565,66 @@ fn page_table_cleanup_keeps_leaf_backing_owned_by_caller() {
     assert_eq!(allocator.usage().unwrap().free(), 7);
     drop(data);
     assert_eq!(allocator.usage().unwrap().free(), 8);
+}
+
+#[test]
+fn root_helpers_translate_and_rewrite_external_tables() {
+    let fixture = Fixture::new([FrameState::Free; 8]);
+    let allocator = &fixture.allocator;
+    let first = allocator.alloc_zeroed_frame().unwrap();
+    let second = allocator.alloc_zeroed_frame().unwrap();
+    let mut mapper = unsafe { PageMapper::<_>::create(allocator) }.unwrap();
+    let root = mapper.root_address().into_raw();
+    let va = 0x8000;
+    mapper
+        .map_range(
+            VirtualAddress::new(va),
+            first.address(),
+            PAGE_SIZE,
+            MemAttribute {
+                flags: MemFlags::READ | MemFlags::WRITE | MemFlags::USER,
+                memory_type: MemType::Normal(CachePolicy::WriteBack),
+            },
+        )
+        .unwrap();
+    let (phys, flags) = translate_root::<crate::arch::page::PageEntry>(root, va + 0x23).unwrap();
+    assert_eq!(
+        phys,
+        PhysicalAddress::new(first.address().into_raw() + 0x23)
+    );
+    assert_eq!(flags, MemFlags::READ | MemFlags::WRITE | MemFlags::USER);
+
+    let read_only = MemFlags::READ | MemFlags::USER;
+    assert!(protect_leaf_root::<crate::arch::page::PageEntry>(
+        root, va, read_only
+    ));
+    assert_eq!(
+        translate_root::<crate::arch::page::PageEntry>(root, va)
+            .unwrap()
+            .1,
+        read_only
+    );
+
+    assert!(replace_leaf_root::<crate::arch::page::PageEntry>(
+        root,
+        va,
+        second.address(),
+        MemFlags::READ | MemFlags::WRITE | MemFlags::USER
+    ));
+    let (replaced, _) = translate_root::<crate::arch::page::PageEntry>(root, va + 7).unwrap();
+    assert_eq!(
+        replaced,
+        PhysicalAddress::new(second.address().into_raw() + 7)
+    );
+    assert!(!protect_leaf_root::<crate::arch::page::PageEntry>(
+        root, 0x1_0000, read_only
+    ));
+    assert!(!replace_leaf_root::<crate::arch::page::PageEntry>(
+        root,
+        0x1_0000,
+        first.address(),
+        read_only
+    ));
 }
 
 #[test]

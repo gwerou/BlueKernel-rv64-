@@ -720,6 +720,146 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
     }
 }
 
+/// A leaf found by walking a root table that is owned by an `AddressSpace`
+/// (or by a test), rather than by a `PageMapper` value.
+struct RootLeaf {
+    slot: *mut usize,
+    entry: usize,
+    level: u8,
+    offset: usize,
+}
+
+impl RootLeaf {
+    fn is_last_level<P: PageFormat>(&self) -> bool {
+        self.level == P::LEVELS - 1
+    }
+}
+
+/// Walk an externally owned root table to the leaf covering `va`.
+///
+/// Unlike [`PageMapper::leaf_entry`], this walker understands block leaves at
+/// higher levels (Sv39 megapages and AArch64 blocks) and reports the offset
+/// inside that leaf. Mutation helpers below still require a 4 KiB leaf, since
+/// changing a block would affect unrelated pages.
+fn root_leaf<P: PageFormat>(root_addr: usize, va: usize) -> Option<RootLeaf> {
+    if !P::valid_va(va) {
+        return None;
+    }
+    let mut table = root_addr;
+    for level in 0..P::LEVELS {
+        let index = P::get_index(va, level);
+        if index >= P::PAGE_SIZE / size_of::<usize>() {
+            return None;
+        }
+        let ptr = kernel_phys_to_virt(PhysicalAddress::new(table)).into_raw() as *mut usize;
+        // SAFETY: `table` belongs to a live address space and `index` is in
+        // bounds for one table frame.
+        let slot = unsafe { ptr.add(index) };
+        // SAFETY: the caller may hold the address-space lock; the table is
+        // live for the duration of this walk.
+        let entry = unsafe { slot.read() };
+        if !P::is_valid(entry) {
+            return None;
+        }
+        if P::is_leaf(entry) {
+            let page_shift = P::PAGE_SIZE.trailing_zeros() as usize;
+            let shift = page_shift + 9 * (P::LEVELS - 1 - level) as usize;
+            if shift >= usize::BITS as usize {
+                return None;
+            }
+            let offset = va & ((1usize << shift) - 1);
+            return Some(RootLeaf {
+                slot,
+                entry,
+                level,
+                offset,
+            });
+        }
+        table = P::table_address(entry)?;
+    }
+    None
+}
+
+/// Whether `va` resolves to a replaceable 4 KiB leaf (not a block/megapage).
+pub(crate) fn has_last_level_leaf<P: PageFormat>(root_addr: usize, va: usize) -> bool {
+    root_leaf::<P>(root_addr, va).is_some_and(|leaf| leaf.is_last_level::<P>())
+}
+
+/// Translate `addr` through a live, externally owned root table.
+///
+/// The returned physical address keeps the intra-leaf offset, matching the
+/// legacy per-architecture helpers. The flags are decoded from the live leaf;
+/// metadata such as `ANONYMOUS` lives in the VMA, not in the PTE.
+pub(crate) fn translate_root<P: PageFormat>(
+    root_addr: usize,
+    addr: usize,
+) -> Option<(PhysicalAddress, MemFlags)> {
+    let leaf = root_leaf::<P>(root_addr, addr)?;
+    let base = P::table_address(leaf.entry)?;
+    Some((
+        PhysicalAddress::new(base + leaf.offset),
+        P::entry_flags(leaf.entry),
+    ))
+}
+
+fn write_last_level_leaf<P: PageFormat>(
+    root_addr: usize,
+    va: usize,
+    phys: PhysicalAddress,
+    flags: MemFlags,
+) -> bool {
+    let Some(leaf) = root_leaf::<P>(root_addr, va) else {
+        return false;
+    };
+    if !leaf.is_last_level::<P>() {
+        return false;
+    }
+    let attrs = MemAttribute {
+        flags,
+        memory_type: MemType::Normal(CachePolicy::WriteBack),
+    };
+    let desc = P::get_translate(phys.into_raw() & !(P::PAGE_SIZE - 1), attrs, false);
+    if desc == 0 {
+        return false;
+    }
+    // SAFETY: the address-space owner serializes walks/updates, and `leaf.slot`
+    // names the live descriptor for this page.
+    unsafe { leaf.slot.write(desc) };
+    true
+}
+
+/// Replace the 4 KiB leaf covering `va` with `new_phys` and `flags`.
+///
+/// Returns `false` for an absent mapping or a block leaf; those need their own
+/// split/replace operation and must not be silently rewritten.
+pub(crate) fn replace_leaf_root<P: PageFormat>(
+    root_addr: usize,
+    va: usize,
+    new_phys: PhysicalAddress,
+    flags: MemFlags,
+) -> bool {
+    write_last_level_leaf::<P>(root_addr, va, new_phys, flags)
+}
+
+/// Change the permission flags of the existing 4 KiB leaf covering `va`,
+/// keeping its backing frame.
+pub(crate) fn protect_leaf_root<P: PageFormat>(
+    root_addr: usize,
+    va: usize,
+    flags: MemFlags,
+) -> bool {
+    let Some(leaf) = root_leaf::<P>(root_addr, va) else {
+        return false;
+    };
+    if !leaf.is_last_level::<P>() {
+        return false;
+    }
+    let Some(frame) = P::table_address(leaf.entry) else {
+        return false;
+    };
+    write_last_level_leaf::<P>(root_addr, va, PhysicalAddress::new(frame), flags)
+}
+
 impl<F: FrameAllocator, P: PageFormat> Drop for PageMapper<F, P> {
     fn drop(&mut self) {
         if self.owns_tables {

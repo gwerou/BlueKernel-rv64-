@@ -27,9 +27,15 @@ pub(crate) mod mmu;
 // required; RV32 keeps its existing module set byte-for-byte.
 #[cfg(all(paging, target_arch = "riscv64"))]
 pub(crate) mod page;
-// PMP opens the low 4 GiB to U-mode. The function body is itself gated on
+// PMP opens the low 4 GiB to S/U-mode. The function body is itself gated on
 // target_pointer_width = 64, so this declaration is safe on every board.
 mod pmp;
+// S-mode bring-up and SBI client scaffolding for RV64. These modules are kept
+// out of the M-mode boot path until the S-mode kernel switch is deliberate.
+#[cfg(target_arch = "riscv64")]
+pub(crate) mod sbi;
+#[cfg(target_arch = "riscv64")]
+pub(crate) mod smode;
 mod trap;
 // RV64-only user/kernel boundary (privilege, satp switching, U-mode boot
 // entry, per-hart syscall frame). Re-exported flat so every existing caller

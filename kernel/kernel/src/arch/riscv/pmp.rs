@@ -17,7 +17,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 //! Physical memory protection, sized for the one thing the kernel needs today:
-//! letting U-mode touch memory at all.
+//! letting S/U-mode touch memory at all.
 //!
 //! # Why this is not optional
 //!
@@ -46,6 +46,12 @@
 //! by the per-process page table, which maps only the image's own segments;
 //! PMP is the physical backstop that makes the access legal in the first place.
 //!
+//! PMP applies to S-mode just as it does to U-mode, so this same low-4 GiB
+//! window is also the access grant an eventual S-mode kernel/payload needs.
+//! The helper keeps its historical `open_user_window` name for the existing
+//! M-mode boot path; S-mode bring-up reuses it rather than installing a
+//! second, overlapping entry.
+//!
 //! **Not an isolation boundary yet.** The user stack and kernel allocations
 //! come from the same buddy/slab pools, so a single NAPOT window cannot restrict
 //! U-mode to process-owned physical pages. The current policy proves that user
@@ -69,7 +75,7 @@ const PMPADDR0_NAPOT_4GIB: usize = (1 << 29) - 1;
 
 const _: () = assert!(PMPADDR0_NAPOT_4GIB == 0x1fff_ffff);
 
-/// Open the low 4 GiB to U-mode. Must run on **every** hart.
+/// Open the low 4 GiB to S-mode and U-mode. Must run on **every** hart.
 ///
 /// `pmpcfg0`/`pmpaddr0` are per-hart CSRs with no inheritance: a hart that skips
 /// this call faults on the first user access it ever makes, which on an SMP

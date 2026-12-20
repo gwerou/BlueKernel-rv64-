@@ -30,9 +30,15 @@ use spin::Once;
 
 use crate::sync::SpinLock;
 
-use super::kernel_phys_to_virt;
-use crate::arch::riscv::mmu::{
-    flush_tlb, read_satp, replace_leaf, satp_root, set_leaf_perms, translate, Perms,
+use super::{kernel_phys_to_virt, PhysicalAddress};
+use crate::{
+    arch::page::PageEntry,
+    mm::{
+        paging::mapper::{
+            has_last_level_leaf, protect_leaf_root, replace_leaf_root, translate_root,
+        },
+        MemFlags,
+    },
 };
 
 /// RISC-V store/AMO access fault (page present, permissions don't allow write).
@@ -161,53 +167,53 @@ pub fn try_handle_user_store_fault(va: usize) -> bool {
         return false;
     }
 
-    // If satp is zero we're in kernel bare mode — no user translation to fix.
-    let satp = unsafe { read_satp() };
-    if satp == 0 {
-        return false;
-    }
-    let root = satp_root(satp);
-
-    // Translate to confirm this was a present-page fault.  An absent page is
-    // a genuine demand-paging miss, which the demand-paging arm in the trap
-    // handler repairs; there is nothing to copy here.
-    let Some((phys, perms)) = (unsafe { translate(root, va) }) else {
+    // Resolve the active user root through the current process instead of
+    // reading satp directly: the generic user-memory layer owns that policy.
+    let Ok(root) = crate::mm::user_access::current_root() else {
         return false;
     };
 
-    // COW only fires when R=1 (present, readable) but W=0 (write-protected).
-    if !perms.contains(Perms::READ) || perms.contains(Perms::WRITE) {
+    // Trap handlers pass the exact faulting VA; round down before translating
+    // so the frame address is page-aligned for refcounting and copying.
+    let page_va = va & !(PAGE_SIZE - 1);
+    // Translate to confirm this was a present-page fault.  An absent page is
+    // a genuine demand-paging miss, which the demand-paging arm in the trap
+    // handler repairs; there is nothing to copy here.
+    let Some((phys, flags)) = translate_root::<PageEntry>(root, page_va) else {
+        return false;
+    };
+
+    // COW only fires on a user-readable, present 4 KiB page whose W bit was
+    // cleared at fork time.  Block leaves are never created by user demand
+    // paging and must not be rewritten without splitting them first.
+    if !flags.contains(MemFlags::READ | MemFlags::USER)
+        || flags.contains(MemFlags::WRITE)
+        || !has_last_level_leaf::<PageEntry>(root, page_va)
+    {
         return false;
     }
+    let phys = phys.into_raw();
 
     // Drop the faulting PTE's refcount.
     // - `true` means refcount hit zero — nobody else holds this frame any
     //   more, so this process can just take exclusive ownership again.
     // - `false` means other address spaces still share this frame, so we
     //   must allocate a private copy.
-    //
-    // A refcount of 0 *before* the call means the frame was never COW-tracked
-    // (freshly allocated, never shared).  That cannot happen here because
-    // we already confirmed this is a present-page store fault produced by
-    // fork stripping W — so the only valid source of `drop_frame_ref`
-    // returning true for an unrelated page is a real permission violation.
     let was_alone = drop_frame_ref(phys);
 
     // Determine the new permissions: restore WRITE, keep everything else the
     // hardware already had.  The store fault we just took is specific to
     // fork-cleared W, so restoring W is always the right answer for a COW page.
-    let new_perms = perms.bitor(Perms::WRITE);
+    let new_flags = flags | MemFlags::WRITE;
 
     if was_alone {
-        // No other address space cares about this frame anymore.  It was the
-        // last (or only) ref, so the parent already went away or never shared
-        // it with anyone.  We don't copy anything — just flip W back on and
-        // keep using the same PFN exclusively.
-        let replaced = unsafe { replace_leaf(root, va, phys, new_perms) };
+        // No other address space cares about this frame anymore.  Just flip W
+        // back on and keep using the same PFN exclusively.
+        let replaced = protect_leaf_root::<PageEntry>(root, page_va, new_flags);
         if !replaced {
             return false;
         }
-        flush_tlb();
+        crate::arch::mmu::sync_kernel_mappings();
         return true;
     }
 
@@ -220,8 +226,8 @@ pub fn try_handle_user_store_fault(va: usize) -> bool {
 
     // Copy contents through the kernel direct map.
     unsafe {
-        let dst = kernel_phys_to_virt(super::PhysicalAddress::new(new_frame)).into_raw() as *mut u8;
-        let src = kernel_phys_to_virt(super::PhysicalAddress::new(phys)).into_raw() as *const u8;
+        let dst = kernel_phys_to_virt(PhysicalAddress::new(new_frame)).into_raw() as *mut u8;
+        let src = kernel_phys_to_virt(PhysicalAddress::new(phys)).into_raw() as *const u8;
         core::ptr::copy_nonoverlapping(src, dst, PAGE_SIZE);
     }
 
@@ -229,7 +235,8 @@ pub fn try_handle_user_store_fault(va: usize) -> bool {
     share_frame(new_frame);
 
     // Swap the faulting leaf over to the new, writable frame.
-    let replaced = unsafe { replace_leaf(root, va, new_frame, new_perms) };
+    let replaced =
+        replace_leaf_root::<PageEntry>(root, page_va, PhysicalAddress::new(new_frame), new_flags);
     if !replaced {
         // Should never happen — we just translated this VA successfully.
         unsafe {
@@ -240,7 +247,7 @@ pub fn try_handle_user_store_fault(va: usize) -> bool {
     }
 
     // Invalidate cached translation; the retried store walks the fresh leaf.
-    flush_tlb();
+    crate::arch::mmu::sync_kernel_mappings();
 
     true
 }
