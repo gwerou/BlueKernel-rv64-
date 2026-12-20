@@ -23,8 +23,14 @@
 //! intact: the frame allocator knows nothing about the DTB pages, so a later
 //! parse could read memory that has already been handed out.
 
-use crate::boards::board_desc::{BoardDesc, IntcDesc, MemRange, TimerDesc, UartDesc, UartKind};
-use flat_device_tree::{node::FdtNode, standard_nodes::MemoryRegion, Fdt};
+use crate::boards::board_desc::{
+    BoardDesc, Bootargs, IntcDesc, MemRange, TimerDesc, UartDesc, UartKind,
+};
+use flat_device_tree::{
+    node::FdtNode,
+    standard_nodes::{Cpu, MemoryRegion},
+    Fdt,
+};
 use spin::Once;
 
 /// Upper bound on the windows kept from the tree. QEMU `virt` needs one DRAM
@@ -129,7 +135,18 @@ pub fn desc_from_fdt(fdt: &Fdt<'_>) -> Option<BoardDesc> {
     let mut cpus = fdt.cpus();
     let first = cpus.next()?;
     let timebase_hz = first.timebase_frequency().ok()? as u64;
-    let harts = 1 + cpus.count();
+    let mut harts = usize::from(cpu_enabled(first));
+    for cpu in cpus {
+        harts += usize::from(cpu_enabled(cpu));
+    }
+    if harts == 0 {
+        return None;
+    }
+    let bootargs = fdt
+        .chosen()
+        .ok()
+        .and_then(|chosen| chosen.bootargs())
+        .map_or(Bootargs::EMPTY, Bootargs::new);
 
     // SAFETY: `init` runs once, single-threaded, before any thread exists; the
     // slices below are only ever read afterwards.
@@ -152,7 +169,16 @@ pub fn desc_from_fdt(fdt: &Fdt<'_>) -> Option<BoardDesc> {
         timer,
         harts,
         timebase_hz,
+        bootargs,
     })
+}
+
+/// A CPU node is schedulable unless firmware marks it disabled or failed.
+fn cpu_enabled(cpu: Cpu<'_, '_>) -> bool {
+    let Some(status) = cpu.property("status").and_then(|prop| prop.as_str()) else {
+        return true;
+    };
+    status != "disabled" && !status.starts_with("fail")
 }
 
 fn range_of(region: MemoryRegion) -> Option<MemRange> {

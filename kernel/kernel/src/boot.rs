@@ -182,6 +182,10 @@ fn report_boot_dtb() {
                         dram.len() >> 20
                     );
                 }
+                let bootargs = desc.bootargs();
+                if !bootargs.is_empty() {
+                    crate::kearly_println!("[board] cmdline: {}", bootargs);
+                }
             }
         }
     }
