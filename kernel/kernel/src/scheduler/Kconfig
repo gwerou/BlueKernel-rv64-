@@ -60,6 +60,35 @@ config TIMER_THREAD_STACK_SIZE
     default 2048
     int "The stack size of timer thread"
 
+config SYSTEM_THREAD_STACK_SIZE
+    default 32768 if AARCH64 || RISCV64
+    default 4096
+    int "The inline stack size of kernel system threads"
+    help
+      Each kernel system thread embeds this stack directly in its thread
+      storage. 64-bit builds need 32 KiB: teardown walks the page table and
+      releases frames, which overflows a 4 KiB stack and corrupts neighbouring
+      thread objects. 32-bit debug builds override this to 8 KiB in their
+      defconfig.
+
+config DEFAULT_THREAD_STACK_SIZE
+    default 16384 if AARCH64 || RISCV64
+    default 4096
+    int "Default stack size for dynamically created kernel threads"
+    help
+      Stack size used by `Builder` when the caller does not select one
+      explicitly. 32-bit debug builds override this to 8 KiB in their
+      defconfig.
+
+config DEFERRED_CLEANUP_STACK_SIZE
+    default 32768
+    int "Stack size of the deferred-cleanup worker thread"
+    help
+      The worker runs application/process teardown, including address-space
+      destruction (recursive page-table walk plus one frame release per
+      mapping). That does not fit in the system-thread stack on optimised
+      builds with a small configured stack, so it gets its own 32 KiB stack.
+
 config KERNEL_ASYNC
     default y
     bool "Enable async kernel"

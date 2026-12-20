@@ -12,48 +12,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// FIXME: We should use kconfig to generate this file.
+//! Kernel tuning constants.
+//!
+//! Stack sizes come from Kconfig (`CONFIG_*_STACK_SIZE`) so each board/profile
+//! can tune or trim them through `menuconfig`/`defconfig` instead of relying on
+//! hard-coded architecture and pointer-width branches.
 use crate::types::ThreadPriority;
 
 pub const MAX_THREAD_PRIORITY: ThreadPriority = (ThreadPriority::BITS - 1) as ThreadPriority;
 pub const TASKLET_PRIORITY: ThreadPriority = MAX_THREAD_PRIORITY - 1;
 pub const TASKLET_STACK_SIZE: usize = 512;
 
-// We must ensure the stack is big enough to contain context and
-// to perform computing in the schedule loop.
-#[cfg(all(debug_assertions, target_pointer_width = "32"))]
-pub const SYSTEM_THREAD_STACK_SIZE: usize = 8 << 10;
-#[cfg(all(not(debug_assertions), target_pointer_width = "32"))]
-pub const SYSTEM_THREAD_STACK_SIZE: usize = 4 << 10;
+/// Stack carried inline by kernel system threads (`CONFIG_SYSTEM_THREAD_STACK_SIZE`).
+///
+/// Must be big enough to hold a saved context and run the scheduler loop;
+/// 64-bit builds also need room for teardown paths (see Kconfig help).
+pub const SYSTEM_THREAD_STACK_SIZE: usize =
+    blueos_kconfig::CONFIG_SYSTEM_THREAD_STACK_SIZE as usize;
 
-#[cfg(all(debug_assertions, target_pointer_width = "32"))]
-pub const DEFAULT_STACK_SIZE: usize = 8 << 10;
-#[cfg(all(not(debug_assertions), target_pointer_width = "32"))]
-pub const DEFAULT_STACK_SIZE: usize = 4 << 10;
-
-#[cfg(all(debug_assertions, target_pointer_width = "64"))]
-pub const SYSTEM_THREAD_STACK_SIZE: usize = 32 << 10;
-// Release builds use the same generous system-thread stack as debug builds.
-// The system-thread stack is an inline array in SystemThreadStorage, placed
-// immediately after ArcInner<Thread>; a 4 KiB stack overflows during teardown
-// (now deeper with signal state) and scribbles on the neighbouring Thread's
-// refcount, surfacing as "TinyArc::clone on already-dropped value".
-#[cfg(all(not(debug_assertions), target_pointer_width = "64"))]
-pub const SYSTEM_THREAD_STACK_SIZE: usize = 32 << 10;
-
-#[cfg(all(debug_assertions, target_pointer_width = "64"))]
-pub const DEFAULT_STACK_SIZE: usize = 16 << 10;
-#[cfg(all(not(debug_assertions), target_pointer_width = "64"))]
-pub const DEFAULT_STACK_SIZE: usize = 16 << 10;
+/// Default stack size for dynamically created kernel threads.
+pub const DEFAULT_STACK_SIZE: usize = blueos_kconfig::CONFIG_DEFAULT_THREAD_STACK_SIZE as usize;
 
 /// Stack size for the deferred-cleanup worker thread.
 ///
-/// The worker runs `Group`/application teardown, which drops the application
-/// owner and with it an address space: a recursive page-table walk plus one
-/// frame release per mapping. That does not fit in `SYSTEM_THREAD_STACK_SIZE`,
-/// which is only one page in optimised builds (4 KiB vs 32 KiB in debug), so
-/// the teardown happily ran off the end of its stack and corrupted whatever
-/// followed it — Thread objects, buddy metadata, intrusive-heap nodes.
-pub const DEFERRED_CLEANUP_STACK_SIZE: usize = 32 << 10;
+/// The worker drops application address spaces: a recursive page-table walk
+/// plus one frame release per mapping, which does not fit in a minimal
+/// system-thread stack on optimised 64-bit builds.
+pub const DEFERRED_CLEANUP_STACK_SIZE: usize =
+    blueos_kconfig::CONFIG_DEFERRED_CLEANUP_STACK_SIZE as usize;
 
 pub const SOFT_TIMER_THREAD_PRIORITY: ThreadPriority = 0;
