@@ -23,15 +23,16 @@ pub const PLIC_BASE: usize = 0x0c00_0000;
 pub const NS16550_UART0_BASE: u32 = 0x1000_0000;
 pub const NS16550_UART0_IRQNUM: IrqNumber = IrqNumber::new(10);
 
-// Fallback physical memory range used when firmware provides no usable DTB.
-// At runtime the buddy heap follows the DRAM window described by the DTB, so
-// `qemu-system-riscv64 -m <size>` determines the actual RAM managed.
+// Fallback physical memory range for a DTB-less boot. A generic RISC-V 64
+// image discovers the actual DRAM window from the device tree passed in `a1`;
+// these literals keep entry paths such as loader unit tests working and mirror
+// the common `virt` memory map (RAM at 0x8000_0000).
 pub const PHYS_DRAM_BASE: usize = 0x8000_0000;
 pub const PHYS_DRAM_SIZE: usize = 128 * 1024 * 1024;
 
-// Physical banks the shared paging layer enumerates: one RAM range carved for
-// the kernel image, plus the MMIO windows a user program's process needs no
-// access to but the kernel must know about.
+// Fallback physical banks for the shared paging layer when no runtime board
+// description is available. One RAM range plus the MMIO windows the common
+// `virt` platform exposes (CLINT, PLIC, UART and virtio transports).
 pub const MEMORY_BANKS: &[MemoryBank] = &[
     MemoryBank::RAM((
         PhysicalAddress::new(PHYS_DRAM_BASE),

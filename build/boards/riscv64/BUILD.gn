@@ -16,7 +16,7 @@ import("//build/default_targets.gni")
 import("//build/templates/board.gni")
 import("//kernel/scal/features.gni")
 
-blueos_board("qemu_riscv64") {
+blueos_board("riscv64") {
   kernel_config = {
     cflags = [ "--static" ]
     ldflags = [
@@ -26,7 +26,7 @@ blueos_board("qemu_riscv64") {
     ]
     rustflags = [
       "--cfg",
-      "target_board=\"qemu_riscv64\"",
+      "target_board=\"riscv64\"",
       "-Zemit-stack-sizes",
       "-Crelocation-model=static",
       "-Clinker=clang",
@@ -43,7 +43,7 @@ blueos_board("qemu_riscv64") {
   app_config = {
     rustflags = [
       "--cfg",
-      "target_board=\"qemu_riscv64\"",
+      "target_board=\"riscv64\"",
       "-Clinker=clang",
       "-Clink-arg=-fuse-ld=lld",
       "-Clink-arg=--target=riscv64",

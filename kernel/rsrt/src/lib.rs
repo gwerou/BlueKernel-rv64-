@@ -38,7 +38,7 @@ static GLOBAL: PosixAllocator = PosixAllocator;
 
 #[cfg(any(
     target_board = "qemu_riscv32",
-    target_board = "qemu_riscv64",
+    target_board = "riscv64",
     target_board = "qemu_virt64_aarch64",
 ))]
 fn trace_stack() {
@@ -73,7 +73,7 @@ fn oops(info: &core::panic::PanicInfo) -> ! {
         target_board = "qemu_mps2_an385",
         target_board = "qemu_mps3_an547",
         target_board = "qemu_riscv32",
-        target_board = "qemu_riscv64",
+        target_board = "riscv64",
         target_board = "qemu_virt64_aarch64",
     ))]
     {

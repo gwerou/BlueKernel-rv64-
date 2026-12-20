@@ -139,14 +139,14 @@ jobs:
       max-parallel: 16
       matrix:
         board:
-          - qemu_riscv64
+          - riscv64
         build_type: [debug, release]
         syscall_mode: [swi, dsc]
         include:
-          - board: qemu_riscv64
+          - board: riscv64
             build_type: debug
             syscall_mode: linux_abi
-          - board: qemu_riscv64
+          - board: riscv64
             build_type: release
             syscall_mode: linux_abi
     steps:
@@ -197,13 +197,13 @@ jobs:
           MIRI_PATH: /opt/sysroot/usr/local/bin/miri
           MIRI_SYSROOT: /opt/sysroot/usr/local/lib/rustlib/x86_64-unknown-linux-gnu/miri-sysroot
         run: |
-          gn gen out/qemu_mps2_an385.debug.miri \
-            --args="board=\"qemu_mps2_an385\" build_type=\"debug\" miri_path=\"$MIRI_PATH\" miri_sysroot=\"$MIRI_SYSROOT\""
-          ninja -C out/qemu_mps2_an385.debug.miri \
+          gn gen out/miri.debug \
+            --args="board=\"riscv64\" build_type=\"debug\" miri_path=\"$MIRI_PATH\" miri_sysroot=\"$MIRI_SYSROOT\""
+          ninja -C out/miri.debug \
             kernel/allocator:check_allocator_by_miri
       - name: Check RwLock with Miri Tree Borrows
         run: |
-          ninja -C out/qemu_mps2_an385.debug.miri \
+          ninja -C out/miri.debug \
             kernel/infra:check_rwlock_by_miri
   gate:
     name: BlueKernel CI

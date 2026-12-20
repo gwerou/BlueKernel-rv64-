@@ -1,0 +1,22 @@
+# Generic RISC-V 64 platform configuration.
+#
+# The image is architecture-oriented rather than board-specific: memory, timer,
+# interrupt controller and console are discovered from the device tree handed
+# over in `a1`. Keep this file editable through Kconfig/defconfig selection so
+# a product can still trim features or change policy defaults without adding a
+# new build profile for every machine.
+config SOC_RISCV64
+    bool "Generic RISC-V 64 (device-tree described)"
+    default y
+    select RISCV
+    select RISCV64
+    select PAGING
+    select HAS_MIE
+    select HAS_MTIME
+    select HAS_PLIC
+
+# Guest RAM can be well over 1 GiB. The default order 11 caps a single
+# contiguous buddy allocation at 8 MiB, which is too small for the slab page
+# metadata at larger RAM sizes; match the other buddy-backed configurations.
+config BUDDY_MAX_ORDER
+    default 14

@@ -28,7 +28,7 @@ BOARDS = (
     "none",
     "qemu_mps2_an385",
     "qemu_mps3_an547",
-    "qemu_riscv64",
+    "riscv64",
     "qemu_virt64_aarch64",
     "qemu_riscv32",
     "gd32e507_eval",
@@ -39,7 +39,7 @@ BOARDS = (
 )
 BUILD_TYPES = ("debug", "release")
 SYSCALL_MODES = ("swi", "dsc", "linux_abi")
-LINUX_ABI_BOARDS = ("qemu_virt64_aarch64", "rk3568", "qemu_riscv64")
+LINUX_ABI_BOARDS = ("qemu_virt64_aarch64", "rk3568", "riscv64")
 
 
 @dataclass(frozen=True)

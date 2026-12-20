@@ -12,6 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Generic RISC-V 64 build profile.
+#
+# The kernel image is built once for the architecture and discovers the machine
+# from the device tree passed in `a1` at boot. The QEMU settings below describe
+# only the test runner used by `check_all`; they do not gate or specialise the
+# kernel build itself. Boards that ship a different linker layout or require a
+# different driver set can still select a custom profile with `defconfig_files`
+# and the regular GN target/defconfig trimming knobs.
 board_default_toolchain = "blueos_riscv64"
 default_linker_script = "//kernel/kernel/src/boards/${board}/link.x"
 
@@ -29,12 +37,13 @@ loader_test_relocation = {
 }
 
 declare_args() {
-  # Number of vCPUs of the QEMU `virt` machine. Each one is a TCG thread, so the
-  # value must fit the host that runs the emulator as well as the kernel's
-  # `CONFIG_NUM_CORES` (the per-hart tables are sized by it, and a hart whose
-  # mhartid is at or past it parks in `bootstrap`). 4 vCPUs exercise multicore
-  # boot without oversubscribing a desktop: 32 TCG vCPUs starved the runner
-  # and the SMP boot path hung before printing anything.
+  # Test-runner defaults for the standard `virt` machine. Number of vCPUs:
+  # each one is a TCG thread, so the value must fit the host that runs the
+  # emulator as well as the kernel's `CONFIG_NUM_CORES` (the per-hart tables
+  # are sized by it, and a hart whose mhartid is at or past it parks in
+  # `bootstrap`). 4 vCPUs exercise multicore boot without oversubscribing a
+  # desktop: 32 TCG vCPUs starved the runner and the SMP boot path hung before
+  # printing anything.
   qemu_vcpus = 4
 
   # Guest RAM size passed as QEMU `-m`. The kernel discovers the resulting
@@ -43,6 +52,8 @@ declare_args() {
   qemu_memory = "512M"
 }
 
+# Test runner description. `kernel_image` and friends never depend on these
+# values; only the generated QEMU runner targets consume them.
 qemu_exe = "qemu-system-riscv64"
 qemu_machine = "virt"
 

@@ -10,8 +10,8 @@ ENTRY(_start)
 SECTIONS
 {
   /*
-   * ensure that entry.S / _entry is at 0x80000000,
-   * where qemu's -kernel jumps.
+   * The generic RISC-V 64 image is linked for RAM at 0x80000000, where usual
+   * RV64 loaders (including QEMU `-kernel`) jump.
    */
   . = 0x80000000;
 

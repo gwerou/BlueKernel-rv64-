@@ -123,7 +123,7 @@ pub(crate) extern "C" fn local_irq_enabled() -> bool {
 // for that chain alone exceed 4 KiB, and a hart whose stack overruns its slice
 // lands in the next hart's slice, silently corrupting both. 16 KiB leaves room
 // for the debug frames; the smallest `.stack` region on a single-hart board is
-// 0x6000 (esp32c6/c3), and 32 qemu_riscv64 harts need 0x80000, exactly the
+// 0x6000 (esp32c6/c3), and 32 riscv64 harts need 0x80000, exactly the
 // size of that board's `.stack` region.
 //
 // BlueOS rustc 1.96.0-dev (894b8c318 2026-10-14) still rejects this mul in
