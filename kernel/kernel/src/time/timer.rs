@@ -15,7 +15,7 @@
 use crate::{
     arch,
     boards::ClockImpl,
-    config::MAX_THREAD_PRIORITY,
+    config::{MAX_THREAD_PRIORITY, SOFT_TIMER_THREAD_PRIORITY},
     scheduler, static_arc,
     sync::{atomic_wait, atomic_wake, SpinLock},
     thread,
@@ -95,7 +95,7 @@ pub(crate) fn init() {
         let worker = thread::build_static_thread(
             unsafe { &mut SW_TIMER_WORKER.thread },
             unsafe { &mut SW_TIMER_WORKER.storage },
-            0,
+            SOFT_TIMER_THREAD_PRIORITY,
             thread::IDLE,
             Entry::C(run_soft_timer),
             ThreadKind::SoftTimer,

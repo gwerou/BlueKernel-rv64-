@@ -19,9 +19,15 @@
 //! hard-coded architecture and pointer-width branches.
 use crate::types::ThreadPriority;
 
-pub const MAX_THREAD_PRIORITY: ThreadPriority = (ThreadPriority::BITS - 1) as ThreadPriority;
+/// Highest numeric (lowest-priority) scheduler slot.
+///
+/// Kconfig describes the number of priority levels (32 or 256), while the
+/// scheduler indexes queues from 0 (highest priority), so the last valid index
+/// is one less than the configured level count.
+pub const MAX_THREAD_PRIORITY: ThreadPriority =
+    (blueos_kconfig::CONFIG_THREAD_PRIORITY_MAX as ThreadPriority) - 1;
 pub const TASKLET_PRIORITY: ThreadPriority = MAX_THREAD_PRIORITY - 1;
-pub const TASKLET_STACK_SIZE: usize = 512;
+pub const TASKLET_STACK_SIZE: usize = blueos_kconfig::CONFIG_TASKLET_STACK_SIZE as usize;
 
 /// Stack carried inline by kernel system threads (`CONFIG_SYSTEM_THREAD_STACK_SIZE`).
 ///
@@ -41,4 +47,5 @@ pub const DEFAULT_STACK_SIZE: usize = blueos_kconfig::CONFIG_DEFAULT_THREAD_STAC
 pub const DEFERRED_CLEANUP_STACK_SIZE: usize =
     blueos_kconfig::CONFIG_DEFERRED_CLEANUP_STACK_SIZE as usize;
 
-pub const SOFT_TIMER_THREAD_PRIORITY: ThreadPriority = 0;
+pub const SOFT_TIMER_THREAD_PRIORITY: ThreadPriority =
+    blueos_kconfig::CONFIG_SOFT_TIMER_THREAD_PRIORITY as ThreadPriority;
