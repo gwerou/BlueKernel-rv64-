@@ -706,6 +706,27 @@ pub extern "C" fn current_cpu_id() -> usize {
     0
 }
 
+/// Static CPU capacity for shared per-CPU tables.
+pub(crate) const MAX_CORES: usize = blueos_kconfig::CONFIG_NUM_CORES as usize;
+
+/// Cortex-M port runs a single hart.
+pub(crate) fn cpu_count() -> usize {
+    1
+}
+
+/// No runtime hart-count discovery on ARMv7-M/ARMv8-M.
+pub(crate) fn set_cpu_count(_count: usize) {}
+
+/// Single-hart port: hart id and logical CPU index are both zero.
+pub(crate) fn current_hart_id() -> usize {
+    0
+}
+
+/// No IPI targeting beyond CPU 0.
+pub(crate) fn hart_id_for_cpu(_cpu_index: usize) -> usize {
+    0
+}
+
 /// Cross-arch `arch::switch_user_address_space` stub. ARM Cortex-M uses an MPU
 /// with no user/kernel address-space separation, so there are no user tables to
 /// switch. The function exists for ABI uniformity so the scheduler needs no

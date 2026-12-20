@@ -654,6 +654,22 @@ pub extern "C" fn current_cpu_id() -> usize {
     cpu_id_from_mpidr(MPIDR_EL1.get() as usize).expect("CPU affinity missing from board topology")
 }
 
+/// Static CPU capacity for shared per-CPU tables.
+pub(crate) const MAX_CORES: usize = blueos_kconfig::CONFIG_NUM_CORES as usize;
+
+/// Active CPU count; AArch64 still uses the configured topology.
+pub(crate) fn cpu_count() -> usize {
+    MAX_CORES
+}
+
+/// No runtime hart-count discovery on AArch64 yet.
+pub(crate) fn set_cpu_count(_count: usize) {}
+
+/// AArch64 hardware targeting uses the same dense index as `current_cpu_id`.
+pub(crate) fn current_hart_id() -> usize {
+    current_cpu_id()
+}
+
 /// Switch this CPU's user address space from the outgoing thread's root to the
 /// incoming thread's root.
 ///

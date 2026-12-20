@@ -16,6 +16,11 @@ config NUM_CORES
     default 4 if SMP
     default 1 if !SMP
     int "Number of CPUs"
+    help
+      Static CPU count and capacity fallback. Generic RV64 reads the enabled
+      harts and their mhartid values from the boot DTB at runtime (up to the
+      32-hart boot-stack capacity), so this value is only the fallback for
+      boots without a usable DTB; other targets still use it directly.
 
 config USE_KERNEL_BOOT
     default y

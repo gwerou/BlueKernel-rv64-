@@ -615,7 +615,7 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
         }
         // For waking up from wfi.
         MSI => {
-            clear_ipi(arch::current_cpu_id());
+            clear_ipi(arch::current_hart_id());
             sp
         }
         #[cfg(not(has_plic))]

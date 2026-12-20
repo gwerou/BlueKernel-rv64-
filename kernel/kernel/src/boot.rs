@@ -144,7 +144,13 @@ fn parse_boot_dtb() {
     // SAFETY: `a1` came from firmware and stays valid for this parse.
     let state = match unsafe { flat_device_tree::Fdt::from_ptr(dtb) } {
         Ok(fdt) => match crate::boards::fdt_source::init(&fdt) {
-            Some(_) => DtbState::Parsed,
+            Some(desc) => {
+                // Publish the runtime CPU count before scheduler::init sizes
+                // per-CPU state; active harts no longer depend on the
+                // compile-time CONFIG_NUM_CORES default.
+                crate::arch::set_cpu_count(desc.harts);
+                DtbState::Parsed
+            }
             None => DtbState::Unusable,
         },
         Err(_) => DtbState::Invalid,

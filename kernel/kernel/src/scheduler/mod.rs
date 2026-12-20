@@ -48,7 +48,6 @@ pub use idle::{
 pub mod wait_queue;
 
 static READY_CORES: AtomicU8 = AtomicU8::new(0);
-const NUM_CORES: usize = blueos_kconfig::CONFIG_NUM_CORES as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -93,10 +92,10 @@ impl InsertModeTrait for InsertToEnd {
     const MODE: InsertMode = InsertMode::InsertToEnd;
 }
 
-pub(crate) static mut RUNNING_THREADS: [MaybeUninit<ThreadNode>; NUM_CORES] =
-    [const { MaybeUninit::zeroed() }; NUM_CORES];
-static mut PER_CPU_TIMER: [MaybeUninit<Timer>; NUM_CORES] =
-    [const { MaybeUninit::zeroed() }; NUM_CORES];
+pub(crate) static mut RUNNING_THREADS: [MaybeUninit<ThreadNode>; arch::MAX_CORES] =
+    [const { MaybeUninit::zeroed() }; arch::MAX_CORES];
+static mut PER_CPU_TIMER: [MaybeUninit<Timer>; arch::MAX_CORES] =
+    [const { MaybeUninit::zeroed() }; arch::MAX_CORES];
 
 pub(crate) fn init() {
     idle::init_idle_threads();
@@ -105,7 +104,8 @@ pub(crate) fn init() {
 }
 
 fn init_timers() {
-    for pct in unsafe { &mut PER_CPU_TIMER }.iter_mut().take(NUM_CORES) {
+    let count = arch::cpu_count();
+    for pct in unsafe { &mut PER_CPU_TIMER }.iter_mut().take(count) {
         let mut tm = Timer::new();
         pct.write(tm);
     }
@@ -598,7 +598,7 @@ pub(crate) fn is_idle_core(id: usize) -> bool {
 pub(crate) fn notify_idle_cores(how_many: usize) {
     let this = arch::current_cpu_id();
     let mut notified = 0;
-    for i in 0..NUM_CORES {
+    for i in 0..arch::cpu_count() {
         if this == i || !is_idle_core(i) {
             continue;
         }

@@ -144,11 +144,11 @@ impl Clock for BoardClock {
     }
 
     fn stop() {
-        <Self as RiscvTimer>::stop(arch::current_cpu_id())
+        <Self as RiscvTimer>::stop(arch::current_hart_id())
     }
 
     fn interrupt_at(deadline: u64) {
-        <Self as RiscvTimer>::set_mtimecmp(arch::current_cpu_id(), deadline);
+        <Self as RiscvTimer>::set_mtimecmp(arch::current_hart_id(), deadline);
     }
 }
 
@@ -205,8 +205,8 @@ fn init_vector_table() {
 /// FIXME: The serial port of qemu_riscv32 is not working until
 /// we finish the handle_irq function.
 pub(crate) fn handle_plic_irq(ctx: &Context, mcause: usize, mtval: usize) {
-    let cpu_id = arch::current_cpu_id();
-    let irq = plic().claim_for(cpu_id, PlicPrivilege::Machine);
+    let hart_id = arch::current_hart_id();
+    let irq = plic().claim_for(hart_id, PlicPrivilege::Machine);
     if irq == 0 {
         // The PLIC reports "nothing pending" as line zero, and every real line
         // starts at one; completing zero would be a no-op at best.
@@ -217,7 +217,7 @@ pub(crate) fn handle_plic_irq(ctx: &Context, mcause: usize, mtval: usize) {
         // interrupt instead of letting it look like a device that went quiet.
         log::warn!("no handler for PLIC line {irq}");
     }
-    plic().complete_for(cpu_id, PlicPrivilege::Machine, irq);
+    plic().complete_for(hart_id, PlicPrivilege::Machine, irq);
 }
 
 static STAGING: SmpStagedInit = SmpStagedInit::new();
@@ -248,7 +248,7 @@ pub(crate) fn init() {
         // Priority before enable: a line acked at priority zero would never be
         // delivered, and the PLIC keeps the priority across a disable.
         plic().set_priority(line, 1);
-        plic().enable_for(arch::current_cpu_id(), PlicPrivilege::Machine, line);
+        plic().enable_for(arch::current_hart_id(), PlicPrivilege::Machine, line);
     });
     irq::request_irq(uart0_irq() as usize, "uart0", |_irq| {
         UART0_ISR.service_isr()

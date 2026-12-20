@@ -47,11 +47,11 @@ loader_test_relocation = {
 declare_args() {
   # Test-runner defaults for the standard `virt` machine. Number of vCPUs:
   # each one is a TCG thread, so the value must fit the host that runs the
-  # emulator as well as the kernel's `CONFIG_NUM_CORES` (the per-hart tables
-  # are sized by it, and a hart whose mhartid is at or past it parks in
-  # `bootstrap`). 4 vCPUs exercise multicore boot without oversubscribing a
-  # desktop: 32 TCG vCPUs starved the runner and the SMP boot path hung before
-  # printing anything.
+  # emulator. The kernel discovers enabled harts from the DTB at runtime
+  # (capacity: mhartid 0..31, matching the linker's 32 boot stacks), so this
+  # no longer has to match a compile-time CPU count. 4 vCPUs exercise
+  # multicore boot without oversubscribing a desktop: 32 TCG vCPUs starved the
+  # runner and the SMP boot path hung before printing anything.
   qemu_vcpus = 4
 
   # Guest RAM size passed as QEMU `-m`. The kernel discovers the resulting
