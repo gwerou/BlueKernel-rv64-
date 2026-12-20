@@ -116,6 +116,11 @@ impl Builder {
         }
     }
 
+    /// Builder preconfigured with the Kconfig main-thread priority.
+    pub fn main(entry: Entry) -> Self {
+        Self::new(entry).set_priority(config::MAIN_THREAD_PRIORITY)
+    }
+
     /// Convenience constructor for a user thread resuming at `pc` in user
     /// privilege with `sp` as the user stack pointer. Equivalent to
     /// [`Builder::new`]`(`[`Entry::User`]` { pc, sp })`. The owning process's

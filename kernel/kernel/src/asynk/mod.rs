@@ -17,7 +17,7 @@
 extern crate alloc;
 pub(crate) mod channel;
 use crate::{
-    config::MAX_THREAD_PRIORITY,
+    config::ASYNC_OUTPUT_THREAD_PRIORITY,
     scheduler,
     scheduler::WaitQueue,
     static_arc,
@@ -85,7 +85,7 @@ pub(crate) fn init() {
     let poller = thread::build_static_thread(
         unsafe { &mut POLLER },
         unsafe { &mut POLLER_STORAGE },
-        MAX_THREAD_PRIORITY,
+        ASYNC_OUTPUT_THREAD_PRIORITY,
         thread::IDLE,
         Entry::C(poll),
         ThreadKind::AsyncPoller,

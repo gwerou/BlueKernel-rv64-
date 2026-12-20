@@ -617,7 +617,10 @@ fn spawn_first_user<R: blueos_loader::ElfReader>(reader: R, argv0: &[u8]) {
     };
     // `.start()` enqueues the thread ready (GlobalQueueVisitor::add +
     // queue_ready_thread); the first schedule picks it up.
-    let node = thread::Builder::user(pc, sp).set_stack(kstack).start();
+    let node = thread::Builder::user(pc, sp)
+        .set_stack(kstack)
+        .set_priority(crate::config::MAIN_THREAD_PRIORITY)
+        .start();
     if !proc.add_thread(node) {
         log::warn!("init_user_app: user thread already linked to a process");
     }
@@ -648,7 +651,7 @@ fn init_apps() {
             let stack =
                 thread::Stack::from_size(blueos_kconfig::CONFIG_MAIN_THREAD_STACK_SIZE as usize)
                     .expect("Invalid main thread stack size");
-            let node = thread::Builder::new(thread::Entry::C(*app))
+            let node = thread::Builder::main(thread::Entry::C(*app))
                 .set_stack(stack)
                 .build();
             #[cfg(enable_process)]
