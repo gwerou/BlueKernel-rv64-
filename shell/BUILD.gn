@@ -145,11 +145,12 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     ]
   }
 
-  # The smallest ELF that draws, shipped as `/bin/fb-paint`: it `open`s
-  # `/dev/fb0`, reads its geometry with `FBIOGET_*`, maps the scanout with
-  # `MAP_SHARED`, paints colour bars and asks for the frame with
-  # `FBIOPAN_DISPLAY`. It is the user-mode proof of the display path, so it
-  # deliberately links nothing but the headers: no CRT, no `rsrt`, no FAT.
+  # Interactive framebuffer/input test console shipped as `/bin/fb-paint`: it
+  # `open`s `/dev/fb0`, reads live geometry with `FBIOGET_*`, maps the scanout
+  # with `MAP_SHARED`, draws the real-parameter dashboard/pages with a software
+  # cursor and flips frames through `FBIOPAN_DISPLAY`. `--smoke` renders all
+  # four pages once and exits for CI. It links only the headers, shared fbui
+  # primitives and libc definitions: no CRT, no `rsrt`, no FAT.
   #
   # Same fixed-window `ET_EXEC` layout as `shell_user`. It exits through
   # `ExitThread` like `ext-echo`, because the shell `fork`s it and a forked
@@ -159,6 +160,7 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     sources = [ "src/fb_paint.rs" ]
     deps = [
       "//kernel/header:blueos_header",
+      "//libs/fbui:fbui",
       "//libs/libc",
     ]
     configs += [ "//build/boards/${board}:app_config" ]
