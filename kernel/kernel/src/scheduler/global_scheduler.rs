@@ -24,11 +24,13 @@ use core::mem::MaybeUninit;
 
 static mut READY_TABLE: MaybeUninit<SpinLock<ReadyTable>> = MaybeUninit::zeroed();
 type ReadyQueue = ArcList<Thread, thread::OffsetOfSchedNode>;
-type ReadyTableBitFields = u32;
+const MAX_PRIORITIES: usize = 256;
+const READY_TABLE_WORDS: usize = MAX_PRIORITIES.div_ceil(64);
+type ReadyTableBitFields = [u64; READY_TABLE_WORDS];
 
 #[allow(clippy::assertions_on_constants)]
 pub(super) fn init() {
-    debug_assert!(ReadyTableBitFields::BITS >= ThreadPriority::BITS);
+    debug_assert!((MAX_THREAD_PRIORITY as usize) < MAX_PRIORITIES);
     unsafe { READY_TABLE.write(SpinLock::new(ReadyTable::new())) };
     let mut w = unsafe { READY_TABLE.assume_init_ref().irqsave_lock() };
     for i in 0..(MAX_THREAD_PRIORITY + 1) as usize {
@@ -45,26 +47,35 @@ struct ReadyTable {
 impl ReadyTable {
     pub fn new() -> Self {
         Self {
-            active_tables: 0,
+            active_tables: [0; READY_TABLE_WORDS],
             tables: [const { ReadyQueue::new() }; (MAX_THREAD_PRIORITY + 1) as usize],
         }
     }
 
     #[inline]
     fn clear_active_queue(&mut self, bit: u32) -> &mut Self {
-        self.active_tables &= !(1 << bit);
+        let word = bit as usize / 64;
+        let mask = 1u64 << (bit % 64);
+        self.active_tables[word] &= !mask;
         self
     }
 
     #[inline]
     fn set_active_queue(&mut self, bit: u32) -> &mut Self {
-        self.active_tables |= 1 << bit;
+        let word = bit as usize / 64;
+        let mask = 1u64 << (bit % 64);
+        self.active_tables[word] |= mask;
         self
     }
 
     #[inline]
     fn highest_active(&self) -> u32 {
-        self.active_tables.trailing_zeros()
+        for (index, word) in self.active_tables.iter().enumerate() {
+            if *word != 0 {
+                return (index * 64 + word.trailing_zeros() as usize) as u32;
+            }
+        }
+        u32::MAX
     }
 }
 
@@ -315,4 +326,26 @@ pub fn set_thread_priority(t: &ThreadNode, new_priority: ThreadPriority) -> Resu
     drop(thread_guard);
     drop(tbl);
     Err(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blueos_test_macro::test;
+
+    #[test]
+    fn ready_table_bitmap_covers_configured_priorities() {
+        let mut table = ReadyTable::new();
+        assert_eq!(table.highest_active(), u32::MAX);
+        let top = MAX_THREAD_PRIORITY;
+        table.set_active_queue(top);
+        assert_eq!(table.highest_active(), top);
+        let mid = top / 2;
+        table.set_active_queue(mid);
+        assert_eq!(table.highest_active(), mid);
+        table.clear_active_queue(mid);
+        assert_eq!(table.highest_active(), top);
+        table.clear_active_queue(top);
+        assert_eq!(table.highest_active(), u32::MAX);
+    }
 }

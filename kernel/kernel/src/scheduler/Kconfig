@@ -89,6 +89,18 @@ config DEFERRED_CLEANUP_STACK_SIZE
       mapping). That does not fit in the system-thread stack on optimised
       builds with a small configured stack, so it gets its own 32 KiB stack.
 
+config TASKLET_STACK_SIZE
+    default 512
+    int "Stack size of a tasklet execution context"
+
+config SOFT_TIMER_THREAD_PRIORITY
+    default 0
+    range 0 THREAD_PRIORITY_MAX
+    int "Priority of the soft timer worker thread"
+    depends on SOFT_TIMER
+    help
+      Priority 0 is the highest in BlueKernel's scheduler.
+
 config KERNEL_ASYNC
     default y
     bool "Enable async kernel"
