@@ -24,7 +24,9 @@
 use super::config::{
     NS16550_UART0_BASE, NS16550_UART0_IRQNUM, PHYS_DRAM_BASE, PHYS_DRAM_SIZE, PLIC_BASE,
 };
-use crate::boards::board_desc::{BoardDesc, IntcDesc, MemRange, TimerDesc, UartDesc, UartKind};
+use crate::boards::board_desc::{
+    BoardDesc, Bootargs, IntcDesc, MemRange, TimerDesc, UartDesc, UartKind,
+};
 
 /// CLINT base: per-hart timer and software-interrupt registers.
 pub const CLINT_BASE: usize = 0x0200_0000;
@@ -64,6 +66,7 @@ pub const BOARD: BoardDesc = BoardDesc {
     },
     harts: blueos_kconfig::CONFIG_NUM_CORES as usize,
     timebase_hz: TIMEBASE_HZ,
+    bootargs: Bootargs::EMPTY,
 };
 
 // A board with no schedulable hart cannot boot. Checked here rather than in a

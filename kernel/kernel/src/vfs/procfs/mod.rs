@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod cmdline;
 mod interrupts;
 mod memory_info;
 mod stat;
 mod task;
 
+use cmdline::KernelCmdline;
 use interrupts::Interrupts;
 use memory_info::MemoryInfo;
 use stat::SystemStat;
@@ -136,6 +138,7 @@ impl ProcFileSystem {
         }
         self.is_mounted.store(true, Ordering::Relaxed);
 
+        self.root.create_cmdline_file("cmdline")?;
         self.root.create_meminfo_file("meminfo")?;
         self.root.create_stat_file("stat")?;
         self.root.create_interrupts_file("interrupts")?;
@@ -252,6 +255,17 @@ impl ProcDir {
             as Arc<dyn InodeOps>;
         self.insert(name, inode.clone());
 
+        Ok(inode)
+    }
+
+    pub fn create_cmdline_file(&self, name: &str) -> Result<Arc<dyn InodeOps>, Error> {
+        if name.len() > NAME_MAX {
+            return Err(code::ENAMETOOLONG);
+        }
+        let ino = self.base.fs.upgrade().unwrap().alloc_inode_no();
+        let inode =
+            ProcFile::new(KernelCmdline {}, ino, self.base.fs.clone(), true) as Arc<dyn InodeOps>;
+        self.insert(name, inode.clone());
         Ok(inode)
     }
 

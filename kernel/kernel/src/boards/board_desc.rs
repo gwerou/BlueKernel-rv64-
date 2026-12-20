@@ -106,6 +106,48 @@ pub enum TimerDesc {
     None,
 }
 
+/// Capacity of the inline kernel command line copied from `/chosen/bootargs`.
+pub const BOOTARGS_MAX: usize = 256;
+
+/// Kernel command line carried by the device tree.
+///
+/// The storage is inline (plain data, no allocation) so a [`BoardDesc`] value
+/// stays `Copy` and can be consumed before the heap exists. Truncation keeps
+/// UTF-8 boundaries intact.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Bootargs {
+    bytes: [u8; BOOTARGS_MAX],
+    len: usize,
+}
+
+impl Bootargs {
+    pub const EMPTY: Self = Self {
+        bytes: [0; BOOTARGS_MAX],
+        len: 0,
+    };
+
+    pub fn new(bootargs: &str) -> Self {
+        let bytes = bootargs.as_bytes();
+        let mut len = bytes.len().min(BOOTARGS_MAX);
+        while len > 0 && !bootargs.is_char_boundary(len) {
+            len -= 1;
+        }
+        let mut buf = [0u8; BOOTARGS_MAX];
+        buf[..len].copy_from_slice(&bytes[..len]);
+        Self { bytes: buf, len }
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+
+impl core::fmt::Debug for Bootargs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Bootargs").field(&self.as_str()).finish()
+    }
+}
+
 /// Everything the kernel needs to know about memory and built-in devices.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BoardDesc {
@@ -117,10 +159,12 @@ pub struct BoardDesc {
     pub uart: Option<UartDesc>,
     pub intc: IntcDesc,
     pub timer: TimerDesc,
-    /// Harts the kernel may schedule on.
+    /// Enabled harts the kernel may schedule on.
     pub harts: usize,
     /// Frequency of the timer counter, in Hz.
     pub timebase_hz: u64,
+    /// Kernel command line handed over by firmware, if any.
+    pub bootargs: Bootargs,
 }
 
 impl BoardDesc {
@@ -132,5 +176,36 @@ impl BoardDesc {
     /// The DRAM range holding `addr`, if any.
     pub fn dram_range_of(&self, addr: usize) -> Option<MemRange> {
         self.dram.iter().copied().find(|r| r.contains(addr))
+    }
+
+    /// The kernel command line as a string, empty when firmware gave none.
+    pub fn bootargs(&self) -> &str {
+        self.bootargs.as_str()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::String;
+    use blueos_test_macro::test;
+
+    #[test]
+    fn bootargs_preserve_short_command_lines() {
+        let args = Bootargs::new("console=ttyS0 root=/dev/vda rw");
+        assert_eq!(args.as_str(), "console=ttyS0 root=/dev/vda rw");
+        assert_eq!(Bootargs::EMPTY.as_str(), "");
+    }
+
+    #[test]
+    fn bootargs_truncate_on_utf8_boundary() {
+        let mut text = String::new();
+        for _ in 0..(BOOTARGS_MAX / 3 + 2) {
+            text.push('中');
+        }
+        let args = Bootargs::new(&text);
+        assert_eq!(args.as_str().len(), (BOOTARGS_MAX / 3) * 3);
+        assert!(text.starts_with(args.as_str()));
+        assert!(core::str::from_utf8(args.as_str().as_bytes()).is_ok());
     }
 }
