@@ -86,6 +86,7 @@ _shared_deps = [
   "//kernel/kconfig:blueos_kconfig",
   "//kernel/kconfig:generate_rustflags_file",
   "//kernel/loader:blueos_loader",
+  "//libs/fbui:fbui",
   "//libs/libc",
 ]
 
