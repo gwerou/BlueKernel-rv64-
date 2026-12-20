@@ -1226,7 +1226,9 @@ fn do_clock_nanosleep(
         req.as_ptr(),
         rem_ptr,
     );
-    if ret == 0 && rmtp != 0 {
+    // POSIX also requires the remaining time on EINTR, where the signal
+    // handler normally observes the request before restarting it.
+    if (ret == 0 || ret == -(libc::EINTR as c_long)) && rmtp != 0 {
         let value = unsafe { rem.assume_init() };
         let bytes = unsafe {
             core::slice::from_raw_parts(

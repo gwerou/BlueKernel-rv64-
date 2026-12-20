@@ -18,7 +18,11 @@
 // periodic timers, accumulating overruns.
 
 use crate::{
-    process::{self, current_process, Pid, ProcessManager},
+    error::code,
+    process::{
+        self, current_process, Pid, Process, ProcessManager, SignalState, SIG_IGN_HANDLER,
+        USER_SIG_IGN,
+    },
     scheduler,
     sync::{atomic_wait, atomic_wake},
     thread::{self, Builder, Entry, Thread},
@@ -30,7 +34,9 @@ use core::{
     sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
     time::Duration,
 };
-use libc::{c_int, c_long, clockid_t, itimerspec, sigevent, time_t, timer_t, timespec, EINVAL};
+use libc::{
+    c_int, c_long, clockid_t, itimerspec, sigevent, time_t, timer_t, timespec, EINTR, EINVAL,
+};
 
 const SIGEV_SIGNAL: c_int = 0;
 const SIGEV_NONE: c_int = 1;
@@ -229,16 +235,6 @@ fn validate_clock_for_sleep(clock_id: clockid_t) -> bool {
     matches!(clock_id, CLOCK_MONOTONIC | CLOCK_REALTIME)
 }
 
-fn remaining_ns_for_absolute(clock_id: clockid_t, target: &timespec) -> Result<i64, c_long> {
-    let target_ns = timespec_to_ns(target)?;
-    let now_ns = match clock_id {
-        CLOCK_REALTIME => realtime_time_ns(),
-        CLOCK_MONOTONIC => monotonic_time_ns(),
-        _ => return Err(-EINVAL as c_long),
-    };
-    Ok(target_ns.saturating_sub(now_ns))
-}
-
 fn remaining_ns_for_relative(target: &timespec) -> Result<i64, c_long> {
     let ns = timespec_to_ns(target)?;
     if ns < 0 {
@@ -254,6 +250,67 @@ fn clear_remaining_time(rmtp: *mut timespec) {
     unsafe {
         (*rmtp).tv_sec = 0;
         (*rmtp).tv_nsec = 0;
+    }
+}
+
+fn write_remaining_time(rmtp: *mut timespec, remaining_ns: i64) {
+    if rmtp.is_null() {
+        return;
+    }
+    let remaining = ns_to_timespec(remaining_ns.max(0));
+    unsafe {
+        *rmtp = remaining;
+    }
+}
+
+/// A pending, unblocked signal with a real action interrupts interruptible
+/// sleeps. `SIG_IGN` is discarded by the kernel and must not wake a sleeper.
+fn has_deliverable_signal_state(sig: &SignalState) -> bool {
+    let pending = sig.sigpending & !sig.sigmask;
+    if pending == 0 {
+        return false;
+    }
+    for signo in 1..=63 {
+        if pending & process::signal_bit(signo) == 0 {
+            continue;
+        }
+        let handler = sig.sigaction[signo as usize].sa_handler;
+        if handler != SIG_IGN_HANDLER && handler != USER_SIG_IGN {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_deliverable_signal(proc: &Process) -> bool {
+    let sig = proc.signal().irqsave_lock();
+    has_deliverable_signal_state(&sig)
+}
+
+enum SleepTarget {
+    /// A relative request, pinned to a monotonic deadline at entry.
+    RelativeDeadline(i64),
+    /// An absolute request on `clock_id`; re-evaluated against that clock so a
+    /// CLOCK_REALTIME set jump is reflected in the remaining time.
+    Absolute { clock_id: clockid_t, target_ns: i64 },
+}
+
+impl SleepTarget {
+    fn remaining_ns(&self) -> i64 {
+        match *self {
+            Self::RelativeDeadline(deadline) => deadline.saturating_sub(monotonic_time_ns()),
+            Self::Absolute {
+                clock_id,
+                target_ns,
+            } => {
+                let now_ns = match clock_id {
+                    CLOCK_REALTIME => realtime_time_ns(),
+                    CLOCK_MONOTONIC => monotonic_time_ns(),
+                    _ => monotonic_time_ns(),
+                };
+                target_ns.saturating_sub(now_ns)
+            }
+        }
     }
 }
 
@@ -274,25 +331,61 @@ pub(crate) fn clock_nanosleep(
         return -EINVAL as c_long;
     }
     let request = unsafe { &*rqtp };
-    let remaining_ns = if (flags & TIMER_ABSTIME) != 0 {
-        remaining_ns_for_absolute(clock_id, request)
+    let target = if (flags & TIMER_ABSTIME) != 0 {
+        match timespec_to_ns(request) {
+            Ok(target_ns) => SleepTarget::Absolute {
+                clock_id,
+                target_ns,
+            },
+            Err(errno) => return errno,
+        }
     } else {
-        remaining_ns_for_relative(request)
-    };
-    let remaining_ns = match remaining_ns {
-        Ok(ns) => ns,
-        Err(errno) => {
-            return errno;
+        match remaining_ns_for_relative(request) {
+            Ok(ns) => SleepTarget::RelativeDeadline(monotonic_time_ns().saturating_add(ns)),
+            Err(errno) => return errno,
         }
     };
-    if remaining_ns <= 0 {
+    if target.remaining_ns() <= 0 {
         clear_remaining_time(rmtp);
         return 0;
     }
-    let ticks = ticks_from_ns(remaining_ns);
-    sleep_for_ticks(ticks);
-    clear_remaining_time(rmtp);
-    0
+    let proc = current_process();
+    loop {
+        let remaining_ns = target.remaining_ns();
+        if remaining_ns <= 0 {
+            clear_remaining_time(rmtp);
+            return 0;
+        }
+        let ticks = ticks_from_ns(remaining_ns).max(1);
+        let interrupted = if let Some(proc) = proc.as_ref() {
+            let waker = proc.signal_waker();
+            let observed = waker.load(Ordering::Acquire);
+            if has_deliverable_signal(proc) {
+                true
+            } else {
+                match atomic_wait(waker, observed, time::Tick(ticks)) {
+                    Err(code::ETIMEDOUT) => false,
+                    Ok(()) => has_deliverable_signal(proc),
+                    // The generation changed between the snapshot and the
+                    // wait (or another waiter was woken); re-check the signal
+                    // set and deadline without treating that as a timeout.
+                    Err(_) => false,
+                }
+            }
+        } else {
+            sleep_for_ticks(ticks);
+            false
+        };
+        if interrupted {
+            let remaining_ns = target.remaining_ns();
+            if remaining_ns <= 0 {
+                clear_remaining_time(rmtp);
+                return 0;
+            }
+            write_remaining_time(rmtp, remaining_ns);
+            return -EINTR as c_long;
+        }
+    }
 }
 
 #[derive(Copy, Clone, Default)]
@@ -591,5 +684,24 @@ mod tests {
         assert_eq!(remaining_until_next_expiry(1_000, 200, 1_200), 200);
         assert_eq!(remaining_until_next_expiry(1_000, 0, 1_050), 0);
         assert_eq!(remaining_until_next_expiry(1_000, 200, 1_350), 50);
+    }
+
+    #[test]
+    fn deliverable_signal_honors_mask_and_ignore() {
+        let mut sig = SignalState::new();
+        sig.sigpending = process::signal_bit(libc::SIGALRM);
+        assert!(has_deliverable_signal_state(&sig));
+
+        sig.sigmask = process::signal_bit(libc::SIGALRM);
+        assert!(!has_deliverable_signal_state(&sig));
+
+        sig.sigmask = 0;
+        sig.sigaction[libc::SIGALRM as usize].sa_handler = SIG_IGN_HANDLER;
+        assert!(!has_deliverable_signal_state(&sig));
+
+        sig.sigaction[libc::SIGALRM as usize].sa_handler = 0x1000;
+        assert!(has_deliverable_signal_state(&sig));
+        sig.sigaction[libc::SIGALRM as usize].sa_handler = USER_SIG_IGN;
+        assert!(!has_deliverable_signal_state(&sig));
     }
 }
