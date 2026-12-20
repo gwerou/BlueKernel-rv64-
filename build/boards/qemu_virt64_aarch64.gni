@@ -15,6 +15,10 @@
 board_default_toolchain = "blueos_aarch64"
 default_linker_script = "${root_gen_dir}/link.pre.ld"
 
+# The aarch64 virt profile embeds `exec_app` and stages the populated FAT image,
+# matching the `exec_app` capability in `riscv64.gni`.
+board_features = [ "exec_app" ]
+
 # User ELF image load region for `exec_app` (W7 first user process). ET_EXEC, so
 # the link-time VA is the runtime PC. Lives in low-VA user space (TTBR0), which
 # is disjoint from the high-VA kernel (TTBR1), so it never collides with the
