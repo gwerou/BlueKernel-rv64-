@@ -26,6 +26,25 @@ use crate::types::ThreadPriority;
 /// is one less than the configured level count.
 pub const MAX_THREAD_PRIORITY: ThreadPriority =
     (blueos_kconfig::CONFIG_THREAD_PRIORITY_MAX as ThreadPriority) - 1;
+
+/// Map Kconfig's 1-based priority level onto the scheduler's 0-based index.
+/// Kconfig accepts values up to `THREAD_PRIORITY_MAX`, while the highest valid
+/// scheduler slot is one less, so clamp old/boundary defconfigs safely.
+const fn priority_index(configured: u32) -> ThreadPriority {
+    if configured > MAX_THREAD_PRIORITY {
+        MAX_THREAD_PRIORITY
+    } else {
+        configured
+    }
+}
+
+/// Default priority for the main application/user thread.
+pub const MAIN_THREAD_PRIORITY: ThreadPriority =
+    priority_index(blueos_kconfig::CONFIG_MAIN_THREAD_PRIORITY as u32);
+/// Priority for the async kernel output/poller thread.
+pub const ASYNC_OUTPUT_THREAD_PRIORITY: ThreadPriority =
+    priority_index(blueos_kconfig::CONFIG_ASYNC_OUTPUT_THREAD_PRIORITY as u32);
+
 pub const TASKLET_PRIORITY: ThreadPriority = MAX_THREAD_PRIORITY - 1;
 pub const TASKLET_STACK_SIZE: usize = blueos_kconfig::CONFIG_TASKLET_STACK_SIZE as usize;
 
@@ -49,3 +68,17 @@ pub const DEFERRED_CLEANUP_STACK_SIZE: usize =
 
 pub const SOFT_TIMER_THREAD_PRIORITY: ThreadPriority =
     blueos_kconfig::CONFIG_SOFT_TIMER_THREAD_PRIORITY as ThreadPriority;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blueos_test_macro::test;
+
+    #[test]
+    fn priority_kconfig_values_stay_in_scheduler_range() {
+        assert!(MAIN_THREAD_PRIORITY <= MAX_THREAD_PRIORITY);
+        assert!(ASYNC_OUTPUT_THREAD_PRIORITY <= MAX_THREAD_PRIORITY);
+        assert!(SOFT_TIMER_THREAD_PRIORITY <= MAX_THREAD_PRIORITY);
+        assert!(TASKLET_PRIORITY <= MAX_THREAD_PRIORITY);
+    }
+}
