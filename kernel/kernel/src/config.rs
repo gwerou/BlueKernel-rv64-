@@ -76,9 +76,14 @@ mod tests {
 
     #[test]
     fn priority_kconfig_values_stay_in_scheduler_range() {
-        assert!(MAIN_THREAD_PRIORITY <= MAX_THREAD_PRIORITY);
-        assert!(ASYNC_OUTPUT_THREAD_PRIORITY <= MAX_THREAD_PRIORITY);
-        assert!(SOFT_TIMER_THREAD_PRIORITY <= MAX_THREAD_PRIORITY);
-        assert!(TASKLET_PRIORITY <= MAX_THREAD_PRIORITY);
+        let priorities = [
+            MAIN_THREAD_PRIORITY,
+            ASYNC_OUTPUT_THREAD_PRIORITY,
+            SOFT_TIMER_THREAD_PRIORITY,
+            TASKLET_PRIORITY,
+        ];
+        for priority in priorities {
+            assert!(priority <= MAX_THREAD_PRIORITY);
+        }
     }
 }
