@@ -59,6 +59,72 @@ impl MemRange {
     }
 }
 
+/// Maximum number of harts the boot path can keep a per-hart mapping for.
+///
+/// This is a storage capacity, not a configured CPU count. On RV64 the active
+/// harts and their `mhartid` values come from the boot DTB at runtime; the
+/// capacity matches the 32 boot-stack slots reserved by the RV64 linker
+/// script (`.stack` = 512 KiB, 16 KiB per hart).
+pub const MAX_HARTS: usize = 32;
+
+/// Mapping from physical hart ids (`mhartid`) to logical CPU indexes.
+///
+/// Per-CPU scheduler and IRQ tables are indexed by the dense logical index,
+/// while timers, PLIC contexts and IPI registers need the physical hart id.
+/// Keeping both sides in one small inline table decouples the kernel from
+/// assuming that every hart id is an enabled, contiguous `0..N` range.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HartIds {
+    ids: [usize; MAX_HARTS],
+    len: usize,
+}
+
+impl HartIds {
+    pub const EMPTY: Self = Self {
+        ids: [0; MAX_HARTS],
+        len: 0,
+    };
+
+    /// Identity mapping for firmware paths without a usable device tree.
+    pub const fn identity(count: usize) -> Self {
+        let mut ids = [0; MAX_HARTS];
+        let len = if count < MAX_HARTS { count } else { MAX_HARTS };
+        let mut i = 0;
+        while i < len {
+            ids[i] = i;
+            i += 1;
+        }
+        Self { ids, len }
+    }
+
+    /// Append a physical hart id, ignoring duplicates, out-of-capacity ids
+    /// still fit the array; callers check `len()` and `index_of`.
+    pub fn push(&mut self, hart_id: usize) -> bool {
+        if self.len >= MAX_HARTS || self.index_of(hart_id).is_some() {
+            return false;
+        }
+        self.ids[self.len] = hart_id;
+        self.len += 1;
+        true
+    }
+
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn get(&self, cpu_index: usize) -> Option<usize> {
+        (cpu_index < self.len).then_some(self.ids[cpu_index])
+    }
+
+    pub fn index_of(&self, hart_id: usize) -> Option<usize> {
+        self.ids[..self.len].iter().position(|&id| id == hart_id)
+    }
+}
+
 /// Which UART driver family a console window needs.
 ///
 /// Both are the same register file; the variant exists because the stride
@@ -161,6 +227,8 @@ pub struct BoardDesc {
     pub timer: TimerDesc,
     /// Enabled harts the kernel may schedule on.
     pub harts: usize,
+    /// Physical hart id for each logical CPU index, in boot order.
+    pub hart_ids: HartIds,
     /// Frequency of the timer counter, in Hz.
     pub timebase_hz: u64,
     /// Kernel command line handed over by firmware, if any.
@@ -181,6 +249,16 @@ impl BoardDesc {
     /// The kernel command line as a string, empty when firmware gave none.
     pub fn bootargs(&self) -> &str {
         self.bootargs.as_str()
+    }
+
+    /// Logical CPU index for a physical hart id.
+    pub fn hart_index(&self, hart_id: usize) -> Option<usize> {
+        self.hart_ids.index_of(hart_id)
+    }
+
+    /// Physical hart id for a logical CPU index.
+    pub fn hart_id_of(&self, cpu_index: usize) -> Option<usize> {
+        self.hart_ids.get(cpu_index)
     }
 }
 
@@ -207,5 +285,25 @@ mod tests {
         assert_eq!(args.as_str().len(), (BOOTARGS_MAX / 3) * 3);
         assert!(text.starts_with(args.as_str()));
         assert!(core::str::from_utf8(args.as_str().as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn hart_ids_support_identity_and_sparse_mappings() {
+        let identity = HartIds::identity(4);
+        assert_eq!(identity.len(), 4);
+        assert_eq!(identity.index_of(2), Some(2));
+        assert_eq!(identity.get(3), Some(3));
+        assert_eq!(identity.index_of(4), None);
+
+        let mut sparse = HartIds::EMPTY;
+        assert!(sparse.push(5));
+        assert!(sparse.push(1));
+        assert!(!sparse.push(5), "duplicate hart ids must be ignored");
+        assert_eq!(sparse.len(), 2);
+        assert_eq!(sparse.index_of(5), Some(0));
+        assert_eq!(sparse.get(1), Some(1));
+
+        let mut full = HartIds::identity(MAX_HARTS);
+        assert!(!full.push(MAX_HARTS));
     }
 }

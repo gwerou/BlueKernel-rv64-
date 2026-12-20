@@ -25,7 +25,7 @@ use super::config::{
     NS16550_UART0_BASE, NS16550_UART0_IRQNUM, PHYS_DRAM_BASE, PHYS_DRAM_SIZE, PLIC_BASE,
 };
 use crate::boards::board_desc::{
-    BoardDesc, Bootargs, IntcDesc, MemRange, TimerDesc, UartDesc, UartKind,
+    BoardDesc, Bootargs, HartIds, IntcDesc, MemRange, TimerDesc, UartDesc, UartKind,
 };
 
 /// CLINT base: per-hart timer and software-interrupt registers.
@@ -65,6 +65,7 @@ pub const BOARD: BoardDesc = BoardDesc {
         msip: Some(CLINT_BASE),
     },
     harts: blueos_kconfig::CONFIG_NUM_CORES as usize,
+    hart_ids: HartIds::identity(blueos_kconfig::CONFIG_NUM_CORES as usize),
     timebase_hz: TIMEBASE_HZ,
     bootargs: Bootargs::EMPTY,
 };
@@ -73,6 +74,7 @@ pub const BOARD: BoardDesc = BoardDesc {
 // test because the values are compile-time constants: `assert!` on them would
 // be a constant assertion, and the failure belongs at build time anyway.
 const _: () = assert!(BOARD.harts > 0);
+const _: () = assert!(BOARD.hart_ids.len() == BOARD.harts);
 
 #[cfg(test)]
 mod tests {
@@ -186,6 +188,17 @@ mod device_tree_tests {
         );
         assert!(parsed.timebase_hz > 0, "DTB must report a timer frequency");
         assert!(parsed.harts > 0, "DTB must describe at least one hart");
+        assert_eq!(
+            parsed.harts,
+            parsed.hart_ids.len(),
+            "parsed enabled harts and their id table must agree"
+        );
+        for cpu in 0..parsed.harts {
+            let hart = parsed
+                .hart_id_of(cpu)
+                .expect("every enabled hart needs a physical id");
+            assert_eq!(parsed.hart_index(hart), Some(cpu));
+        }
         assert!(
             parsed.uart.is_some(),
             "DTB must describe a console for the kernel log"

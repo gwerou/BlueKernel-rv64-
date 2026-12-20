@@ -14,6 +14,7 @@
 
 use super::ProcFileOps;
 use crate::{
+    arch,
     error::Error,
     irq::irq_trace::{IrqTraceInfo, IRQ_COUNTERS, PER_CPU_TRACE_INFO},
     scheduler, thread, time,
@@ -26,7 +27,8 @@ use core::{
 
 pub(crate) struct SystemStat;
 
-const NUM_CORES: usize = blueos_kconfig::CONFIG_NUM_CORES as usize;
+/// Sentinel `cpu_id` used to print the aggregate `cpu` line.
+const TOTAL_CPU_ID: usize = usize::MAX;
 
 impl ProcFileOps for SystemStat {
     fn get_content(&self) -> Result<Vec<u8>, Error> {
@@ -59,7 +61,7 @@ struct CpuStat {
 
 impl fmt::Display for CpuStat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.cpu_id == NUM_CORES {
+        if self.cpu_id == TOTAL_CPU_ID {
             write!(
                 f,
                 "cpu {} {} {} {} {} {} {} {} {} {}\r\n",
@@ -100,12 +102,13 @@ fn running_idle_cycles(accumulated: u64, now: u64, start: u64) -> u64 {
 }
 
 fn format_cpu_time() -> String {
-    let mut result = String::with_capacity(100 * (NUM_CORES + 1)); // total + every cpu core
+    let cpu_count = arch::cpu_count();
+    let mut result = String::with_capacity(100 * (cpu_count + 1)); // total + every cpu core
     let mut total_system_time: u64 = 0;
     let mut total_idle_time: u64 = 0;
     let mut total_irq_time: u64 = 0;
 
-    let mut cpu_stats = [CpuStat::default(); NUM_CORES + 1];
+    let mut cpu_stats = [CpuStat::default(); arch::MAX_CORES + 1];
     loop {
         let pg = thread::Thread::try_preempt_me();
         if !pg.preemptable() {
@@ -113,7 +116,7 @@ fn format_cpu_time() -> String {
         }
 
         let total_cycle: u64 = time::current_clock_cycles();
-        for cpu_id in 0..NUM_CORES {
+        for cpu_id in 0..cpu_count {
             let idle_thread = scheduler::get_idle_thread(cpu_id);
             #[cfg(thread_stats)]
             let idle_cycle = if idle_thread.state() == thread::RUNNING {
@@ -141,7 +144,7 @@ fn format_cpu_time() -> String {
             cpu_stats[cpu_id + 1].idle = idle_time as u64;
             cpu_stats[cpu_id + 1].irq = irq_time as u64;
         }
-        cpu_stats[0].cpu_id = NUM_CORES; // total
+        cpu_stats[0].cpu_id = TOTAL_CPU_ID; // total
         cpu_stats[0].system = total_system_time;
         cpu_stats[0].idle = total_idle_time;
         cpu_stats[0].irq = total_irq_time;
@@ -149,7 +152,7 @@ fn format_cpu_time() -> String {
         break;
     }
 
-    for cpu_stat in &cpu_stats {
+    for cpu_stat in &cpu_stats[..cpu_count + 1] {
         write!(result, "{}", cpu_stat).unwrap();
     }
     result

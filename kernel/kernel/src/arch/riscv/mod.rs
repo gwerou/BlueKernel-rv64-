@@ -59,7 +59,83 @@ use core::{
 pub use trap::*;
 
 pub(crate) const NR_SWITCH: usize = !0;
-const NUM_CORES: usize = blueos_kconfig::CONFIG_NUM_CORES as usize;
+
+/// Storage capacity for per-CPU tables, not the number of configured CPUs.
+///
+/// RV64 derives the active hart count and physical-to-logical map from the
+/// boot DTB at runtime. The capacity matches the 32 boot-stack slots in the
+/// RV64 linker script (512 KiB / 16 KiB per hart). RV32 has no DTB boot
+/// protocol, so its compile-time core count remains the capacity.
+pub(crate) const MAX_CORES: usize = if cfg!(target_arch = "riscv64") {
+    crate::boards::board_desc::MAX_HARTS
+} else {
+    blueos_kconfig::CONFIG_NUM_CORES as usize
+};
+
+const INITIAL_CPU_COUNT: usize = {
+    let configured = blueos_kconfig::CONFIG_NUM_CORES as usize;
+    if configured > MAX_CORES {
+        MAX_CORES
+    } else {
+        configured
+    }
+};
+
+// `.data` on RV64: `parse_boot_dtb` records the DTB hart count before
+// `init_bss` clears `.bss`. Keeping the initializer non-zero also preserves the
+// compile-time fallback when no DTB is supplied.
+#[unsafe(link_section = ".data")]
+static CPU_COUNT: AtomicUsize = AtomicUsize::new(INITIAL_CPU_COUNT);
+
+const UNMAPPED_CPU: usize = usize::MAX;
+// Both directions of the hart-id map are populated by `bootstrap` before any
+// shared kernel state is touched, so they live in `.data` for the same reason
+// as `CPU_COUNT` above.
+#[unsafe(link_section = ".data")]
+static HART_TO_CPU: [AtomicUsize; MAX_CORES] =
+    [const { AtomicUsize::new(UNMAPPED_CPU) }; MAX_CORES];
+#[unsafe(link_section = ".data")]
+static CPU_TO_HART: [AtomicUsize; MAX_CORES] =
+    [const { AtomicUsize::new(UNMAPPED_CPU) }; MAX_CORES];
+
+/// Number of CPUs that have a usable logical slot on this boot.
+pub(crate) fn cpu_count() -> usize {
+    #[cfg(target_arch = "riscv64")]
+    {
+        CPU_COUNT.load(Ordering::Acquire).min(MAX_CORES)
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        INITIAL_CPU_COUNT
+    }
+}
+
+/// Publish the active CPU count discovered from the DTB (RV64) or leave the
+/// compile-time fallback untouched on architectures with static CPU topology.
+pub(crate) fn set_cpu_count(count: usize) {
+    #[cfg(target_arch = "riscv64")]
+    CPU_COUNT.store(count.min(MAX_CORES), Ordering::Release);
+    #[cfg(not(target_arch = "riscv64"))]
+    let _ = count;
+}
+
+/// Install the physical hart id ↔ logical CPU index pair for one hart.
+/// Called once per running hart in `bootstrap`, before the scheduler exists.
+pub(crate) fn record_hart_mapping(cpu_index: usize, hart_id: usize) {
+    if cpu_index < MAX_CORES && hart_id < MAX_CORES {
+        HART_TO_CPU[hart_id].store(cpu_index, Ordering::Relaxed);
+        CPU_TO_HART[cpu_index].store(hart_id, Ordering::Relaxed);
+    }
+}
+
+/// Physical `mhartid` of the current hart, needed by hardware targets whose
+/// context/register index is the hart id rather than the logical CPU index.
+#[inline]
+pub(crate) extern "C" fn current_hart_id() -> usize {
+    let id: usize;
+    unsafe { core::arch::asm!("csrr {}, mhartid", out(reg) id, options(nostack)) };
+    id
+}
 // See https://five-embeddev.com/riscv-priv-isa-manual/Priv-v1.12/machine.html#machine-status-registers-mstatus-and-mstatush
 pub(crate) const MSTATUS_MIE: usize = 1 << 3;
 pub(crate) const MSTATUS_MPIE: usize = 1 << 7;
@@ -81,8 +157,8 @@ pub(crate) const MIE_SEIE: usize = 1 << 9;
 pub(crate) const MIE_MEIE: usize = 1 << 11;
 
 // FIXME: We don't need atomic here.
-static mut PENDING_SWITCH_CONTEXT: [Cell<bool>; NUM_CORES] =
-    [const { Cell::new(false) }; NUM_CORES];
+static mut PENDING_SWITCH_CONTEXT: [Cell<bool>; MAX_CORES] =
+    [const { Cell::new(false) }; MAX_CORES];
 
 #[inline]
 pub(crate) extern "C" fn pend_switch_context() {
@@ -825,14 +901,36 @@ pub(crate) extern "C" fn start_schedule(cont: extern "C" fn() -> !) {
     }
 }
 
+/// Dense logical CPU index used to index per-CPU scheduler/IRQ tables.
+///
+/// On RV64 this translates `mhartid` through the map installed by `bootstrap`
+/// (so sparse or reordered device-tree hart ids still land in `0..cpu_count()`).
+/// Before the map exists, or on RV32, the raw hart id is returned unchanged.
 #[inline(always)]
 pub(crate) extern "C" fn current_cpu_id() -> usize {
-    let id: usize;
-    unsafe {
-        core::arch::asm!("csrr {}, mhartid", out(reg) id,
-                              options(nostack))
-    };
-    id
+    let hart = current_hart_id();
+    #[cfg(target_arch = "riscv64")]
+    if hart < MAX_CORES {
+        let cpu = HART_TO_CPU[hart].load(Ordering::Relaxed);
+        if cpu != UNMAPPED_CPU {
+            return cpu;
+        }
+    }
+    hart
+}
+
+/// Physical hart id for a logical CPU index, used when addressing hardware
+/// (CLINT `mtimecmp`, PLIC contexts, MSIP IPI registers).
+#[inline]
+pub(crate) fn hart_id_for_cpu(cpu_index: usize) -> usize {
+    #[cfg(target_arch = "riscv64")]
+    if cpu_index < MAX_CORES {
+        let hart = CPU_TO_HART[cpu_index].load(Ordering::Relaxed);
+        if hart != UNMAPPED_CPU {
+            return hart;
+        }
+    }
+    cpu_index
 }
 
 /// Cross-arch `arch::switch_user_address_space` stub for 32-bit RISC-V. Those
@@ -864,6 +962,6 @@ pub(crate) extern "C" fn switch_stack(
     }
 }
 
-pub(crate) extern "C" fn send_ipi(hart: usize) {
-    boards::send_ipi(hart);
+pub(crate) extern "C" fn send_ipi(cpu: usize) {
+    boards::send_ipi(hart_id_for_cpu(cpu));
 }

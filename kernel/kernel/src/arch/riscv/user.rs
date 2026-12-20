@@ -182,17 +182,34 @@ pub(crate) fn boot_dtb_addr() -> *const u8 {
 /// reaches `call bootstrap` having touched only gp/sp/t0/t1, so a0/a1 are
 /// exactly what firmware left. Each hart stores the same value atomically.
 pub(crate) extern "C" fn bootstrap(hart_id: usize, dtb: usize) {
-    // Every per-hart table in the kernel is `[T; CONFIG_NUM_CORES]` indexed by
-    // mhartid. A machine (or a QEMU `-smp`) offering more harts than that
-    // would index past the end on its first trap, so the extras park here
-    // before touching any shared state.
-    if hart_id >= blueos_kconfig::CONFIG_NUM_CORES as usize {
-        loop {
+    // Translate the physical `mhartid` into a dense logical CPU index using
+    // the enabled hart list in the boot DTB. Per-CPU kernel tables are sized
+    // by capacity (`MAX_CORES`, not the compile-time `CONFIG_NUM_CORES`), while
+    // hardware registers (CLINT/PLIC/MSIP) keep using `current_hart_id()`.
+    //
+    // Harts that the DTB disables, or that do not fit the supported capacity,
+    // park before touching any shared state. With no usable DTB, retain the
+    // historical identity mapping bounded by `CONFIG_NUM_CORES`.
+    let max_cores = super::MAX_CORES;
+    let cpu_index = match crate::boards::fdt_source::hart_lookup_from_dtb(dtb as *const u8, hart_id)
+    {
+        crate::boards::fdt_source::HartLookup::Index(index)
+            if index < max_cores && hart_id < max_cores =>
+        {
+            index
+        }
+        crate::boards::fdt_source::HartLookup::NoTree
+            if hart_id < blueos_kconfig::CONFIG_NUM_CORES as usize && hart_id < max_cores =>
+        {
+            hart_id
+        }
+        _ => loop {
             // SAFETY: `wfi` only waits for an interrupt; this hart has no work
             // and no state to protect.
             unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
-        }
-    }
+        },
+    };
+    super::record_hart_mapping(cpu_index, hart_id);
     BOOT_DTB_ADDR.store(dtb, Ordering::Relaxed);
 
     // PMP must be programmed on every hart before U-mode can touch anything:

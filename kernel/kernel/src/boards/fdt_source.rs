@@ -24,7 +24,7 @@
 //! parse could read memory that has already been handed out.
 
 use crate::boards::board_desc::{
-    BoardDesc, Bootargs, IntcDesc, MemRange, TimerDesc, UartDesc, UartKind,
+    BoardDesc, Bootargs, HartIds, IntcDesc, MemRange, TimerDesc, UartDesc, UartKind,
 };
 use flat_device_tree::{
     node::FdtNode,
@@ -64,6 +64,45 @@ static BOARD_FROM_DT: Once<BoardDesc> = Once::new();
 /// The description parsed at boot, if a device tree was supplied.
 pub fn get() -> Option<&'static BoardDesc> {
     BOARD_FROM_DT.get()
+}
+
+/// Result of mapping a physical `mhartid` to a logical CPU index using a DTB.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HartLookup {
+    /// The hart is enabled in the DTB and maps to this dense CPU index.
+    Index(usize),
+    /// A usable CPU list was parsed, but this hart is disabled or beyond the
+    /// supported hart capacity, so it must park.
+    NotEnabled,
+    /// No usable DTB/hart table was available; callers fall back to the
+    /// compile-time identity mapping.
+    NoTree,
+}
+
+/// Resolve one hart id directly from the boot DTB, before [`init`] has run.
+///
+/// `bootstrap` calls this on every hart before any shared state or the cached
+/// `BoardDesc` exists. It uses the same enabled-CPU filtering and order as
+/// [`desc_from_fdt`], so the logical indexes agree with the cached table.
+///
+/// # Safety
+/// `dtb` must be null or point at a valid flattened device tree readable for
+/// the duration of the call.
+pub fn hart_lookup_from_dtb(dtb: *const u8, hart_id: usize) -> HartLookup {
+    if dtb.is_null() {
+        return HartLookup::NoTree;
+    }
+    // SAFETY: caller passed a bootloader-provided DTB pointer.
+    let Ok(fdt) = (unsafe { Fdt::from_ptr(dtb) }) else {
+        return HartLookup::NoTree;
+    };
+    let Some((ids, _)) = collect_harts(&fdt) else {
+        return HartLookup::NoTree;
+    };
+    match ids.index_of(hart_id) {
+        Some(index) => HartLookup::Index(index),
+        None => HartLookup::NotEnabled,
+    }
 }
 
 /// Parse `fdt` and remember the result for later consumers.
@@ -132,16 +171,8 @@ pub fn desc_from_fdt(fdt: &Fdt<'_>) -> Option<BoardDesc> {
     let intc = intc_of(fdt, &mut mmio, &mut mmio_len);
     let uart = uart_of(fdt, &mut mmio, &mut mmio_len);
 
-    let mut cpus = fdt.cpus();
-    let first = cpus.next()?;
-    let timebase_hz = first.timebase_frequency().ok()? as u64;
-    let mut harts = usize::from(cpu_enabled(first));
-    for cpu in cpus {
-        harts += usize::from(cpu_enabled(cpu));
-    }
-    if harts == 0 {
-        return None;
-    }
+    let (hart_ids, timebase_hz) = collect_harts(fdt)?;
+    let harts = hart_ids.len();
     let bootargs = fdt
         .chosen()
         .ok()
@@ -168,9 +199,43 @@ pub fn desc_from_fdt(fdt: &Fdt<'_>) -> Option<BoardDesc> {
         intc,
         timer,
         harts,
+        hart_ids,
         timebase_hz,
         bootargs,
     })
+}
+
+/// Collect enabled harts in device-tree order.
+///
+/// Returns `None` when the tree has no CPU node or no enabled hart, so callers
+/// treat it the same as a DTB without a usable CPU description and fall back to
+/// the compile-time board description.
+fn collect_harts(fdt: &Fdt<'_>) -> Option<(HartIds, u64)> {
+    let mut cpus = fdt.cpus();
+    let first = cpus.next()?;
+    let timebase_hz = first.timebase_frequency().ok()? as u64;
+    let mut ids = HartIds::EMPTY;
+    push_enabled_hart(&mut ids, first);
+    for cpu in cpus {
+        push_enabled_hart(&mut ids, cpu);
+    }
+    if ids.is_empty() {
+        return None;
+    }
+    Some((ids, timebase_hz))
+}
+
+fn push_enabled_hart(ids: &mut HartIds, cpu: Cpu<'_, '_>) {
+    if !cpu_enabled(cpu) {
+        return;
+    }
+    let Ok(cpu_ids) = cpu.ids() else {
+        return;
+    };
+    let Ok(hart_id) = cpu_ids.first() else {
+        return;
+    };
+    let _ = ids.push(hart_id);
 }
 
 /// A CPU node is schedulable unless firmware marks it disabled or failed.

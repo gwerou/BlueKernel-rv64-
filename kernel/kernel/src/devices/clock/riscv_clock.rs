@@ -40,11 +40,11 @@ impl<const MTIME_PTR: usize, const MTIMECMP_BASE_PTR: usize, const HZ: u64> Cloc
     }
 
     fn stop() {
-        <Self as RiscvTimer>::stop(arch::current_cpu_id())
+        <Self as RiscvTimer>::stop(arch::current_hart_id())
     }
 
     fn interrupt_at(deadline: u64) {
-        <Self as RiscvTimer>::set_mtimecmp(arch::current_cpu_id(), deadline);
+        <Self as RiscvTimer>::set_mtimecmp(arch::current_hart_id(), deadline);
     }
 }
 
