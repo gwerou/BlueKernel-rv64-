@@ -34,6 +34,7 @@ pub mod rmdir;
 pub mod touch;
 pub mod truncate;
 pub mod umount;
+pub mod wait;
 
 extern crate phf;
 use self::phf::{phf_map, Map};
@@ -132,6 +133,10 @@ pub static COMMANDS: Map<&'static str, CommandInfo> = phf_map! {
     "dealloc" => CommandInfo {
         handler: crate::commands::dealloc::command,
         description: "Deallocate memory via system allocator",
+    },
+    "wait" => CommandInfo {
+        handler: wait::command,
+        description: "Reap child processes one at a time (or a specific pid) and report exit status, usage: wait [<pid>]",
     },
 
 };

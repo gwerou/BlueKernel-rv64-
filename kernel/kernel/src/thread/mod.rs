@@ -358,6 +358,10 @@ pub struct Thread {
     // Exit status written by `ExitThread(status)` before the thread retires,
     // consumed by the process zombie path when this thread is the last one.
     exit_code: AtomicU32,
+    // Terminating signal when this thread dies from a signal's default fatal
+    // action or a fatal user fault; 0 for a normal exit. `cleanup_retired_thread`
+    // turns a nonzero value into a wait4 signal status instead of an exit code.
+    term_signal: AtomicU32,
     /// User-mode thread exit cleanup: (trampoline, cleanup, argument, exit sp).
     /// `ExitThread` from U-mode redirects to `trampoline` once so `cleanup`
     /// runs in U-mode on a separate stack before the thread actually retires.
@@ -480,6 +484,19 @@ impl Thread {
     #[inline]
     pub fn exit_code(&self) -> u32 {
         self.exit_code.load(Ordering::Relaxed)
+    }
+
+    /// Record that this thread is dying from `signo` (a signal's default
+    /// fatal action, or the fault that killed it) rather than `ExitThread`.
+    #[inline]
+    pub fn set_term_signal(&self, signo: u32) {
+        self.term_signal.store(signo, Ordering::Release);
+    }
+
+    /// Terminating signal recorded by [`Self::set_term_signal`], or 0.
+    #[inline]
+    pub fn term_signal(&self) -> u32 {
+        self.term_signal.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -699,6 +716,7 @@ impl Thread {
             process_node: ThreadListNode::new(),
             wait_error: AtomicI32::new(0),
             exit_code: AtomicU32::new(0),
+            term_signal: AtomicU32::new(0),
             #[cfg(all(user_mode, target_arch = "riscv64"))]
             user_exit: None,
             #[cfg(round_robin)]

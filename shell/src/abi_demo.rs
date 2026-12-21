@@ -861,7 +861,13 @@ fn test_periodic_overrun() {
     if timer_delete(id) != 0 {
         fail(b"delete periodic");
     }
-    // Drop the pending ALRM with SIG_DFL, then unblock.
+    // Consume the pending ALRM while it is still blocked: SIG_DFL is now a
+    // real fatal default action, so unblocking a pending fatal signal would
+    // terminate this process.
+    let zero = TimeSpec { sec: 0, nsec: 0 };
+    if sigtimedwait(bit(SIGALRM), None, Some(&zero)) != SIGALRM as isize {
+        fail(b"drop pending alrm");
+    }
     let dfl = SigAction {
         handler: 0,
         flags: 0,
@@ -1229,6 +1235,77 @@ fn test_munmap() {
     write_all(1, b"abi-demo: munmap ok\n");
 }
 
+fn wait4_syscall(pid: isize, status: *mut i32, options: usize) -> isize {
+    (unsafe {
+        raw_syscall6(
+            NR::Wait4 as usize,
+            pid as usize,
+            status as usize,
+            options,
+            0,
+        )
+    }) as isize
+}
+
+fn test_wait4() {
+    let mut status: i32 = 0;
+    // No children yet (or none matching): every selector reports ECHILD;
+    // unknown option bits are rejected with EINVAL before any child scan.
+    if wait4_syscall(-1, &mut status, 0) != -10
+        || wait4_syscall(0, &mut status, 0) != -10
+        || wait4_syscall(0x7fff_0000, &mut status, 0) != -10
+        || wait4_syscall(-2, &mut status, 0) != -10
+        || wait4_syscall(-1, &mut status, 0x10) != -22
+    {
+        fail(b"wait4 empty einval/echild");
+    }
+
+    // Specific child, normal exit: wait4(pid) reaps it and reports the code.
+    let child = unsafe { raw_syscall(NR::Fork as usize, 0, 0, 0) } as isize;
+    if child < 0 {
+        fail(b"wait4 fork exit child");
+    }
+    if child == 0 {
+        exit(7);
+    }
+    unsafe { core::ptr::write_volatile(&mut status, 0) };
+    let waited = wait4_syscall(child, &mut status, 0);
+    if waited != child || status != 7 << 8 {
+        fail(b"wait4 specific exit status");
+    }
+
+    // Wildcard (-1) with WNOHANG reports 0 while the child is alive; after
+    // SIGKILL the child is reaped with the signal number in the low 7 bits.
+    let spiny = unsafe { raw_syscall(NR::Fork as usize, 0, 0, 0) } as isize;
+    if spiny < 0 {
+        fail(b"wait4 fork signal child");
+    }
+    if spiny == 0 {
+        // A syscall per iteration gives the kernel a U-mode return path on
+        // which the pending SIGKILL is delivered.
+        loop {
+            unsafe { raw_syscall(NR::GetPid as usize, 0, 0, 0) };
+        }
+    }
+    let mut status: i32 = 0;
+    unsafe { core::ptr::write_volatile(&mut status, 0) };
+    if wait4_syscall(-1, &mut status, 1) != 0 {
+        fail(b"wait4 wnohang alive");
+    }
+    if unsafe { raw_syscall(NR::Kill as usize, spiny as usize, 9, 0) } as isize != 0 {
+        fail(b"wait4 kill sigkill");
+    }
+    let waited = wait4_syscall(-1, &mut status, 0);
+    if waited != spiny || status != 9 {
+        fail(b"wait4 signal status");
+    }
+    // Both children reaped: any wildcard wait is ECHILD again.
+    if wait4_syscall(-1, &mut status, 0) != -10 {
+        fail(b"wait4 all reaped echild");
+    }
+    write_all(1, b"abi-demo: wait4 ok\n");
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn abi_demo_main() -> ! {
     let pid = getpid();
@@ -1243,6 +1320,7 @@ unsafe extern "C" fn abi_demo_main() -> ! {
     test_mqueue_staging();
     test_mprotect();
     test_munmap();
+    test_wait4();
     // Runs last: it lowers this process's descriptor limit for good.
     test_limits_and_sysconf();
     write_all(1, b"abi-demo: all ok\n");

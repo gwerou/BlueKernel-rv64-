@@ -692,83 +692,99 @@ define_syscall_handler!(application_finish_exit() -> c_long {
     { -(libc::ENOSYS as c_long) }
 });
 
-/// `wait4`/`waitpid` simplification. Currently supports `pid > 0` (match a
-/// specific child) and busy-polls (`yield_me`) until that child commits
-/// zombie; writes the low 16 bits of `status_ptr` as `exit_code << 8`
-/// (`WIFEXITED`) — see the TODO below, the write is still deferred. Does
-/// **not** handle pid=0 / pid<0 (process-group / any-child), WNOHANG,
-/// WUNTRACED or siginfo — those are L3 signal-job-control concerns and
-/// currently return `EINVAL`.
+/// `wait4`/`waitpid`.
 ///
-/// Only the caller's own children are accepted (`ECHILD` otherwise), and the
-/// child stays in the process table as `Zombie` after its last thread retires;
-/// finalizing it is this call's job.
+/// `pid` selects the children to wait for: `> 0` a specific child, `0` any
+/// child in the caller's process group (there are no groups, so every child
+/// inherits the caller's and this is the same set as `-1`), `-1` any child,
+/// and `< -1` a process group id — none exists, so that always reports
+/// `ECHILD`. Only the caller's own children are visible, and only this call
+/// reaps them; the child stays in the process table as `Zombie` until then.
+///
+/// `options` accepts `WNOHANG` (return 0 instead of blocking when no child
+/// has exited); `WUNTRACED`/`WCONTINUED` need job control and are rejected
+/// with `EINVAL`, as are unknown bits.
+///
+/// The status word follows POSIX: a normal exit records `(exit_code & 0xff)
+/// << 8`; a child killed by a signal's default action or a fatal user fault
+/// records the signal number in the low 7 bits (`WIFSIGNALED`). A null
+/// `status_ptr` discards the status, but the child is still reaped.
+///
+/// Blocks by yielding and re-scanning the child set, so a wildcard wait sees
+/// whichever child exits first; an exit committed mid-scan is observed on the
+/// next round.
 #[cfg(all(enable_process, any(target_arch = "riscv64", target_arch = "aarch64")))]
-fn waitpid_impl(pid: c_int, status_ptr: *mut c_int, _options: c_int) -> core::ffi::c_long {
+fn waitpid_impl(pid: c_int, status_ptr: *mut c_int, options: c_int) -> core::ffi::c_long {
     use crate::{
-        process::{Pid, ProcessManager, ProcessState},
+        process::{Pid, Process, ProcessManager, ProcessState, SIGNAL_EXIT_FLAG},
         scheduler,
     };
+    use alloc::sync::Arc;
     use libc::{c_long, ECHILD, EINVAL, EPERM};
 
-    if pid <= 0 {
+    const WNOHANG: c_int = 1;
+
+    if options & !WNOHANG != 0 {
         return (EINVAL as i64).wrapping_neg();
     }
-    // Resolve the target through the *caller's* child map, never through the
-    // global process table. `wait4` may only observe and reap the caller's own
-    // children: a table-wide lookup let any process wait on — and therefore
-    // `reap_zombie`, i.e. destroy — an unrelated process, and also bypassed
-    // POSIX `ECHILD` for pids that were never forked by the caller.
     let Some(caller) = crate::process::current_process() else {
         return (EPERM as i64).wrapping_neg();
     };
-    let child_pid = Pid(pid as u32);
-    if caller.child(child_pid).is_none() {
+    // No process groups exist, so a pgid selector can never match a child.
+    if pid < -1 {
         return (ECHILD as i64).wrapping_neg();
     }
 
     loop {
-        // Re-resolve every round: only the caller can reap the child, but a
-        // zombie may also be finalized by its own orphan rule, in which case
-        // it disappears from our child map while we are looping.
-        let Some(child) = caller.child(child_pid) else {
-            return (ECHILD as i64).wrapping_neg();
-        };
-        match child.state() {
-            ProcessState::Zombie => {
-                let code = child.exit_code().unwrap_or(0);
-                // The user pointer is a description, not an address: on RV64
-                // the kernel runs untranslated, so write through the caller's
-                // page table walk rather than dereferencing `status_ptr`.
-                if !status_ptr.is_null() {
-                    let root = caller.address_space().root_address().into_raw();
-                    let status = ((code as c_int) << 8).to_ne_bytes();
-                    if let Err(e) =
-                        crate::mm::user_access::copy_to_user(root, status_ptr as usize, &status)
-                    {
-                        return (e.to_errno() as i64).wrapping_neg();
-                    }
-                }
-                let _ = ProcessManager::get().reap_zombie(child_pid);
-                return pid as i64;
+        let mut candidates: alloc::vec::Vec<Arc<Process>> = alloc::vec::Vec::new();
+        if pid > 0 {
+            if let Some(child) = caller.child(Pid(pid as u32)) {
+                candidates.push(child);
             }
-            ProcessState::Alive => {
-                // Child is still alive. Before we park ourselves on its
-                // waiter queue, yield once to let any pre-existing child
-                // progress run to completion (exit). This avoids the
-                // common fork→exit race where the child commits zombie
-                // before we ever insert ourselves into its waiter queue —
-                // in that case commit_zombie has nobody to wake and we
-                // would suspend forever. On the next loop we'll re-check
-                // and hit the Zombie branch.
-                scheduler::yield_me();
+        } else {
+            caller.for_each_child(|child| candidates.push(Arc::clone(child)));
+        }
+        if candidates.is_empty() {
+            return (ECHILD as i64).wrapping_neg();
+        }
+
+        for child in &candidates {
+            if child.state() != ProcessState::Zombie {
                 continue;
             }
-            ProcessState::Dead => {
-                // Should never happen: Dead is already removed from the table.
-                return (ECHILD as i64).wrapping_neg();
+            let code = child.exit_code().unwrap_or(0);
+            // Signal death: `exit_code` carries SIGNAL_EXIT_FLAG | signo.
+            // Normal exit: low byte of the status, shifted into bits 8..15.
+            let status: c_int = if code & SIGNAL_EXIT_FLAG != 0 {
+                (code & 0x7f) as c_int
+            } else {
+                ((code & 0xff) as c_int) << 8
+            };
+            // The user pointer is a description, not an address: on RV64
+            // the kernel runs untranslated, so write through the caller's
+            // page table walk rather than dereferencing `status_ptr`.
+            if !status_ptr.is_null() {
+                let root = caller.address_space().root_address().into_raw();
+                let bytes = status.to_ne_bytes();
+                if let Err(e) =
+                    crate::mm::user_access::copy_to_user(root, status_ptr as usize, &bytes)
+                {
+                    return (e.to_errno() as i64).wrapping_neg();
+                }
             }
+            let child_pid = child.pid();
+            let _ = ProcessManager::get().reap_zombie(child_pid);
+            return child_pid.0 as c_long;
         }
+
+        if options & WNOHANG != 0 {
+            return 0;
+        }
+        // No child has exited yet: let runnable children run (they may be
+        // about to retire), then re-scan. A child that exited while we were
+        // scanning is already a Zombie in the snapshot above, so the only
+        // missed exit is one that commits during this yield — caught next.
+        scheduler::yield_me();
     }
 }
 

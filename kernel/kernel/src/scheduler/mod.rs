@@ -277,7 +277,12 @@ fn cleanup_retired_thread(old: &mut ThreadNode) {
     if let Some(process) = old.process() {
         process.remove_thread(old);
         if process.has_no_threads() {
-            let exit_code = old.exit_code();
+            let term_signal = old.term_signal();
+            let exit_code = if term_signal != 0 {
+                crate::process::SIGNAL_EXIT_FLAG | (term_signal & 0x7f)
+            } else {
+                old.exit_code()
+            };
             crate::process::ProcessManager::get().commit_zombie(process.pid(), exit_code);
         }
     }
