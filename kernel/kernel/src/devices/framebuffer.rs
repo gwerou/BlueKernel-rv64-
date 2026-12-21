@@ -217,6 +217,16 @@ pub trait FramebufferOps {
         Ok(())
     }
 
+    /// The last descriptor naming this framebuffer has been closed.
+    ///
+    /// The default is [`flush`](Self::flush): a caller that drew and exited
+    /// without printing/syncing still expects its pixels on the glass. A
+    /// console-style device overrides this to hand the panel back in the
+    /// state the next owner (or the boot console) expects to find it.
+    fn release(&mut self) -> Result<(), ErrorKind> {
+        self.flush()
+    }
+
     /// Push only one changed rectangle of the currently visible frame.
     ///
     /// Coordinates are relative to the visible frame (the driver adds the
@@ -412,9 +422,10 @@ impl<T: FramebufferOps + 'static> Device for FramebufferDevice<T> {
         self.ops.write().flush()
     }
 
-    /// A caller that drew and exited without an explicit `sync` still expects
-    /// its pixels on the glass, so closing the last descriptor pushes them.
+    /// Closing the last descriptor runs [`FramebufferOps::release`]: the
+    /// default pushes staged pixels, virtio-gpu hands the panel back blank so
+    /// a process that exits (normally or not) cannot leave a stale last frame.
     fn close(&self) -> Result<(), ErrorKind> {
-        self.ops.write().flush()
+        self.ops.write().release()
     }
 }

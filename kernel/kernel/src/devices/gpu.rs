@@ -120,6 +120,17 @@ impl VirtioGpuFramebuffer {
 }
 
 impl FramebufferOps for VirtioGpuFramebuffer {
+    /// The last descriptor naming `/dev/fb0` closed: blank both frames, put
+    /// frame 0 back on the scanout and push it, so the screen shows black
+    /// instead of whatever the exiting (or crashed) client left behind.
+    fn release(&mut self) -> Result<(), ErrorKind> {
+        self.clear_panel()?;
+        if self.yoffset != 0 {
+            self.pan(0)?;
+        }
+        Ok(())
+    }
+
     fn fixed_info(&self) -> Result<FramebufferFixedInfo, ErrorKind> {
         let mut id = [0; 16];
         for (dst, src) in id.iter_mut().zip(b"virtio-gpu".iter()) {
