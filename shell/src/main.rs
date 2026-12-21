@@ -62,7 +62,36 @@ fn run() {
     // unechoed line rather than the canonical one.
     let _raw = RawMode::enter(0);
     println!("Hello, shell!");
+    // The framebuffer console *is* the boot screen. Starting it here, as a
+    // child, means the panel shows the interactive console from the first
+    // frame instead of a prompt nobody can see, while this process keeps the
+    // serial tty and its prompt. `ESC` inside the console ends only that
+    // child, so the prompt is still there afterwards.
+    #[cfg(shell_elf_user)]
+    start_fb_console();
     shell_loop();
+}
+
+/// Hand the panel to `/bin/fb-paint` when the kernel brought a display up.
+///
+/// The child owns `/dev/fb0` and the evdev nodes for as long as it runs; the
+/// shell does not wait for it, so a headless boot (or a failed start) degrades
+/// to exactly the serial console this would otherwise be.
+#[cfg(shell_elf_user)]
+fn start_fb_console() {
+    const PANEL: &str = "/dev/fb0";
+    const CONSOLE: &str = "/bin/fb-paint";
+    if fs::metadata(PANEL).is_err() {
+        return;
+    }
+    if fs::metadata(CONSOLE).map(|meta| !meta.is_file()).unwrap_or(true) {
+        return;
+    }
+    println!("fb-paint: framebuffer console starting, ESC exits");
+    let argv = [String::from("fb-paint")];
+    if let Err(error) = external::spawn(CONSOLE, &argv) {
+        println!("fb-paint: {}", error);
+    }
 }
 
 /// The console as a byte sink: escape sequences go out exactly as written.
