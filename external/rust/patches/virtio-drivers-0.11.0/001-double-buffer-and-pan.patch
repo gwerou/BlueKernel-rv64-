@@ -3,6 +3,8 @@
 # FBIOPAN_DISPLAY to flip between them; the 0.11 driver only builds a
 # single-frame resource and can only flush it whole. BKFBIO_FLUSH_RECT also
 # needs a visible-frame rectangle transfer/flush that leaves scanout alone.
+# TRANSFER_TO_HOST_2D must pass the guest backing byte offset for the
+# rectangle; otherwise QEMU copies the top rows into every partial update.
 
 --- a/src/device/gpu.rs
 +++ b/src/device/gpu.rs
@@ -76,7 +78,7 @@
          self.set_scanout(display_info.rect, SCANOUT_ID, RESOURCE_ID_FB)?;
  
          // SAFETY: `Dma::new` guarantees that the pointer returned from
-@@ -127,9 +152,33 @@
+@@ -127,16 +152,76 @@
          Ok(buf)
      }
  
@@ -103,16 +105,23 @@
 +        {
 +            return Err(Error::InvalidParam);
 +        }
++        let resource_y = self.yoffset + y;
 +        let rect = Rect {
 +            x,
-+            y: self.yoffset + y,
++            y: resource_y,
 +            width,
 +            height,
 +        };
++        // TRANSFER_TO_HOST_2D takes the guest backing offset separately from
++        // the destination rectangle; QEMU/pixman read rows from
++        // `offset + resource_stride * row`. Leaving it at zero copies the top
++        // of the resource into every partial rectangle (visible ghosting).
++        let offset = (resource_y as u64 * visible.width as u64 + x as u64) * 4;
          // copy data from guest to host
-         self.transfer_to_host_2d(rect, 0, RESOURCE_ID_FB)?;
+-        self.transfer_to_host_2d(rect, 0, RESOURCE_ID_FB)?;
++        self.transfer_to_host_2d(rect, offset, RESOURCE_ID_FB)?;
          // flush data to screen
-@@ -137,6 +186,35 @@
+         self.resource_flush(rect, RESOURCE_ID_FB)?;
          Ok(())
      }
  
@@ -138,7 +147,8 @@
 +            width: visible.width,
 +            height: visible.height,
 +        };
-+        self.transfer_to_host_2d(rect, 0, RESOURCE_ID_FB)?;
++        let offset = yoffset as u64 * visible.width as u64 * 4;
++        self.transfer_to_host_2d(rect, offset, RESOURCE_ID_FB)?;
 +        self.set_scanout(rect, SCANOUT_ID, RESOURCE_ID_FB)?;
 +        self.resource_flush(rect, RESOURCE_ID_FB)?;
 +        self.yoffset = yoffset;
