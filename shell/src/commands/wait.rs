@@ -14,9 +14,8 @@
 
 //! `wait [pid]`: reap child processes and report how they exited.
 
-use blueos_header::syscalls::NR::Wait4;
-use blueos_scal::bk_syscall;
 use core::ffi::c_int;
+use librs::direct;
 
 /// `ECHILD` from the wait4 syscall: no (more) children to reap.
 const ECHILD: isize = 10;
@@ -37,15 +36,9 @@ fn describe(status: c_int) -> String {
 fn wait4(pid: c_int, options: c_int) -> Result<(c_int, c_int), isize> {
     let mut status: c_int = 0;
     unsafe { core::ptr::write_volatile(&mut status, 0) };
-    let waited = unsafe {
-        bk_syscall!(
-            Wait4,
-            pid as usize,
-            (&mut status as *mut c_int) as usize,
-            options as usize,
-            0usize
-        )
-    } as isize;
+    // Route through librs so this module builds in both shell flavours
+    // (the kernel-app shell does not link `blueos_scal` directly).
+    let waited = unsafe { direct::wait4(pid, &mut status, options) };
     if waited < 0 {
         Err(-waited)
     } else {
