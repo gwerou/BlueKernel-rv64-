@@ -15,7 +15,7 @@
 //! `getrlimit(2)` / `setrlimit(2)` entry points.
 
 use crate::errno::ERRNO;
-use blueos_header::syscalls::NR;
+use blueos_header::syscalls::NR::{GetRlimit, SetRlimit};
 use blueos_scal::bk_syscall;
 use libc::{c_int, rlimit};
 
@@ -26,7 +26,7 @@ pub unsafe extern "C" fn getrlimit(resource: c_int, rlim: *mut rlimit) -> c_int 
         ERRNO.set(libc::EFAULT);
         return -1;
     }
-    let ret = unsafe { bk_syscall!(NR::GetRlimit, resource, rlim) } as c_int;
+    let ret = unsafe { bk_syscall!(GetRlimit, resource, rlim) } as c_int;
     if ret < 0 {
         ERRNO.set(-ret);
         return -1;
@@ -41,7 +41,7 @@ pub unsafe extern "C" fn setrlimit(resource: c_int, rlim: *const rlimit) -> c_in
         ERRNO.set(libc::EFAULT);
         return -1;
     }
-    let ret = unsafe { bk_syscall!(NR::SetRlimit, resource, rlim) } as c_int;
+    let ret = unsafe { bk_syscall!(SetRlimit, resource, rlim) } as c_int;
     if ret < 0 {
         ERRNO.set(-ret);
         return -1;
