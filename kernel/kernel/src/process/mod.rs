@@ -188,6 +188,23 @@ impl SignalFrame {
     pub const SIZE: usize = core::mem::size_of::<Self>();
 }
 
+/// High bit of a zombie's exit code marking death by signal: the low 7 bits
+/// are the terminating signal number. `wait4` turns it into a POSIX signal
+/// status word (`WIFSIGNALED`/`WTERMSIG`) instead of `exit_code << 8`.
+pub const SIGNAL_EXIT_FLAG: u32 = 0x8000_0000;
+
+/// Whether `signo`'s default disposition (no handler installed) terminates
+/// the process.
+///
+/// Every signal does except those POSIX defaults to ignore (SIGCHLD, SIGCONT,
+/// SIGURG, SIGWINCH) and the job-control stop signals (SIGSTOP, SIGTSTP,
+/// SIGTTIN, SIGTTOU): the kernel has no stop/continue support yet, so those
+/// are treated as ignored rather than silently stopping nothing.
+#[cfg(target_arch = "riscv64")]
+fn default_action_terminates(signo: i32) -> bool {
+    !matches!(signo, 17 | 18 | 19 | 20 | 21 | 22 | 23 | 28)
+}
+
 /// Try to deliver the first pending signal we can act on.
 ///
 /// Called from the trap-return path **after** the full Context has been
@@ -240,10 +257,16 @@ pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
         sig.sigpending &= !bit; // consume — we're acting on it now
         sig.pending_info[signo as usize] = [0u8; 32];
         let action = sig.sigaction[signo as usize]; // Copy
-        if action.sa_handler == SIG_DFL_HANDLER
-            || action.sa_handler == SIG_IGN_HANDLER
-            || action.sa_handler == USER_SIG_IGN
-        {
+        let handler = action.sa_handler;
+        if handler == SIG_DFL_HANDLER && default_action_terminates(signo) {
+            // Fatal default action (SIGKILL, SIGTERM, SIGSEGV, ...): the
+            // process dies by this signal instead of the signal being
+            // dropped. The lock guard must be released before `retire_me`.
+            drop(sig);
+            scheduler::current_thread_ref().set_term_signal(signo as u32);
+            scheduler::retire_me();
+        }
+        if handler == SIG_DFL_HANDLER || handler == SIG_IGN_HANDLER || handler == USER_SIG_IGN {
             // SIG_DFL or SIG_IGN: no handler to jump to. If this delivery was
             // for a `sigsuspend`, put the caller's real mask back now.
             if sig.deferred_restore_valid {

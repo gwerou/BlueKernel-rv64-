@@ -557,6 +557,15 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
         // signal handler before the process is retired.
         #[cfg(target_arch = "riscv64")]
         _ if mcause & INTERRUPT_MASK == 0 && arch::previous_privilege() == super::MSTATUS_MPP_U => {
+            // A fatal user fault is reported to `wait4` like a signal death:
+            // misaligned fetch/load/store -> SIGBUS (7), illegal instruction
+            // -> SIGILL (4), everything else (access faults, protection
+            // faults, unmapped page faults, OOM demand paging) -> SIGSEGV (11).
+            let fatal_signal: u32 = match mcause & 0x3f {
+                0 | 4 | 6 => 7,
+                2 => 4,
+                _ => 11,
+            };
             // --- Demand paging: absent-page fault inside a VMA the kernel can
             // repair. mcause 12 = instruction page fault, 13 = load page
             // fault, 15 = store/AMO page fault (14 is reserved, so a store is
@@ -600,6 +609,7 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                             ctx.mepc,
                             fault_va,
                         );
+                        scheduler::current_thread_ref().set_term_signal(fatal_signal);
                         scheduler::retire_me();
                     }
                 }
@@ -624,6 +634,7 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                 mtval,
                 mcause & 0x3f
             );
+            scheduler::current_thread_ref().set_term_signal(fatal_signal);
             scheduler::retire_me();
         }
         // For waking up from wfi.
