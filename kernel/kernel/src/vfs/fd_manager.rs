@@ -17,7 +17,7 @@
 use crate::{
     error::{code, Error},
     vfs::{
-        file::{FileOps, OpenFlags},
+        file::{FileAttr, FileOps, OpenFlags},
         path,
     },
 };
@@ -48,6 +48,29 @@ pub struct FdManager {
     next_fd: usize,
 }
 
+/// Close every distinct open file description in `files`.
+///
+/// Descriptors duplicated with `dup2`/`F_DUPFD` share one `Arc`, and so do
+/// descriptors inherited across `fork`; as with `close(2)`, only the last
+/// reference runs the driver's `close`. The caller must already have removed
+/// these references from its fd table.
+pub fn close_open_files(files: Vec<Arc<dyn FileOps>>) {
+    let mut seen: Vec<*const ()> = Vec::new();
+    let mut distinct: Vec<Arc<dyn FileOps>> = Vec::new();
+    for file in files {
+        let key = Arc::as_ptr(&file) as *const ();
+        if !seen.contains(&key) {
+            seen.push(key);
+            distinct.push(file);
+        }
+    }
+    for file in distinct {
+        if Arc::strong_count(&file) == 1 {
+            let _ = file.close();
+        }
+    }
+}
+
 impl FdManager {
     /// Create new file descriptor manager
     pub fn new() -> Self {
@@ -67,6 +90,21 @@ impl FdManager {
         self.fds[STDERR_FILENO as usize] = Some(Arc::new(stderr));
 
         Ok(())
+    }
+
+    /// Remove every descriptor and hand back the open file descriptions.
+    ///
+    /// Used when a process exits: the caller closes each distinct description
+    /// once (duplicated descriptors share one), outside the-table lock.
+    pub fn take_all(&mut self) -> Vec<Arc<dyn FileOps>> {
+        let mut files = Vec::new();
+        for slot in &mut self.fds {
+            if let Some(file) = slot.take() {
+                files.push(file);
+            }
+        }
+        self.next_fd = FIRST_FD;
+        files
     }
 
     /// Allocate new file descriptor
@@ -247,6 +285,7 @@ impl FdManager {
 mod tests {
     use super::*;
     use blueos_test_macro::test;
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn test_resolve_minfd_accepts_valid() {
@@ -264,5 +303,64 @@ mod tests {
     fn test_resolve_minfd_rejects_oversized() {
         assert_eq!(FdManager::resolve_minfd(MAX_FD as c_int), Err(code::EINVAL));
         assert_eq!(FdManager::resolve_minfd(c_int::MAX), Err(code::EINVAL));
+    }
+
+    struct CloseCounter {
+        closes: Arc<AtomicUsize>,
+    }
+
+    impl FileOps for CloseCounter {
+        fn close(&self) -> Result<(), Error> {
+            self.closes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn stat(&self) -> FileAttr {
+            FileAttr::default()
+        }
+
+        fn flags(&self) -> OpenFlags {
+            OpenFlags::empty()
+        }
+
+        fn set_flags(&self, _flags: OpenFlags) {}
+    }
+
+    #[test]
+    fn test_take_all_and_close_open_files_runs_each_description_once() {
+        let mut table = FdManager::new();
+        let closes = Arc::new(AtomicUsize::new(0));
+        let shared: Arc<dyn FileOps> = Arc::new(CloseCounter {
+            closes: closes.clone(),
+        });
+        let first = table.alloc_fd(shared.clone());
+        assert_eq!(first, FIRST_FD as c_int);
+        let twin = table.alloc_fd(shared.clone());
+        let other = table.alloc_fd(Arc::new(CloseCounter {
+            closes: closes.clone(),
+        }));
+        assert_ne!(twin, other);
+
+        // An extra table-external reference (a sibling that inherited it
+        // across `fork`) keeps the description alive: close(2) semantics.
+        let inherited = shared.clone();
+        let taken = table.take_all();
+        assert_eq!(taken.len(), 3);
+        assert_eq!(table.count(), 0);
+        // The table is reusable from the first slot again.
+        let _ = table.alloc_fd(Arc::new(CloseCounter {
+            closes: closes.clone(),
+        }));
+        drop(inherited);
+
+        close_open_files(taken);
+        // `shared` is one description referenced by two descriptors and one
+        // external holder at call time, then dropped: `other` closes once.
+        // The freshly allocated descriptor is not in `taken` and stays open.
+        assert_eq!(closes.load(Ordering::Relaxed), 1);
+
+        let rest = table.take_all();
+        close_open_files(rest);
+        assert_eq!(closes.load(Ordering::Relaxed), 2);
     }
 }

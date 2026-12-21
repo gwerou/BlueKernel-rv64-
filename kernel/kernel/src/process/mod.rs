@@ -551,6 +551,10 @@ impl ProcessManager {
         let was_alive = proc.state() == ProcessState::Alive;
         if was_alive {
             proc.become_zombie_with_code(exit_code);
+            // Descriptors are closed at process termination, not at reap:
+            // the zombie no longer owns any open file description.
+            #[cfg(enable_vfs)]
+            proc.close_files();
             proc.wake_all_waiters();
         }
         if proc.has_no_threads() {
@@ -613,6 +617,11 @@ impl ProcessManager {
     pub(crate) fn finalize_destroy(&self, proc: &Arc<Process>) -> Option<Arc<Process>> {
         let removed = self.table.remove(proc.pid());
         let p = removed.as_ref()?;
+        // `commit_zombie` already closes descriptors at termination; this is
+        // the safety net for paths that finalize without that step (forced
+        // teardown, fork-failure rollback). Idempotent: the table is empty.
+        #[cfg(enable_vfs)]
+        p.close_files();
         if let Some(parent) = p.parent() {
             parent.remove_child(p.pid());
         }
@@ -953,6 +962,21 @@ impl Process {
     #[cfg(enable_vfs)]
     pub fn fd_manager(&self) -> &SpinLock<FdManager> {
         &self.fd_manager
+    }
+
+    /// Close every open descriptor at process termination.
+    ///
+    /// POSIX requires `exit(2)` (and the last thread returning from `_start`)
+    /// to close all descriptors right away, not when the parent later reaps
+    /// the zombie: a device's `close` has side effects (handing the
+    /// framebuffer panel back blank) and the open file descriptions must not
+    /// outlive the process. Descriptors duplicated inside the process, or
+    /// inherited across `fork`, share one open file description, so as in
+    /// `close(2)` only the last reference runs the driver's `close`.
+    #[cfg(enable_vfs)]
+    pub fn close_files(&self) {
+        let files = self.fd_manager.irqsave_lock().take_all();
+        crate::vfs::fd_manager::close_open_files(files);
     }
 
     /// Access this process's resource limits.
