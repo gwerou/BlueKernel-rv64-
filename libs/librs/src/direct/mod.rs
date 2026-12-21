@@ -283,7 +283,7 @@ pub unsafe extern "C" fn umount(_target: *const c_char) -> c_int {
 /// Reap a child: `wait4(pid, status, options, NULL)`. Returns the reaped pid
 /// or `-errno`; `status` receives the raw POSIX wait status word.
 pub unsafe fn wait4(pid: c_int, status: *mut c_int, options: c_int) -> isize {
-    bk_syscall!(Wait4, pid, status, options, 0usize) as isize
+    bk_syscall!(Wait4, pid, status, options, core::ptr::null_mut()) as isize
 }
 
 #[cfg(test)]
