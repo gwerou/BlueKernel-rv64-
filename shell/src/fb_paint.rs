@@ -1309,6 +1309,22 @@ fn draw_header_stats(g: &mut Gfx, l: &Layout, uptime_ms: u64, fps_x10: u32, loop
     push_mmss(&mut line, uptime_ms);
     let stats_w = text_width(line.as_str(), stats_scale);
     let stats_x = (l.width - l.margin - stats_w).max(l.margin);
+    // The exit hint lives in the header because the header is repainted on
+    // every page: the dashboard, the three test pages and the final frame all
+    // carry it without each one having to remember to draw it. Skip it when
+    // the strip is too narrow to hold both the hint and the live numbers.
+    let hint = "ESC EXIT";
+    let hint_w = text_width(hint, 1);
+    if stats_x > area_x + hint_w + 12 {
+        g.text_fit(
+            area_x + 4,
+            (l.header_h - 7) / 2,
+            1,
+            hint_w + 4,
+            YELLOW,
+            hint,
+        );
+    }
     g.text_fit(
         stats_x,
         (l.header_h - 7 * stats_scale) / 2,
@@ -1475,7 +1491,7 @@ fn draw_chrome(
     draw_button(
         g,
         l.quit,
-        "QUIT TEST",
+        "QUIT (ESC)",
         false,
         false,
         RED,
@@ -1521,7 +1537,7 @@ fn draw_dashboard_title(g: &mut Gfx, l: &Layout) {
         WHITE,
         "SYSTEM DASHBOARD",
     );
-    let tag = "LIVE REAL PARAMETERS / REFRESH 500MS";
+    let tag = "LIVE / REFRESH 500MS / ESC EXITS";
     let tag_w = text_width(tag, 1);
     if tag_w + text_width("SYSTEM DASHBOARD", title_scale) + 16 < l.main.w {
         g.text(
@@ -1826,7 +1842,7 @@ fn draw_dashboard_card3(g: &mut Gfx, l: &Layout, sys: &SysInfo, info: &FbInfo, u
 }
 
 fn draw_dashboard_buttons(g: &mut Gfx, l: &Layout) {
-    let labels = ["INPUT TEST", "DISPLAY TEST", "MOTION TEST", "QUIT"];
+    let labels = ["INPUT TEST", "DISPLAY TEST", "MOTION TEST", "QUIT (ESC)"];
     let accents = [GREEN, PINK, YELLOW, RED];
     let button_scale = if l.large { 2 } else { 1 };
     for index in 0..4 {
@@ -3155,7 +3171,7 @@ unsafe extern "C" fn fb_paint_main(argc: usize, argv: *const *const c_char) -> !
     }
 
     write_mode_line(&info, "interactive");
-    write_str("fb-paint: dirty-rect console + cursor patch + live FPS, Q/QUIT to exit\n");
+    write_str("fb-paint: dirty-rect console + cursor patch + live FPS, ESC/Q/QUIT to exit\n");
 
     let mut frame = 0u64;
     let mut flips = 0u64;
