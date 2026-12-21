@@ -268,6 +268,61 @@ fn map_framebuffer(
     )
 }
 
+/// Change the access permissions of the mapped range `[addr, addr + length)`
+/// (`mprotect(2)`).
+///
+/// Returns `0` on success or a negative errno. `addr` and `length` must be
+/// page-aligned multiples, the whole range must be covered by anonymous VMAs
+/// and must not touch the user stack or a device mapping. Unknown `prot` bits
+/// and `PROT_NONE` are rejected with `EINVAL`: Sv39 has no valid leaf without
+/// `R`/`W`/`X`, so a present page cannot be made inaccessible in place, and
+/// dropping its leaf would lose the backing frame. `PROT_WRITE`/`PROT_EXEC`
+/// imply `PROT_READ`, matching the hardware's WARL behaviour.
+#[cfg(not(all(paging, target_arch = "riscv64")))]
+pub fn do_mprotect(_addr: usize, _length: usize, _prot: libc::c_int) -> libc::c_int {
+    crate::error::code::ENOSYS.to_errno()
+}
+
+/// See the non-RV64 stub above for the contract; this is the real
+/// implementation.
+#[cfg(all(paging, target_arch = "riscv64"))]
+pub fn do_mprotect(addr: usize, length: usize, prot: libc::c_int) -> libc::c_int {
+    use crate::{error, mm::MemFlags, scheduler};
+
+    let prot = prot as usize;
+    const PROT_KNOWN: usize = PROT_NONE | PROT_READ | PROT_WRITE | PROT_EXEC;
+    if prot & !PROT_KNOWN != 0 {
+        return error::code::EINVAL.to_errno();
+    }
+    let mut kflags = MemFlags::empty();
+    if prot & PROT_READ != 0 {
+        kflags |= MemFlags::READ;
+    }
+    if prot & PROT_WRITE != 0 {
+        kflags |= MemFlags::WRITE;
+    }
+    if prot & PROT_EXEC != 0 {
+        kflags |= MemFlags::EXECUTE;
+    }
+    if kflags.is_empty() {
+        // PROT_NONE (or nothing at all): unsupported, see the doc comment.
+        return error::code::EINVAL.to_errno();
+    }
+    // Sv39 reserves W=1/R=0 and X=1/R=0; writable or executable mappings are
+    // always readable too, as on Linux/RISC-V hardware.
+    if kflags.intersects(MemFlags::WRITE | MemFlags::EXECUTE) {
+        kflags |= MemFlags::READ;
+    }
+    let thread = scheduler::current_thread_ref();
+    let Some(proc) = thread.process() else {
+        return error::code::EINVAL.to_errno();
+    };
+    match proc.address_space().mprotect_range(addr, length, kflags) {
+        Ok(()) => 0,
+        Err(e) => e.to_errno(),
+    }
+}
+
 /// Direct-call entry used by `bk_syscall!` in `syscall_mode = "dsc"` builds.
 ///
 /// Kept next to `handle_context` so the two entry paths cannot drift: both end

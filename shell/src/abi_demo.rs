@@ -1080,6 +1080,90 @@ fn test_limits_and_sysconf() {
     write_all(1, b"abi-demo: limits ok\n");
 }
 
+fn mmap_syscall(
+    addr: usize,
+    len: usize,
+    prot: usize,
+    flags: usize,
+    fd: isize,
+    off: usize,
+) -> isize {
+    unsafe { raw_syscall6(NR::Mmap as usize, addr, len, prot, flags, fd as usize, off) as isize }
+}
+
+fn mprotect_syscall(addr: usize, len: usize, prot: usize) -> isize {
+    unsafe { raw_syscall(NR::Mprotect as usize, addr, len, prot) as isize }
+}
+
+/// `mprotect(2)`: an anonymous mapping keeps its contents and backing frames
+/// across permission changes, write access can be dropped and restored on a
+/// sub-range, and malformed requests come back with the documented errno.
+fn test_mprotect() {
+    const PAGE: usize = 4096;
+    let len = 4 * PAGE;
+    const PROT_READ: usize = 1;
+    const PROT_WRITE: usize = 2;
+    const PROT_RW: usize = PROT_READ | PROT_WRITE;
+    // mmap(NULL, len, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+    let base = mmap_syscall(0, len, PROT_RW, 0x22, -1, 0);
+    if base <= 0 || (base as usize) & (PAGE - 1) != 0 {
+        fail(b"mprotect mmap");
+    }
+    let base = base as usize;
+    let pattern = |i: usize| 0x5a5a_0000_0000_0000u64 | i as u64;
+    // Fault every page in so mprotect has live leaves to rewrite.
+    for i in 0..len / 8 {
+        unsafe { (base as *mut u64).add(i).write_volatile(pattern(i)) };
+    }
+    // Drop write access on the middle two pages; contents must survive.
+    if mprotect_syscall(base + PAGE, 2 * PAGE, PROT_READ) != 0 {
+        fail(b"mprotect read-only");
+    }
+    for i in PAGE / 8..3 * PAGE / 8 {
+        if unsafe { (base as *const u64).add(i).read_volatile() } != pattern(i) {
+            fail(b"mprotect ro contents");
+        }
+    }
+    // Restore write access and store again.
+    if mprotect_syscall(base + PAGE, 2 * PAGE, PROT_RW) != 0 {
+        fail(b"mprotect read-write");
+    }
+    let probe = (base + PAGE + 8) as *mut u64;
+    unsafe { probe.write_volatile(0xdead_beef) };
+    if unsafe { probe.read_volatile() } != 0xdead_beef {
+        fail(b"mprotect rw store");
+    }
+    // A single-page sub-range can be narrowed on its own.
+    if mprotect_syscall(base + 3 * PAGE, PAGE, PROT_READ) != 0 {
+        fail(b"mprotect tail ro");
+    }
+    let untouched = 3 * PAGE / 8 + 2;
+    if unsafe { (base as *const u64).add(untouched).read_volatile() } != pattern(untouched) {
+        fail(b"mprotect tail contents");
+    }
+    if mprotect_syscall(base + 3 * PAGE, PAGE, PROT_RW) != 0 {
+        fail(b"mprotect tail rw");
+    }
+    unsafe { (base as *mut u64).add(untouched).write_volatile(7) };
+    // Errors: unaligned address/length and PROT_NONE are EINVAL; a range no
+    // VMA covers is ENOMEM.
+    if mprotect_syscall(base + 1, PAGE, PROT_READ) != -22 {
+        fail(b"mprotect unaligned addr einval");
+    }
+    if mprotect_syscall(base, PAGE + 1, PROT_READ) != -22 {
+        fail(b"mprotect unaligned len einval");
+    }
+    if mprotect_syscall(base, len, 0) != -22 {
+        fail(b"mprotect prot none einval");
+    }
+    // `mmap` hands out the lowest hole starting at one page, so the page
+    // right past this mapping is free address space no VMA covers.
+    if mprotect_syscall(base + len, PAGE, PROT_READ) != -12 {
+        fail(b"mprotect unmapped enomem");
+    }
+    write_all(1, b"abi-demo: mprotect ok\n");
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn abi_demo_main() -> ! {
     let pid = getpid();
@@ -1092,6 +1176,7 @@ unsafe extern "C" fn abi_demo_main() -> ! {
     test_kill(pid);
     test_periodic_overrun();
     test_mqueue_staging();
+    test_mprotect();
     // Runs last: it lowers this process's descriptor limit for good.
     test_limits_and_sysconf();
     write_all(1, b"abi-demo: all ok\n");

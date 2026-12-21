@@ -122,6 +122,8 @@ pub mod syscalls {
         SetRlimit,
         // Send a signal to a process (`kill(2)`).
         Kill,
+        // Change the access permissions of mapped pages (`mprotect(2)`).
+        Mprotect,
         LastNR,
     }
 }

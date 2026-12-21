@@ -20,6 +20,8 @@ use crate::{
     errno::{Errno, SysCallFailed, ERRNO},
     syscall::{Sys, Syscall},
 };
+use blueos_header::syscalls::NR::Mprotect;
+use blueos_scal::bk_syscall;
 use libc::{c_int, c_void, off_t, size_t};
 
 pub const PROT_READ: c_int = 0x0001;
@@ -61,4 +63,23 @@ pub unsafe extern "C" fn mmap(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn munmap(addr: *mut c_void, len: size_t) -> c_int {
     unsafe { Sys::munmap(addr, len).map(|()| 0).syscall_failed() }
+}
+
+/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/mprotect.html>.
+///
+/// Rewrites the permissions of an existing anonymous mapping in place; the
+/// backing frames keep their contents. `PROT_WRITE`/`PROT_EXEC` imply
+/// `PROT_READ` (Sv39 has no write-only or execute-only leaf). The kernel
+/// refuses unaligned ranges (`EINVAL`), ranges with a hole (`ENOMEM`),
+/// device or stack mappings (`EPERM`), and `PROT_NONE` (`EINVAL`: Sv39
+/// cannot keep a page present yet inaccessible).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mprotect(addr: *mut c_void, len: size_t, prot: c_int) -> c_int {
+    let ret = bk_syscall!(Mprotect, addr as usize, len, prot) as isize as c_int;
+    if ret < 0 {
+        ERRNO.set(-ret);
+        -1
+    } else {
+        ret
+    }
 }
