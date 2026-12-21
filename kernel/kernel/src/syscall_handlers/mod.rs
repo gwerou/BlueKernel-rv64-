@@ -774,7 +774,7 @@ fn waitpid_impl(pid: c_int, status_ptr: *mut c_int, options: c_int) -> core::ffi
             }
             let child_pid = child.pid();
             let _ = ProcessManager::get().reap_zombie(child_pid);
-            return child_pid.0 as c_long;
+            return core::ffi::c_long::from(child_pid.0);
         }
 
         if options & WNOHANG != 0 {
