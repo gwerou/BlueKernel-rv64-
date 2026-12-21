@@ -231,6 +231,42 @@ pub(crate) fn sigqueueinfo(tid: c_int, sig: c_int, info: *const siginfo_t) -> c_
     -(ESRCH as c_int)
 }
 
+/// `kill(2)`: validate the signal, resolve the target process, reject signals
+/// aimed at the root process from anyone else, and queue the signal (or only
+/// probe for existence when `sig == 0`).
+pub(crate) fn kill(pid: c_int, sig: c_int) -> c_int {
+    if !(0..=64).contains(&sig) {
+        return -(EINVAL as c_int);
+    }
+    let Some(caller) = current_process() else {
+        return -(EPERM as c_int);
+    };
+    let caller_pid = caller.pid();
+    let target = match pid {
+        0 => caller,
+        p if p > 0 => match process::ProcessManager::get()
+            .process_table()
+            .get(process::Pid(p as u32))
+        {
+            Some(target) => target,
+            None => return -(ESRCH as c_int),
+        },
+        // No process-group support: a negative pid names no process.
+        _ => return -(ESRCH as c_int),
+    };
+    if target.pid() == process::ROOT_PID && caller_pid != process::ROOT_PID {
+        return -(EPERM as c_int);
+    }
+    if sig == 0 {
+        return 0;
+    }
+    // Signal 64 has no slot in the kernel's 1..=63 pending table.
+    if sig <= 63 {
+        process::queue_pending_signal(&target, sig);
+    }
+    0
+}
+
 pub(crate) fn sigsuspend(set: *const u64) -> c_long {
     let Some(proc) = current_process() else {
         return -(EPERM as c_long);
