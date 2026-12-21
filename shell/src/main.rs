@@ -81,15 +81,16 @@ fn run() {
 fn start_fb_console() {
     const PANEL: &str = "/dev/fb0";
     const CONSOLE: &str = "/bin/fb-paint";
-    if fs::metadata(PANEL).is_err() {
+    // Probe with the same `open` the console itself begins with. The boot path
+    // deliberately does not `stat` anything: a headless machine is the common
+    // case, and one syscall is all this check needs.
+    // SAFETY: both strings are NUL-terminated literals that outlive the call.
+    let panel = unsafe { libc::open(PANEL.as_ptr().cast(), libc::O_RDONLY) };
+    if panel < 0 {
         return;
     }
-    if fs::metadata(CONSOLE)
-        .map(|meta| !meta.is_file())
-        .unwrap_or(true)
-    {
-        return;
-    }
+    // SAFETY: `panel` is a descriptor this function just opened and owns.
+    unsafe { libc::close(panel) };
     println!("fb-paint: framebuffer console starting, ESC exits");
     let argv = [String::from("fb-paint")];
     if let Err(error) = external::spawn(CONSOLE, &argv) {

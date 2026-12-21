@@ -100,65 +100,21 @@ impl VirtioGpuFramebuffer {
         self.gpu.flush().map_err(device_error)
     }
 
-    /// Paint the boot dashboard with real display, CPU and memory values.
+    /// Blank both frames before user space takes the panel over.
     ///
-    /// A framebuffer is the one device whose output software cannot read back,
-    /// so replacing the old colour test card with a readable dashboard proves
-    /// the resource, its backing, the transfer and the flush all work while
-    /// telling the person at the screen what hardware the kernel actually
-    /// discovered. `/bin/fb-paint` repaints live values later.
-    fn paint_boot_dashboard(&mut self) -> Result<(), ErrorKind> {
-        let width = self.width as usize;
-        let height = self.height as usize;
+    /// The kernel deliberately paints nothing here: the panel belongs to
+    /// `/bin/fb-paint`, which the shell starts as the first user program, so a
+    /// boot image drawn in the kernel would only be overwritten a moment
+    /// later. Clearing is still a push through the same transfer path the
+    /// console will use, and it leaves the screen black instead of whatever
+    /// the host had in the resource.
+    fn clear_panel(&mut self) -> Result<(), ErrorKind> {
         // SAFETY: `base .. base + len` is the DMA buffer `setup_framebuffer`
         // handed over and `self.gpu` keeps alive for as long as this struct
-        // exists. `init_virtio_gpu` rejects a buffer whose length disagrees
-        // with `width * height * BYTES_PER_PIXEL`, so the slice covers exactly
-        // that allocation, and the frame allocator returned it page aligned.
-        let pixels =
-            unsafe { core::slice::from_raw_parts_mut(self.base.cast::<u32>(), width * height) };
-        let mut gfx = fbui::Gfx::new(
-            pixels.as_mut_ptr(),
-            width,
-            self.width as i32,
-            self.height as i32,
-        );
-        let memory = crate::allocator::memory_info();
-        let description = crate::boards::fdt_source::get();
-        let (dram_bytes, timebase_hz, bootargs) = description
-            .map(|desc| (desc.total_dram() as u64, desc.timebase_hz, desc.bootargs()))
-            .unwrap_or((0, 0, ""));
-        let arch = if cfg!(target_arch = "riscv64") {
-            "riscv64"
-        } else if cfg!(target_arch = "aarch64") {
-            "aarch64"
-        } else {
-            "other"
-        };
-        let info = fbui::BootDisplayInfo {
-            width: self.width,
-            height: self.height,
-            bpp: BITS_PER_PIXEL,
-            line_length: self.line_length(),
-            smem_len: self.len as u64,
-            yres_virtual: self.height * FRAME_COUNT,
-            frames: FRAME_COUNT,
-            phys: self.phys as u64,
-            cpu_count: crate::arch::cpu_count() as u32,
-            dram_bytes,
-            heap_total: memory.total as u64,
-            heap_used: memory.used as u64,
-            timebase_hz,
-            kernel_version: crate::KERNEL_VERSION,
-            arch,
-            build_kind: if cfg!(debug_assertions) {
-                "debug"
-            } else {
-                "release"
-            },
-            bootargs,
-        };
-        fbui::draw_boot_dashboard(&mut gfx, &info);
+        // exists; `len` is exactly `width * height * BYTES_PER_PIXEL *
+        // FRAME_COUNT`, so the slice is the whole allocation.
+        let pixels = unsafe { core::slice::from_raw_parts_mut(self.base.cast::<u8>(), self.len) };
+        pixels.fill(0);
         self.push()
     }
 }
@@ -376,7 +332,7 @@ pub fn init_virtio_gpu(transport: SomeTransport<'static>) -> Result<(), ErrorKin
         phys,
         dirty: false,
     };
-    framebuffer.paint_boot_dashboard()?;
+    framebuffer.clear_panel()?;
 
     crate::kearly_println!(
         "[fb] fb{}: virtio-gpu {}x{}, {} bytes at {:#x}, scanout attached",
@@ -392,7 +348,7 @@ pub fn init_virtio_gpu(transport: SomeTransport<'static>) -> Result<(), ErrorKin
         height * FRAME_COUNT
     );
     crate::kearly_println!(
-        "[fb] fb{}: boot dashboard painted with live geometry, CPU and memory info",
+        "[fb] fb{}: panel cleared, console owns the scanout",
         FB_INDEX
     );
     let device = Arc::new(FramebufferDevice::new(
