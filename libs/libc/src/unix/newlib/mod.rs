@@ -1,7 +1,16 @@
 use crate::prelude::*;
 
+#[cfg(not(target_os = "blueos"))]
 pub type blkcnt_t = i32;
+#[cfg(not(target_os = "blueos"))]
 pub type blksize_t = i32;
+
+// BlueOS follows the LP64 model on 64-bit CPUs, where `blkcnt_t` is a signed
+// 64-bit count (matching Linux and the `off_t` width it is derived from).
+#[cfg(target_os = "blueos")]
+pub type blkcnt_t = c_long;
+#[cfg(target_os = "blueos")]
+pub type blksize_t = c_long;
 
 pub type clockid_t = c_ulong;
 pub type pthread_spinlock_t = c_int;
@@ -16,8 +25,10 @@ cfg_if! {
         pub type ino_t = c_ushort;
         pub type off_t = c_int;
     } else if #[cfg(target_os = "blueos")] {
-        pub type dev_t = c_ushort;
-        pub type ino_t = c_ushort;
+        // `unsigned long` on every BlueOS target: 16-bit newlib ids could not
+        // describe more than 65535 inodes or device numbers.
+        pub type dev_t = c_ulong;
+        pub type ino_t = c_ulong;
         pub type off_t = c_long;
     } else {
         pub type dev_t = u32;
@@ -27,7 +38,10 @@ cfg_if! {
 }
 
 pub type fsblkcnt_t = u64;
+#[cfg(not(target_os = "blueos"))]
 pub type fsfilcnt_t = u32;
+#[cfg(target_os = "blueos")]
+pub type fsfilcnt_t = u64;
 pub type id_t = u32;
 pub type key_t = c_int;
 pub type loff_t = c_longlong;
@@ -36,13 +50,16 @@ pub type nfds_t = u32;
 #[cfg(not(target_os = "blueos"))]
 pub type nlink_t = c_ushort;
 #[cfg(target_os = "blueos")]
-pub type nlink_t = c_ushort;
+pub type nlink_t = c_ulong;
 #[cfg(target_pointer_width = "32")]
 pub type pthread_t = c_ulong;
 #[cfg(target_pointer_width = "64")]
 pub type pthread_t = c_ulonglong;
 pub type pthread_key_t = c_uint;
+#[cfg(not(target_os = "blueos"))]
 pub type rlim_t = u32;
+#[cfg(target_os = "blueos")]
+pub type rlim_t = c_ulong;
 
 cfg_if! {
     if #[cfg(target_os = "horizon")] {
