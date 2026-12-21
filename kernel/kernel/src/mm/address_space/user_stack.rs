@@ -370,9 +370,19 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             return Ok(());
         }
         let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
+        // Permissions are a property of whole pages: `reprotect_range` rewrites
+        // every page the byte range touches, and a segment's `p_memsz` is not
+        // page-aligned. Round the VMA split to the same page span so the VMA
+        // boundaries stay page-aligned (fork duplicates whole pages and rejects
+        // byte-granular VMAs) and agree with the leaf that was rewritten.
+        let page_start = start & !(PageEntry::PAGE_SIZE - 1);
+        let page_end = end
+            .checked_add(PageEntry::PAGE_SIZE - 1)
+            .ok_or(error::code::EINVAL)?
+            & !(PageEntry::PAGE_SIZE - 1);
         // Snapshot the covering VMAs first so an uncovered range leaves both
         // the page table and the VMA tree untouched.
-        let pieces = self.covering_image_vmas(start, end)?;
+        let pieces = self.covering_image_vmas(page_start, page_end)?;
         // SAFETY: the caller serializes this state and exclusively owns the
         // range; the table is inactive.
         unsafe {
@@ -390,7 +400,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             log::warn!("reprotect_range({:#x}, {}, {:?}): {}", start, len, flags, e);
             error::code::EIO
         })?;
-        self.set_image_vma_flags(start, end, flags, pieces)
+        self.set_image_vma_flags(page_start, page_end, flags, pieces)
     }
 
     /// Read bytes from a loaded image range into a kernel buffer, checking the
@@ -821,7 +831,11 @@ mod tests {
         assert_eq!(state.vmas.len(), 1);
 
         // Narrow the middle two pages to RX, as the loader does per segment.
-        state.protect_image(base + P, 2 * P, rx).unwrap();
+        // The byte range is deliberately not page-aligned (a segment's
+        // `p_memsz` is not): the split must round to whole pages.
+        state
+            .protect_image(base + P + 0x100, 2 * P - 0x200, rx)
+            .unwrap();
         assert_eq!(state.vmas.len(), 3);
         assert_eq!(state.vmas[&base].flags(), rw);
         assert_eq!(state.vmas[&base].end(), base + P);
