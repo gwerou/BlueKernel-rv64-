@@ -26,7 +26,7 @@ use crate::{
         CachePolicy, MemAttribute, MemFlags, MemType, VirtualAddress,
     },
 };
-use alloc::collections::BTreeMap;
+use alloc::{collections::BTreeMap, vec::Vec};
 
 /// A snapshot of an initial user stack's virtual layout.
 ///
@@ -254,34 +254,111 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         Ok(())
     }
 
-    /// Release a loaded image range: retire its mappings and drop its VMA.
+    /// Release a loaded image range: retire its mappings and drop every VMA
+    /// fragment covering the range.
+    ///
+    /// `protect_image` splits the loader's single allocation VMA into
+    /// per-segment fragments, so removing only the VMA keyed at `start` would
+    /// leave the tail fragments behind in the tree.
     pub(super) fn release_image(&mut self, start: usize, len: usize) {
+        let end = start.saturating_add(len);
+        let keys: Vec<usize> = self
+            .vmas
+            .range(..end)
+            .filter(|(_, vma)| vma.end() > start)
+            .map(|(&key, _)| key)
+            .collect();
+        for key in keys {
+            self.vmas.remove(&key);
+        }
         // SAFETY: the caller exclusively owns this range and serializes the
         // state; tables have never been active.
         unsafe {
             self.mapper
                 .release_owned_range(VirtualAddress::new(start), len, || {});
         }
-        self.vmas.remove(&start);
+    }
+
+    /// Snapshot the VMAs covering `[start, end)` as `(start, end, flags)`
+    /// pieces. Fails with `EIO` unless the range is fully covered, so
+    /// `protect_image` never narrows bytes that no VMA owns.
+    fn covering_image_vmas(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Result<Vec<(usize, usize, MemFlags)>, error::Error> {
+        let mut pieces = Vec::new();
+        let mut covered = start;
+        for (&key, vma) in self.vmas.range(..end) {
+            if vma.end() <= start {
+                continue;
+            }
+            if key > covered {
+                return Err(error::code::EIO);
+            }
+            covered = covered.max(vma.end());
+            pieces.push((key, vma.end(), vma.flags()));
+        }
+        if covered < end {
+            return Err(error::code::EIO);
+        }
+        Ok(pieces)
+    }
+
+    /// Replace the VMA coverage of `[start, end)` with `flags`, keeping the
+    /// old flags before `start` and after `end` as separate fragments. The
+    /// caller has already checked the range is fully covered by `pieces`.
+    fn set_image_vma_flags(
+        &mut self,
+        start: usize,
+        end: usize,
+        flags: MemFlags,
+        pieces: Vec<(usize, usize, MemFlags)>,
+    ) -> Result<(), error::Error> {
+        for &(key, _, _) in &pieces {
+            self.vmas.remove(&key);
+        }
+        for (vma_start, vma_end, old_flags) in pieces {
+            let mid_start = vma_start.max(start);
+            let mid_end = vma_end.min(end);
+            for (fragment_start, fragment_end, fragment_flags) in [
+                (vma_start, mid_start, old_flags),
+                (mid_start, mid_end, flags),
+                (mid_end, vma_end, old_flags),
+            ] {
+                if fragment_start < fragment_end {
+                    let vma = Vma::new(fragment_start, fragment_end, fragment_flags)?;
+                    self.vmas.insert(fragment_start, vma);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Rewrite the access attributes of a loaded image range in place.
     /// `flags` with no READ/WRITE/EXECUTE revokes access (NONE) while retaining
     /// backing; otherwise the range becomes accessible with `flags`.
     ///
-    /// The image is backed by one VMA spanning the whole allocation, while this
-    /// call narrows per-segment sub-ranges. The VMA is a bounds reservation, not
-    /// a per-page permission record: the page table is the live authority, and
-    /// `translate` (used by read/write/zero) succeeds only while a leaf is valid.
-    /// So the VMA's flags are left at the loader's initial READ|WRITE|USER and
-    /// are not rewritten here — `validate_image_read`/`validate_image_write`
-    /// additionally require a valid leaf on every page, which is the real gate.
+    /// Both layers of the permission model are updated: the page-table leaves
+    /// and the VMA tree. The loader allocates the image as one READ|WRITE|USER
+    /// VMA and then narrows it per segment; mirroring those `flags` into the
+    /// VMA (splitting it at `[start, end)`) keeps the two in agreement. Fault
+    /// handlers consult the VMA flags — without this, a store to an RX text
+    /// page passes the "is the VMA writable?" check in the COW path and is
+    /// silently repaired as a writable private copy, defeating W^X.
     pub(super) fn protect_image(
         &mut self,
         start: usize,
         len: usize,
         flags: MemFlags,
     ) -> Result<(), error::Error> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
+        // Snapshot the covering VMAs first so an uncovered range leaves both
+        // the page table and the VMA tree untouched.
+        let pieces = self.covering_image_vmas(start, end)?;
         // SAFETY: the caller serializes this state and exclusively owns the
         // range; the table is inactive.
         unsafe {
@@ -298,7 +375,8 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         .map_err(|e| {
             log::warn!("reprotect_range({:#x}, {}, {:?}): {}", start, len, flags, e);
             error::code::EIO
-        })
+        })?;
+        self.set_image_vma_flags(start, end, flags, pieces)
     }
 
     /// Read bytes from a loaded image range into a kernel buffer, checking the
@@ -370,55 +448,53 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
     /// Validate every destination page before an image write. The caller holds
     /// the state lock across this check and the copy, so mappings cannot vanish.
     fn validate_image_write(&self, destination: usize, len: usize) -> Result<(), error::Error> {
-        if len == 0 {
-            return Ok(());
-        }
-        let end = destination.checked_add(len).ok_or(error::code::EINVAL)?;
-        let vma = self
-            .vmas
-            .range(..=destination)
-            .next_back()
-            .map(|(_, vma)| *vma)
-            .filter(|vma| vma.contains(destination) && vma.end() >= end)
-            .ok_or(error::code::EIO)?;
-        if !vma
-            .flags()
-            .contains(MemFlags::READ | MemFlags::WRITE | MemFlags::USER)
-        {
-            return Err(error::code::EIO);
-        }
-        let mut cursor = destination;
-        while cursor < end {
-            self.mapper.translate(cursor).ok_or(error::code::EIO)?;
-            cursor += (PageEntry::PAGE_SIZE - cursor % PageEntry::PAGE_SIZE).min(end - cursor);
-        }
-        Ok(())
+        self.validate_image_span(
+            destination,
+            len,
+            MemFlags::READ | MemFlags::WRITE | MemFlags::USER,
+        )
     }
 
     /// Validate every source page before an image read. The caller holds the
     /// state lock across this check and the copy, so mappings cannot vanish.
-    /// The VMA must cover the range and be a user image mapping; the page table
-    /// is the live permission authority, so a valid leaf (`translate` succeeds)
-    /// is required on every page — a NONE-revoked page correctly fails here.
     fn validate_image_read(&self, source: usize, len: usize) -> Result<(), error::Error> {
+        self.validate_image_span(source, len, MemFlags::READ | MemFlags::USER)
+    }
+
+    /// Check `[addr, addr + len)` against both layers of the permission model:
+    /// every covering VMA must grant every bit in `required`, and every page
+    /// must be a live leaf (`translate` succeeds — a NONE-revoked page keeps
+    /// its bare PFN but fails here). The range may span several VMA fragments
+    /// produced by `protect_image`.
+    fn validate_image_span(
+        &self,
+        addr: usize,
+        len: usize,
+        required: MemFlags,
+    ) -> Result<(), error::Error> {
         if len == 0 {
             return Ok(());
         }
-        let end = source.checked_add(len).ok_or(error::code::EINVAL)?;
-        let vma = self
-            .vmas
-            .range(..=source)
-            .next_back()
-            .map(|(_, vma)| *vma)
-            .filter(|vma| vma.contains(source) && vma.end() >= end)
-            .ok_or(error::code::EIO)?;
-        if !vma.flags().contains(MemFlags::READ | MemFlags::USER) {
-            return Err(error::code::EIO);
-        }
-        let mut cursor = source;
+        let end = addr.checked_add(len).ok_or(error::code::EINVAL)?;
+        let mut cursor = addr;
         while cursor < end {
-            self.mapper.translate(cursor).ok_or(error::code::EIO)?;
-            cursor += (PageEntry::PAGE_SIZE - cursor % PageEntry::PAGE_SIZE).min(end - cursor);
+            let (_, vma) = self
+                .vmas
+                .range(..=cursor)
+                .next_back()
+                .filter(|(_, vma)| vma.contains(cursor))
+                .ok_or(error::code::EIO)?;
+            if !vma.flags().contains(required) {
+                return Err(error::code::EIO);
+            }
+            let segment_end = vma.end().min(end);
+            let mut page = cursor;
+            while page < segment_end {
+                self.mapper.translate(page).ok_or(error::code::EIO)?;
+                page +=
+                    (PageEntry::PAGE_SIZE - page % PageEntry::PAGE_SIZE).min(segment_end - page);
+            }
+            cursor = segment_end;
         }
         Ok(())
     }
@@ -717,5 +793,53 @@ mod tests {
         assert_eq!(state.find_free_range(0, 16 * P, P, P), Some(0));
         assert_eq!(state.find_free_range(0, 16 * P, 2 * P, 2 * P), Some(4 * P));
         assert_eq!(state.find_free_range(P, 3 * P, P, P), None);
+    }
+
+    #[test]
+    fn protect_image_mirrors_permissions_into_split_vmas() {
+        let fixture = Fixture::new([FrameState::Free; 16]);
+        let allocator = fixture.frame_allocator();
+        let mut state = AddressSpaceState::new(allocator).unwrap();
+        let base = 0x10000;
+        let rw = MemFlags::READ | MemFlags::WRITE | MemFlags::USER;
+        let rx = MemFlags::READ | MemFlags::EXECUTE | MemFlags::USER;
+        state.load_image_range(base, 4 * P, rw).unwrap();
+        assert_eq!(state.vmas.len(), 1);
+
+        // Narrow the middle two pages to RX, as the loader does per segment.
+        state.protect_image(base + P, 2 * P, rx).unwrap();
+        assert_eq!(state.vmas.len(), 3);
+        assert_eq!(state.vmas[&base].flags(), rw);
+        assert_eq!(state.vmas[&base].end(), base + P);
+        assert_eq!(state.vmas[&(base + P)].flags(), rx);
+        assert_eq!(state.vmas[&(base + P)].end(), base + 3 * P);
+        assert_eq!(state.vmas[&(base + 3 * P)].flags(), rw);
+        assert_eq!(state.vmas[&(base + 3 * P)].end(), base + 4 * P);
+
+        // The VMA now agrees with the leaves: kernel-side writes into the RX
+        // segment are refused (and a user store fault is not COW-repaired).
+        assert_eq!(state.write_image(base + P, &[0x11]), Err(error::code::EIO));
+        assert_eq!(state.zero_image(base + P, P), Err(error::code::EIO));
+        let mut byte = [0u8; 1];
+        assert!(state.read_image(base + P, &mut byte).is_ok());
+        // The untouched RW fragments still accept writes.
+        assert!(state.write_image(base, &[0x5a]).is_ok());
+        assert!(state.write_image(base + 3 * P, &[0xa5]).is_ok());
+
+        // Whole-range NONE keeps one VMA spanning the allocation; restoring
+        // RX re-splits it without losing coverage.
+        state.protect_image(base, 4 * P, MemFlags::USER).unwrap();
+        assert_eq!(state.vmas.len(), 1);
+        assert_eq!(state.vmas[&base].flags(), MemFlags::USER);
+        assert!(state.write_image(base, &[1]).is_err());
+        state.protect_image(base + P, 2 * P, rx).unwrap();
+        assert_eq!(state.vmas.len(), 3);
+
+        // Releasing the image removes every fragment, not only the head, and
+        // returns every frame (including the NONE-revoked outer pages).
+        state.release_image(base, 4 * P);
+        assert!(state.vmas.is_empty());
+        drop(state);
+        assert_eq!(allocator.frame_stats().unwrap().free, 16);
     }
 }

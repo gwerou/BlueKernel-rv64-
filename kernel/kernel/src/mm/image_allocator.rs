@@ -25,11 +25,13 @@
 //! happens on the inactive table before the address space is published to a
 //! user thread.
 //!
-//! The page table is the live permission authority: a `translate` (and thus
-//! `read`/`write`/`zero`) succeeds only while a leaf is valid, so a
-//! NONE-revoked range correctly rejects access even though its backing PFN is
-//! retained for a later non-NONE reprotect. The VMA is a bounds reservation,
-//! not a duplicate per-page permission record.
+//! Both the page table and the VMA tree carry the live permissions: a
+//! `translate` (and thus `read`/`write`/`zero`) succeeds only while a leaf is
+//! valid, so a NONE-revoked range correctly rejects access even though its
+//! backing PFN is retained for a later non-NONE reprotect, and `set_permissions`
+//! splits the allocation's VMA so its flags mirror each segment (RX code is not
+//! writable in the VMA either — fault handlers check the VMA before repairing
+//! a store as COW).
 
 #![cfg(paging)]
 
