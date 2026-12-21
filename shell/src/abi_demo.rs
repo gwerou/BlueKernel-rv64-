@@ -940,7 +940,7 @@ struct Rlimit {
 const SC_OPEN_MAX: usize = 4;
 const SC_VERSION: usize = 29;
 const SC_PAGESIZE: usize = 30;
-const SC_NPROCESSORS_ONLN: usize = 58;
+const SC_NPROCESSORS_ONLN: usize = 84;
 const SC_PHYS_PAGES: usize = 85;
 
 /// `RLIMIT_NOFILE` from the shared Linux numbering.
