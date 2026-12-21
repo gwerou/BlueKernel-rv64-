@@ -309,9 +309,8 @@ s! {
         size: [u8; crate::__SIZEOF_PTHREAD_RWLOCK_T],
     }
 
-    // BlueOS uses 32-bit `long` (`c_long = i32`), so `pthread_mutexattr_t`
-    // aligns to 4 on all targets including 64-bit. This matches the librs
-    // `MutexAttr` struct which is `#[repr(C)]` with `c_int` fields.
+    // BlueOS keeps `pthread_mutexattr_t` 4-byte aligned on 64-bit targets to
+    // match the librs `MutexAttr` struct, whose fields are all `c_int`.
     #[cfg_attr(
         any(
             target_pointer_width = "32",

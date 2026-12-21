@@ -42,8 +42,8 @@ pub struct FramebufferBitfield {
 pub struct FramebufferFixedInfo {
     /// Identification string.
     pub id: [libc::c_char; 16],
-    /// Start of framebuffer memory, represented as BlueOS `c_ulong` (`u32`).
-    pub smem_start: u32,
+    /// Start of framebuffer memory, represented as BlueOS `c_ulong`.
+    pub smem_start: libc::c_ulong,
     /// Framebuffer memory length in bytes.
     pub smem_len: u32,
     /// Framebuffer type.
@@ -60,8 +60,8 @@ pub struct FramebufferFixedInfo {
     pub ywrapstep: u16,
     /// Bytes per line.
     pub line_length: u32,
-    /// Start of memory-mapped I/O, represented as BlueOS `c_ulong` (`u32`).
-    pub mmio_start: u32,
+    /// Start of memory-mapped I/O, represented as BlueOS `c_ulong`.
+    pub mmio_start: libc::c_ulong,
     /// Memory-mapped I/O length in bytes.
     pub mmio_len: u32,
     /// Accelerator identifier.
@@ -150,6 +150,9 @@ pub struct FramebufferFlushRect {
 
 const _: [(); 12] = [(); core::mem::size_of::<FramebufferBitfield>()];
 const _: [(); 16] = [(); core::mem::size_of::<FramebufferFlushRect>()];
+#[cfg(target_pointer_width = "64")]
+const _: [(); 96] = [(); core::mem::size_of::<FramebufferFixedInfo>()];
+#[cfg(target_pointer_width = "32")]
 const _: [(); 80] = [(); core::mem::size_of::<FramebufferFixedInfo>()];
 const _: [(); 160] = [(); core::mem::size_of::<FramebufferVariableInfo>()];
 
@@ -360,17 +363,17 @@ impl<T: FramebufferOps + 'static> Device for FramebufferDevice<T> {
 
     fn ioctl(&self, request: u32, arg: usize) -> Result<(), ErrorKind> {
         match request {
-            req if req == FBIOGET_FSCREENINFO => {
+            req if req == FBIOGET_FSCREENINFO as u32 => {
                 let fixed_info = self.ops.read().fixed_info()?;
                 unsafe { store_user_fixed_info(arg as *mut FramebufferFixedInfo, &fixed_info) }
             }
-            req if req == FBIOGET_VSCREENINFO => {
+            req if req == FBIOGET_VSCREENINFO as u32 => {
                 let variable_info = self.ops.read().variable_info()?;
                 unsafe {
                     store_user_variable_info(arg as *mut FramebufferVariableInfo, &variable_info)
                 }
             }
-            req if req == BKFBIO_FLUSH_RECT => {
+            req if req == BKFBIO_FLUSH_RECT as u32 => {
                 if arg == 0 {
                     return Err(ErrorKind::InvalidInput);
                 }
@@ -382,7 +385,7 @@ impl<T: FramebufferOps + 'static> Device for FramebufferDevice<T> {
                     .write()
                     .flush_rect(rect.x, rect.y, rect.width, rect.height)
             }
-            req if req == FBIOPAN_DISPLAY => {
+            req if req == FBIOPAN_DISPLAY as u32 => {
                 // The argument is an `fb_var_screeninfo` whose `yoffset` picks
                 // the frame to show; the caller may have drawn straight into
                 // mapped pages, so this has to be `pan`, not `flush` (a mapped
@@ -392,7 +395,7 @@ impl<T: FramebufferOps + 'static> Device for FramebufferDevice<T> {
                     unsafe { load_user_variable_info(arg as *const FramebufferVariableInfo)? };
                 self.ops.write().pan(requested_info.yoffset)
             }
-            req if req == FBIOPUT_VSCREENINFO => {
+            req if req == FBIOPUT_VSCREENINFO as u32 => {
                 let requested_info =
                     unsafe { load_user_variable_info(arg as *const FramebufferVariableInfo)? };
                 let effective_info = self.ops.write().set_variable_info(&requested_info)?;

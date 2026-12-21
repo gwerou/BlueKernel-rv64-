@@ -33,15 +33,18 @@ use super::vfs_syscalls;
 use crate::mm::user_access;
 use libc::c_int;
 
-/// `fb_fix_screeninfo` is 80 bytes on BlueOS' 32-bit `c_ulong`.
+/// `fb_fix_screeninfo` is 96 bytes on LP64 rv64 and 80 bytes on 32-bit targets.
 pub const FBIOGET_FSCREENINFO: u32 = 0x4602;
-/// `fb_var_screeninfo` is 160 bytes on BlueOS' 32-bit `c_ulong`.
+/// `fb_var_screeninfo` is 160 bytes.
 pub const FBIOGET_VSCREENINFO: u32 = 0x4600;
 pub const FBIOPUT_VSCREENINFO: u32 = 0x4601;
 pub const FBIOPAN_DISPLAY: u32 = 0x4606;
 /// BlueKernel extension: transfer/flush one changed visible-frame rectangle.
 pub const BKFBIO_FLUSH_RECT: u32 = 0x46F0;
 
+#[cfg(target_pointer_width = "64")]
+const FIXED_LEN: usize = 96;
+#[cfg(target_pointer_width = "32")]
 const FIXED_LEN: usize = 80;
 const VAR_LEN: usize = 160;
 const RECT_LEN: usize = 16;

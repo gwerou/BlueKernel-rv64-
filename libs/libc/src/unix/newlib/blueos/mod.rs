@@ -541,8 +541,11 @@ const _: [(); 0x4601] = [(); FBIOPUT_VSCREENINFO as usize];
 const _: [(); 0x4602] = [(); FBIOGET_FSCREENINFO as usize];
 const _: [(); 0x4606] = [(); FBIOPAN_DISPLAY as usize];
 const _: [(); 12] = [(); mem::size_of::<fb_bitfield>()];
-// BlueOS uses 32-bit `c_ulong` on all targets, so `fb_fix_screeninfo` is
-// always 80 bytes regardless of pointer width.
+// BlueOS follows LP64 on rv64, so `fb_fix_screeninfo` embeds two 64-bit
+// `c_ulong` fields and is 96 bytes (the 32-bit layout is 80 bytes).
+#[cfg(target_pointer_width = "64")]
+const _: [(); 96] = [(); mem::size_of::<fb_fix_screeninfo>()];
+#[cfg(target_pointer_width = "32")]
 const _: [(); 80] = [(); mem::size_of::<fb_fix_screeninfo>()];
 const _: [(); 160] = [(); mem::size_of::<fb_var_screeninfo>()];
 
