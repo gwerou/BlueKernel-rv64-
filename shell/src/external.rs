@@ -66,12 +66,13 @@ fn report_exec_failure(path: &str, errno: isize) -> ! {
     unreachable!()
 }
 
-/// Run `path` as a child process and wait for it to finish.
+/// Start `path` as a child process and return its pid without waiting.
 ///
-/// `argv` includes the command name at index 0. Returns the child's exit
-/// status (the `wait4` status word shifted down), or an error message for a
-/// failed `fork` or `wait4`.
-pub fn run(path: &str, argv: &[String]) -> Result<c_int, String> {
+/// `argv` includes the command name at index 0. This is the half of [`run`]
+/// that a caller needs when the child owns a device for the rest of the
+/// session — the framebuffer console is started this way so the shell keeps
+/// its prompt while the child paints the panel.
+pub fn spawn(path: &str, argv: &[String]) -> Result<isize, String> {
     let mut path_bytes = Vec::with_capacity(path.len() + 1);
     path_bytes.extend_from_slice(path.as_bytes());
     path_bytes.push(0);
@@ -111,9 +112,18 @@ pub fn run(path: &str, argv: &[String]) -> Result<c_int, String> {
         report_exec_failure(path, -result);
     }
 
-    // Parent. Touch the status slot after fork so the stack page holding it
-    // is made private (copy-on-write) before the kernel writes the status
-    // through `copy_to_user`.
+    Ok(pid)
+}
+
+/// Run `path` as a child process and wait for it to finish.
+///
+/// Returns the child's exit status (the `wait4` status word shifted down), or
+/// an error message for a failed `fork` or `wait4`.
+pub fn run(path: &str, argv: &[String]) -> Result<c_int, String> {
+    let pid = spawn(path, argv)?;
+    // Touch the status slot after fork so the stack page holding it is made
+    // private (copy-on-write) before the kernel writes the status through
+    // `copy_to_user`.
     let mut status: c_int = 0;
     unsafe {
         core::ptr::write_volatile(&mut status, 0);
