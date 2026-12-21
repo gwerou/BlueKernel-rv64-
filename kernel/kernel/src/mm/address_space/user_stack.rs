@@ -318,6 +318,11 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         for &(key, _, _) in &pieces {
             self.vmas.remove(&key);
         }
+        // Coalesce consecutive fragments that end up with the same flags
+        // (for example a whole-range NONE reprotect over an already split
+        // image yields one VMA again). Merging stays inside the rebuilt span;
+        // VMAs outside `[start, end)` are never joined.
+        let mut fragments: Vec<(usize, usize, MemFlags)> = Vec::new();
         for (vma_start, vma_end, old_flags) in pieces {
             let mid_start = vma_start.max(start);
             let mid_end = vma_end.min(end);
@@ -326,11 +331,20 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
                 (mid_start, mid_end, flags),
                 (mid_end, vma_end, old_flags),
             ] {
-                if fragment_start < fragment_end {
-                    let vma = Vma::new(fragment_start, fragment_end, fragment_flags)?;
-                    self.vmas.insert(fragment_start, vma);
+                if fragment_start >= fragment_end {
+                    continue;
+                }
+                match fragments.last_mut() {
+                    Some(last) if last.1 == fragment_start && last.2 == fragment_flags => {
+                        last.1 = fragment_end;
+                    }
+                    _ => fragments.push((fragment_start, fragment_end, fragment_flags)),
                 }
             }
+        }
+        for (fragment_start, fragment_end, fragment_flags) in fragments {
+            let vma = Vma::new(fragment_start, fragment_end, fragment_flags)?;
+            self.vmas.insert(fragment_start, vma);
         }
         Ok(())
     }
