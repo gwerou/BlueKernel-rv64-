@@ -26,7 +26,9 @@
 //!   input pad, and keyboard fallbacks (arrows move, Enter clicks, 1-4 switch
 //!   pages, Q exits);
 //! * display test patterns (colour bars, grayscale, RGB gradients, geometry,
-//!   pixel grid) and a double-buffered motion page with live FPS;
+//!   pixel grid) and a dirty-rect motion page with live FPS in tenths;
+//! * cursor and status updates repaint only small dirty rectangles on the
+//!   active scanout buffer instead of clearing and redrawing the whole frame;
 //! * `--smoke`: a deterministic four-page render/exit mode used by CI.
 //!
 //! It is a standalone `ET_EXEC` ELF started by the shell through
@@ -62,8 +64,21 @@ const PAGE: usize = 4096;
 /// Kernel clock ids (BlueOS native numbering, not newlib's).
 const KERNEL_CLOCK_MONOTONIC: usize = 1;
 
-/// Interactive redraw budget: events are drained on every frame.
-const FRAME_DELAY_MS: usize = 16;
+/// Idle poll delay: short enough that pointer motion never sits in a long
+/// sleep between renders, long enough not to spin a vCPU doing nothing.
+const IDLE_DELAY_MS: usize = 4;
+/// After a rendered frame, only a tiny breather so input is drained again
+/// almost immediately.
+const ACTIVE_DELAY_MS: usize = 1;
+/// Motion page frame budget: cap animation flips near 60 Hz so a fast host
+/// cannot spin the scanout path at hundreds of frames per second.
+const ANIMATION_INTERVAL_MS: u64 = 16;
+/// Fixed 2x software cursor. Keeping one scale lets the saved-background patch
+/// stay small (28x42) and cache-friendly.
+const CURSOR_SCALE: i32 = 2;
+const CURSOR_PATCH_W: usize = 14 * CURSOR_SCALE as usize;
+const CURSOR_PATCH_H: usize = 21 * CURSOR_SCALE as usize;
+const CURSOR_PATCH_LEN: usize = CURSOR_PATCH_W * CURSOR_PATCH_H;
 /// Non-interactive CI pass: one frame for each page, then exit.
 const SMOKE_FRAMES: u32 = 4;
 /// At least one click/drag segment can be changed per rendered frame.
@@ -101,7 +116,6 @@ const KEY_RIGHT: u16 = 106;
 const KEY_DOWN: u16 = 108;
 
 const SELECTED_BG: u32 = 0xff1b_3a5c;
-const HOVER_BG: u32 = 0xff1c_3352;
 const GRID_LINE: u32 = 0xff16_243c;
 
 #[panic_handler]
@@ -810,9 +824,10 @@ impl InputState {
                         self.perform_key(code, value);
                     }
                 }
-                if count < records.len() {
-                    break;
-                }
+                // The evdev bridge may hand back a single 24-byte record per
+                // read even when the buffer is much larger. Keep reading until
+                // EAGAIN so one frame consumes every queued motion event
+                // instead of needing one flip per event.
             }
         }
         self.clamp();
@@ -1109,6 +1124,10 @@ struct AppState {
     last_draw: (i32, i32),
     reset_counters: bool,
     quit: bool,
+    full_redraw: bool,
+    cursor_x: i32,
+    cursor_y: i32,
+    cursor_backup: [u32; CURSOR_PATCH_LEN],
 }
 
 impl AppState {
@@ -1131,6 +1150,10 @@ impl AppState {
             last_draw: (0, 0),
             reset_counters: false,
             quit: false,
+            full_redraw: true,
+            cursor_x: 0,
+            cursor_y: 0,
+            cursor_backup: [0u32; CURSOR_PATCH_LEN],
         }
     }
 
@@ -1156,25 +1179,19 @@ fn draw_button(
     rect: Rect,
     label: &str,
     active: bool,
-    hovered: bool,
+    _hovered: bool,
     accent: u32,
     scale: i32,
 ) {
-    let bg = if active {
-        SELECTED_BG
-    } else if hovered {
-        HOVER_BG
-    } else {
-        PANEL_ALT
-    };
-    let border = if active || hovered { accent } else { BORDER };
+    let bg = if active { SELECTED_BG } else { PANEL_ALT };
+    let border = if active { accent } else { BORDER };
     g.fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
     g.frame_rect(
         rect.x,
         rect.y,
         rect.w,
         rect.h,
-        if active || hovered { 2 } else { 1 },
+        if active { 2 } else { 1 },
         border,
     );
     if active {
@@ -1188,7 +1205,7 @@ fn draw_button(
         ty,
         scale,
         rect.w - 8,
-        if active || hovered { WHITE } else { SOFT },
+        if active { WHITE } else { SOFT },
         label,
     );
 }
@@ -1205,6 +1222,127 @@ fn push_mmss(line: &mut LineBuf, total_ms: u64) {
     line.push_u64(seconds);
 }
 
+fn push_fps_x10(line: &mut LineBuf, fps_x10: u32) {
+    line.push_usize((fps_x10 / 10) as usize);
+    line.push_byte(b'.');
+    line.push_byte(b'0' + (fps_x10 % 10) as u8);
+}
+
+fn draw_header_stats(g: &mut Gfx, l: &Layout, uptime_ms: u64, fps_x10: u32, loop_hz: u32) {
+    // Only the right half of the header carries live text; repainting this
+    // strip is cheap and never touches the title or the accent rules.
+    let area_x = l.width / 2;
+    g.fill_rect(area_x, 0, l.width - area_x, l.header_h - 7, HEADER);
+    let stats_scale = if l.large { 2 } else { 1 };
+    let mut line = LineBuf::new();
+    line.push_str("FPS ");
+    push_fps_x10(&mut line, fps_x10);
+    line.push_str(" / LOOP ");
+    line.push_usize(loop_hz as usize);
+    line.push_str(" HZ / UP ");
+    push_mmss(&mut line, uptime_ms);
+    let stats_w = text_width(line.as_str(), stats_scale);
+    let stats_x = (l.width - l.margin - stats_w).max(l.margin);
+    g.text_fit(
+        stats_x,
+        (l.header_h - 7 * stats_scale) / 2,
+        stats_scale,
+        l.width - l.margin - stats_x,
+        CYAN,
+        line.as_str(),
+    );
+}
+
+fn status_metrics(l: &Layout) -> Option<(Rect, i32, i32)> {
+    let status_top = l.nav[3].bottom() + if l.compact { 8 } else { 12 };
+    let status_bottom = l.quit.y - if l.compact { 8 } else { 12 };
+    if status_bottom - status_top < 36 {
+        return None;
+    }
+    let rect = Rect::new(
+        l.sidebar.x + if l.compact { 6 } else { 10 },
+        status_top,
+        l.sidebar.w - if l.compact { 12 } else { 20 },
+        status_bottom - status_top,
+    );
+    let scale = if l.large { 2 } else { 1 };
+    let step = 7 * scale + if l.compact { 5 } else { 7 };
+    Some((rect, scale, step))
+}
+
+fn draw_status_line(g: &mut Gfx, l: &Layout, input: &InputState, index: i32) {
+    let Some((rect, scale, step)) = status_metrics(l) else {
+        return;
+    };
+    let x = rect.x + 8;
+    let max_w = rect.w - 16;
+    let y = rect.y + 8 + index * step;
+    if index == 5 && y + 7 * scale > rect.bottom() - 4 {
+        return;
+    }
+    if index == 6 && rect.y + 8 + 7 * step > rect.bottom() - 4 {
+        return;
+    }
+    let clear_h = if index == 6 { 7 * scale + 4 } else { step };
+    g.fill_rect(x, y - 2, max_w, clear_h, PANEL_ALT);
+    let mut line = LineBuf::new();
+    match index {
+        0 => {
+            line.push_str("POINTER ");
+            line.push_str(if input.nodes > 0 { "READY" } else { "NO INPUT" });
+            g.text_fit(
+                x,
+                y,
+                scale,
+                max_w,
+                if input.nodes > 0 { GREEN } else { RED },
+                line.as_str(),
+            );
+        }
+        1 => {
+            line.push_str("X ");
+            line.push_usize(input.x.max(0) as usize);
+            line.push_str(" Y ");
+            line.push_usize(input.y.max(0) as usize);
+            g.text_fit(x, y, scale, max_w, SOFT, line.as_str());
+        }
+        2 => {
+            line.push_str("EVENTS ");
+            line.push_usize(input.events as usize);
+            g.text_fit(x, y, scale, max_w, SOFT, line.as_str());
+        }
+        3 => {
+            line.push_str("CLICKS ");
+            line.push_usize(input.clicks as usize);
+            g.text_fit(x, y, scale, max_w, SOFT, line.as_str());
+        }
+        4 => {
+            line.push_str("NODES ");
+            line.push_usize(input.nodes);
+            g.text_fit(x, y, scale, max_w, SOFT, line.as_str());
+        }
+        5 => {
+            line.push_str("KEY ");
+            line.push_usize(input.last_key as usize);
+            g.text_fit(x, y, scale, max_w, MUTED, line.as_str());
+        }
+        _ => {
+            g.text_fit(x, y, scale, max_w, MUTED, "ARROWS MOVE");
+        }
+    }
+}
+
+fn draw_status_panel(g: &mut Gfx, l: &Layout, input: &InputState) {
+    let Some((rect, _, _)) = status_metrics(l) else {
+        return;
+    };
+    g.fill_rect(rect.x, rect.y, rect.w, rect.h, PANEL_ALT);
+    g.frame_rect(rect.x, rect.y, rect.w, rect.h, 1, BORDER);
+    for index in 0..=6 {
+        draw_status_line(g, l, input, index);
+    }
+}
+
 fn draw_chrome(
     g: &mut Gfx,
     l: &Layout,
@@ -1213,9 +1351,10 @@ fn draw_chrome(
     sys: &SysInfo,
     input: &InputState,
     uptime_ms: u64,
-    fps: u32,
-    flips: u64,
+    fps_x10: u32,
+    loop_hz: u32,
 ) {
+    let _ = (info, sys);
     g.clear(BG);
     g.fill_rect(0, 0, l.width, l.header_h, HEADER);
     g.fill_rect(0, l.header_h - 4, l.width, 4, CYAN);
@@ -1232,22 +1371,7 @@ fn draw_chrome(
     let title = "BLUEKERNEL RV64 / TEST CONSOLE";
     g.text_fit(l.margin, title_y, title_scale, l.width / 2, WHITE, title);
 
-    let stats_scale = if l.large { 2 } else { 1 };
-    let mut line = LineBuf::new();
-    line.push_str("FPS ");
-    line.push_usize(fps as usize);
-    line.push_str(" / UP ");
-    push_mmss(&mut line, uptime_ms);
-    let stats_w = text_width(line.as_str(), stats_scale);
-    let stats_x = (l.width - l.margin - stats_w).max(l.margin);
-    g.text_fit(
-        stats_x,
-        (l.header_h - 7 * stats_scale) / 2,
-        stats_scale,
-        l.width - l.margin - stats_x,
-        CYAN,
-        line.as_str(),
-    );
+    draw_header_stats(g, l, uptime_ms, fps_x10, loop_hz);
 
     // Sidebar panel.
     g.fill_rect(l.sidebar.x, l.sidebar.y, l.sidebar.w, l.sidebar.h, PANEL);
@@ -1266,16 +1390,7 @@ fn draw_chrome(
     for (index, &label) in nav_labels.iter().enumerate() {
         let rect = l.nav[index];
         let active = state.page as usize == index;
-        let hovered = rect.contains(input.x, input.y);
-        draw_button(
-            g,
-            rect,
-            label,
-            active,
-            hovered,
-            nav_accents[index],
-            nav_scale,
-        );
+        draw_button(g, rect, label, active, false, nav_accents[index], nav_scale);
         let mut number = LineBuf::new();
         number.push_str("0");
         number.push_usize(index + 1);
@@ -1289,101 +1404,41 @@ fn draw_chrome(
         );
     }
 
-    let status_top = l.nav[3].bottom() + if l.compact { 8 } else { 12 };
-    let status_bottom = l.quit.y - if l.compact { 8 } else { 12 };
-    if status_bottom - status_top >= 36 {
-        let rect = Rect::new(
-            l.sidebar.x + if l.compact { 6 } else { 10 },
-            status_top,
-            l.sidebar.w - if l.compact { 12 } else { 20 },
-            status_bottom - status_top,
-        );
-        g.fill_rect(rect.x, rect.y, rect.w, rect.h, PANEL_ALT);
-        g.frame_rect(rect.x, rect.y, rect.w, rect.h, 1, BORDER);
-        let scale = if l.large { 2 } else { 1 };
-        let step = 7 * scale + if l.compact { 5 } else { 7 };
-        let x = rect.x + 8;
-        let max_w = rect.w - 16;
-        let mut y = rect.y + 8;
+    draw_status_panel(g, l, input);
 
-        line = LineBuf::new();
-        line.push_str("POINTER ");
-        line.push_str(if input.nodes > 0 { "READY" } else { "NO INPUT" });
-        g.text_fit(
-            x,
-            y,
-            scale,
-            max_w,
-            if input.nodes > 0 { GREEN } else { RED },
-            line.as_str(),
-        );
-        y += step;
-
-        line = LineBuf::new();
-        line.push_str("X ");
-        line.push_usize(input.x.max(0) as usize);
-        line.push_str(" Y ");
-        line.push_usize(input.y.max(0) as usize);
-        g.text_fit(x, y, scale, max_w, SOFT, line.as_str());
-        y += step;
-
-        line = LineBuf::new();
-        line.push_str("EVENTS ");
-        line.push_usize(input.events as usize);
-        g.text_fit(x, y, scale, max_w, SOFT, line.as_str());
-        y += step;
-
-        line = LineBuf::new();
-        line.push_str("CLICKS ");
-        line.push_usize(input.clicks as usize);
-        g.text_fit(x, y, scale, max_w, SOFT, line.as_str());
-        y += step;
-
-        line = LineBuf::new();
-        line.push_str("NODES ");
-        line.push_usize(input.nodes);
-        g.text_fit(x, y, scale, max_w, SOFT, line.as_str());
-        y += step;
-
-        if y + 7 * scale <= rect.bottom() - 4 {
-            line = LineBuf::new();
-            line.push_str("KEY ");
-            line.push_usize(input.last_key as usize);
-            g.text_fit(x, y, scale, max_w, MUTED, line.as_str());
-        }
-        if y + 2 * step <= rect.bottom() - 4 {
-            g.text_fit(x, y + step, scale, max_w, MUTED, "ARROWS MOVE");
-        }
-    }
-
-    let quit_hovered = l.quit.contains(input.x, input.y);
     draw_button(
         g,
         l.quit,
         "QUIT TEST",
         false,
-        quit_hovered,
+        false,
         RED,
         if l.large { 2 } else { 1 },
     );
-
-    // A tiny real mode line under the header keeps the footer free for actions.
-    let _ = info;
 }
 
-fn draw_dashboard(
-    g: &mut Gfx,
-    l: &Layout,
-    state: &AppState,
-    info: &FbInfo,
-    sys: &SysInfo,
-    input: &InputState,
-    uptime_ms: u64,
-    fps: u32,
-    frame: u64,
-    flips: u64,
-    yoffset: usize,
-) {
+fn dash_metrics(l: &Layout) -> (i32, i32, i32, i32, i32) {
+    let pad = if l.compact {
+        8
+    } else if l.large {
+        18
+    } else {
+        12
+    };
+    let title_s = if l.large { 2 } else { 1 };
+    let big_s = if l.large { 3 } else { 2 };
+    let line_s = if l.large { 2 } else { 1 };
+    let step = if l.large {
+        28
+    } else if l.compact {
+        12
+    } else {
+        20
+    };
+    (pad, title_s, big_s, line_s, step)
+}
+
+fn draw_dashboard_title(g: &mut Gfx, l: &Layout) {
     let title_scale = if l.large {
         3
     } else if l.compact {
@@ -1391,6 +1446,7 @@ fn draw_dashboard(
     } else {
         2
     };
+    g.fill_rect(l.main.x, l.main.y, l.main.w, l.page_title_h, BG);
     g.text_fit(
         l.main.x,
         l.main.y,
@@ -1410,326 +1466,350 @@ fn draw_dashboard(
             tag,
         );
     }
+}
 
-    let pad = if l.compact {
-        8
-    } else if l.large {
-        18
-    } else {
-        12
-    };
-    let title_s = if l.large { 2 } else { 1 };
-    let big_s = if l.large { 3 } else { 2 };
-    let line_s = if l.large { 2 } else { 1 };
-    let step = if l.large {
-        28
-    } else if l.compact {
-        12
-    } else {
-        20
-    };
+fn draw_dashboard_card0(g: &mut Gfx, l: &Layout, info: &FbInfo, yoffset: usize) {
+    let (pad, title_s, big_s, line_s, step) = dash_metrics(l);
     let swatch_colors = [WHITE, YELLOW, CYAN, GREEN, PINK, RED, BLUE, 0xff00_0000];
+    let c = l.dash_cards[0];
+    g.fill_rect(c.x, c.y, c.w, c.h, PANEL);
+    g.frame_rect(c.x, c.y, c.w, c.h, 2, BORDER);
+    g.fill_rect(c.x + 2, c.y + 2, 4, c.h - 4, CYAN);
+    let x = c.x + pad + 6;
+    let max_w = c.w - 2 * pad - 6;
+    let mut y = c.y + pad;
+    g.text_fit(x, y, title_s, max_w, CYAN, "DISPLAY / FRAMEBUFFER");
+    y += 7 * title_s + if l.compact { 4 } else { 8 };
+    let mut line = LineBuf::new();
+    line.push_usize(info.width as usize);
+    line.push_byte(b'X');
+    line.push_usize(info.height as usize);
+    line.push_str(" / ");
+    line.push_usize(info.bpp as usize);
+    line.push_str("BPP");
+    g.text_fit(x, y, big_s, max_w, WHITE, line.as_str());
+    y += 7 * big_s + if l.compact { 4 } else { 8 };
 
-    // ---- Card 0: display ----
-    {
-        let c = l.dash_cards[0];
-        g.fill_rect(c.x, c.y, c.w, c.h, PANEL);
-        g.frame_rect(c.x, c.y, c.w, c.h, 2, BORDER);
-        g.fill_rect(c.x + 2, c.y + 2, 4, c.h - 4, CYAN);
-        let x = c.x + pad + 6;
-        let max_w = c.w - 2 * pad - 6;
-        let mut y = c.y + pad;
-        g.text_fit(x, y, title_s, max_w, CYAN, "DISPLAY / FRAMEBUFFER");
-        y += 7 * title_s + if l.compact { 4 } else { 8 };
-        let mut line = LineBuf::new();
-        line.push_usize(info.width as usize);
-        line.push_byte(b'X');
-        line.push_usize(info.height as usize);
-        line.push_str(" / ");
-        line.push_usize(info.bpp as usize);
-        line.push_str("BPP");
-        g.text_fit(x, y, big_s, max_w, WHITE, line.as_str());
-        y += 7 * big_s + if l.compact { 4 } else { 8 };
+    line = LineBuf::new();
+    line.push_str("STRIDE ");
+    line.push_usize(info.stride_bytes());
+    line.push_str(" B / ");
+    line.push_usize(info.line);
+    line.push_str(" PX");
+    g.text_fit(x, y, line_s, max_w, SOFT, line.as_str());
+    y += step;
 
-        line = LineBuf::new();
-        line.push_str("STRIDE ");
-        line.push_usize(info.stride_bytes());
-        line.push_str(" B / ");
-        line.push_usize(info.line);
-        line.push_str(" PX");
-        g.text_fit(x, y, line_s, max_w, SOFT, line.as_str());
-        y += step;
+    line = LineBuf::new();
+    line.push_str("SMEM ");
+    line.push_u64(info.smem_mb());
+    line.push_str(" MB / YVIRT ");
+    line.push_usize(info.yres_virtual as usize);
+    g.text_fit(x, y, line_s, max_w, SOFT, line.as_str());
+    y += step;
 
-        line = LineBuf::new();
-        line.push_str("SMEM ");
-        line.push_u64(info.smem_mb());
-        line.push_str(" MB / YVIRT ");
-        line.push_usize(info.yres_virtual as usize);
-        g.text_fit(x, y, line_s, max_w, SOFT, line.as_str());
-        y += step;
-
-        line = LineBuf::new();
-        if info.double_buffered {
-            line.push_str("BUFFER DOUBLE 2X / YOFF ");
-        } else {
-            line.push_str("BUFFER SINGLE / YOFF ");
-        }
-        line.push_usize(yoffset);
-        g.text_fit(
-            x,
-            y,
-            line_s,
-            max_w,
-            if info.double_buffered { GREEN } else { YELLOW },
-            line.as_str(),
-        );
-        y += step;
-
-        line = LineBuf::new();
-        line.push_str("DRIVER ");
-        line.push_str(info.driver_id());
-        line.push_str(" / MMAP SHARED");
-        g.text_fit(x, y, line_s, max_w, MUTED, line.as_str());
-
-        let swatch_h = if l.compact {
-            14
-        } else if l.large {
-            34
-        } else {
-            22
-        };
-        let swatch_y = c.bottom() - pad - swatch_h - 12;
-        if swatch_y > y + step {
-            let sw = max_w / swatch_colors.len() as i32;
-            for (index, &color) in swatch_colors.iter().enumerate() {
-                let w = if index + 1 == swatch_colors.len() {
-                    max_w - sw * index as i32
-                } else {
-                    sw
-                };
-                g.fill_rect(x + index as i32 * sw, swatch_y, w, swatch_h, color);
-            }
-            g.frame_rect(x - 1, swatch_y - 1, max_w + 2, swatch_h + 2, 1, BORDER);
-            g.text_fit(
-                x,
-                swatch_y + swatch_h + 2,
-                1,
-                max_w,
-                MUTED,
-                "BGRX8888 / 8 COLOUR PROOF",
-            );
-        }
+    line = LineBuf::new();
+    if info.double_buffered {
+        line.push_str("BUFFER DOUBLE 2X / YOFF ");
+    } else {
+        line.push_str("BUFFER SINGLE / YOFF ");
     }
+    line.push_usize(yoffset);
+    g.text_fit(
+        x,
+        y,
+        line_s,
+        max_w,
+        if info.double_buffered { GREEN } else { YELLOW },
+        line.as_str(),
+    );
+    y += step;
 
-    // ---- Card 1: memory ----
-    {
-        let c = l.dash_cards[1];
-        g.fill_rect(c.x, c.y, c.w, c.h, PANEL);
-        g.frame_rect(c.x, c.y, c.w, c.h, 2, BORDER);
-        g.fill_rect(c.x + 2, c.y + 2, 4, c.h - 4, GREEN);
-        let x = c.x + pad + 6;
-        let max_w = c.w - 2 * pad - 6;
-        let mut y = c.y + pad;
-        g.text_fit(x, y, title_s, max_w, GREEN, "MEMORY / LIVE PROC");
-        y += 7 * title_s + if l.compact { 4 } else { 8 };
+    line = LineBuf::new();
+    line.push_str("DRIVER ");
+    line.push_str(info.driver_id());
+    line.push_str(" / MMAP SHARED");
+    g.text_fit(x, y, line_s, max_w, MUTED, line.as_str());
 
-        let used_mb = sys.mem_used_kb / 1024;
-        let total_mb = sys.mem_total_kb / 1024;
-        let avail_mb = sys.mem_avail_kb / 1024;
-        let max_mb = sys.mem_max_kb / 1024;
-        let percent = sys
-            .mem_used_kb
-            .saturating_mul(100)
-            .checked_div(sys.mem_total_kb)
-            .unwrap_or(0)
-            .min(100);
-        let mut line = LineBuf::new();
-        if sys.mem_valid {
-            line.push_u64(used_mb);
-            line.push_str(" / ");
-            line.push_u64(total_mb);
-            line.push_str(" MB");
-        } else {
-            line.push_str("PROC MEMINFO N/A");
-        }
-        g.text_fit(x, y, big_s, max_w, WHITE, line.as_str());
-        y += 7 * big_s + if l.compact { 4 } else { 8 };
-
-        line = LineBuf::new();
-        line.push_str("AVAILABLE ");
-        line.push_u64(avail_mb);
-        line.push_str(" MB");
-        g.text_fit(x, y, line_s, max_w, SOFT, line.as_str());
-        y += step;
-
-        line = LineBuf::new();
-        line.push_str("MAX USED ");
-        line.push_u64(max_mb);
-        line.push_str(" MB / ");
-        line.push_usize(percent as usize);
-        line.push_str("%");
-        g.text_fit(x, y, line_s, max_w, SOFT, line.as_str());
-        y += step;
-
-        line = LineBuf::new();
-        line.push_str("TOTAL ");
-        line.push_u64(total_mb);
-        line.push_str(" MB / SOURCE /PROC/MEMINFO");
-        g.text_fit(x, y, line_s, max_w, MUTED, line.as_str());
-        y += step;
-
-        let bar_h = if l.compact {
-            12
-        } else if l.large {
-            26
-        } else {
-            18
-        };
-        let bar_y = (c.bottom() - pad - bar_h).min(y + 4);
-        if bar_y > y {
-            g.fill_rect(x, bar_y, max_w, bar_h, SECTION);
-            g.frame_rect(x, bar_y, max_w, bar_h, 1, BORDER);
-            let fill_w = ((max_w - 4) as u64 * percent / 100) as i32;
-            if fill_w > 0 {
-                g.fill_rect(x + 2, bar_y + 2, fill_w, bar_h - 4, GREEN);
-            }
-        }
-    }
-
-    // ---- Card 2: CPU / uptime / input ----
-    {
-        let c = l.dash_cards[2];
-        g.fill_rect(c.x, c.y, c.w, c.h, PANEL);
-        g.frame_rect(c.x, c.y, c.w, c.h, 2, BORDER);
-        g.fill_rect(c.x + 2, c.y + 2, 4, c.h - 4, PURPLE);
-        let x = c.x + pad + 6;
-        let max_w = c.w - 2 * pad - 6;
-        let mut y = c.y + pad;
-        g.text_fit(x, y, title_s, max_w, PURPLE, "CPU / UPTIME / INPUT");
-        y += 7 * title_s + if l.compact { 4 } else { 8 };
-        let mut line = LineBuf::new();
-        if sys.cpu_valid {
-            line.push_usize(sys.cpu_count);
-            line.push_str(" HARTS ONLINE");
-        } else {
-            line.push_str("CPU INFO N/A");
-        }
-        g.text_fit(x, y, big_s, max_w, WHITE, line.as_str());
-        y += 7 * big_s + if l.compact { 4 } else { 8 };
-
-        line = LineBuf::new();
-        line.push_str("UPTIME ");
-        push_mmss(&mut line, uptime_ms);
-        g.text_fit(x, y, line_s, max_w, SOFT, line.as_str());
-        y += step;
-
-        line = LineBuf::new();
-        line.push_str("FPS ");
-        line.push_usize(fps as usize);
-        line.push_str(" / FRAME ");
-        line.push_u64(frame);
-        line.push_str(" / FLIP ");
-        line.push_u64(flips);
-        g.text_fit(x, y, line_s, max_w, SOFT, line.as_str());
-        y += step;
-
-        line = LineBuf::new();
-        line.push_str("INPUT ");
-        line.push_usize(input.nodes);
-        line.push_str(" NODES / EVENTS ");
-        line.push_usize(input.events as usize);
-        g.text_fit(x, y, line_s, max_w, SOFT, line.as_str());
-        y += step;
-
-        line = LineBuf::new();
-        line.push_str("CLICKS ");
-        line.push_usize(input.clicks as usize);
-        line.push_str(" / LAST KEY ");
-        line.push_usize(input.last_key as usize);
-        g.text_fit(x, y, line_s, max_w, MUTED, line.as_str());
-        y += step;
-
-        g.text_fit(x, y, line_s, max_w, MUTED, "SOURCE /PROC/STAT + CLOCK");
-    }
-
-    // ---- Card 3: kernel / version ----
-    {
-        let c = l.dash_cards[3];
-        g.fill_rect(c.x, c.y, c.w, c.h, PANEL);
-        g.frame_rect(c.x, c.y, c.w, c.h, 2, BORDER);
-        g.fill_rect(c.x + 2, c.y + 2, 4, c.h - 4, YELLOW);
-        let x = c.x + pad + 6;
-        let max_w = c.w - 2 * pad - 6;
-        let mut y = c.y + pad;
-        g.text_fit(x, y, title_s, max_w, YELLOW, "KERNEL / REAL VERSION");
-        y += 7 * title_s + if l.compact { 4 } else { 8 };
-        let short = sys.short_version();
-        g.text_fit(
-            x,
-            y,
-            big_s,
-            max_w,
-            WHITE,
-            if short.is_empty() {
-                "VERSION N/A"
+    let swatch_h = if l.compact {
+        14
+    } else if l.large {
+        34
+    } else {
+        22
+    };
+    let swatch_y = c.bottom() - pad - swatch_h - 12;
+    if swatch_y > y + step {
+        let sw = max_w / swatch_colors.len() as i32;
+        for (index, &color) in swatch_colors.iter().enumerate() {
+            let w = if index + 1 == swatch_colors.len() {
+                max_w - sw * index as i32
             } else {
-                short
-            },
+                sw
+            };
+            g.fill_rect(x + index as i32 * sw, swatch_y, w, swatch_h, color);
+        }
+        g.frame_rect(x - 1, swatch_y - 1, max_w + 2, swatch_h + 2, 1, BORDER);
+        g.text_fit(
+            x,
+            swatch_y + swatch_h + 2,
+            1,
+            max_w,
+            MUTED,
+            "BGRX8888 / 8 COLOUR PROOF",
         );
-        y += 7 * big_s + if l.compact { 4 } else { 8 };
-
-        let mut line = LineBuf::new();
-        line.push_str("VERSION ");
-        line.push_str(sys.version_str());
-        g.text_fit(x, y, line_s, max_w, SOFT, line.as_str());
-        y += step;
-
-        line = LineBuf::new();
-        line.push_str("CMDLINE ");
-        let cmdline = sys.cmdline_str();
-        line.push_str(if cmdline.is_empty() {
-            "(EMPTY)"
-        } else {
-            cmdline
-        });
-        g.text_fit(x, y, line_s, max_w, SOFT, line.as_str());
-        y += step;
-
-        line = LineBuf::new();
-        line.push_str("DISPLAY ");
-        line.push_str(info.driver_id());
-        line.push_str(" / 2D BGRX8888");
-        g.text_fit(x, y, line_s, max_w, MUTED, line.as_str());
-        y += step;
-
-        line = LineBuf::new();
-        line.push_str("SESSION ELAPSED ");
-        push_mmss(&mut line, uptime_ms);
-        g.text_fit(x, y, line_s, max_w, MUTED, line.as_str());
-        y += step;
-
-        g.text_fit(x, y, line_s, max_w, MUTED, "SOURCE /PROC/VERSION + CMDLINE");
     }
+}
 
-    // Quick action row.
+fn draw_dashboard_card1(g: &mut Gfx, l: &Layout, sys: &SysInfo) {
+    let (pad, title_s, big_s, line_s, step) = dash_metrics(l);
+    let c = l.dash_cards[1];
+    g.fill_rect(c.x, c.y, c.w, c.h, PANEL);
+    g.frame_rect(c.x, c.y, c.w, c.h, 2, BORDER);
+    g.fill_rect(c.x + 2, c.y + 2, 4, c.h - 4, GREEN);
+    let x = c.x + pad + 6;
+    let max_w = c.w - 2 * pad - 6;
+    let mut y = c.y + pad;
+    g.text_fit(x, y, title_s, max_w, GREEN, "MEMORY / LIVE PROC");
+    y += 7 * title_s + if l.compact { 4 } else { 8 };
+
+    let used_mb = sys.mem_used_kb / 1024;
+    let total_mb = sys.mem_total_kb / 1024;
+    let avail_mb = sys.mem_avail_kb / 1024;
+    let max_mb = sys.mem_max_kb / 1024;
+    let percent = sys
+        .mem_used_kb
+        .saturating_mul(100)
+        .checked_div(sys.mem_total_kb)
+        .unwrap_or(0)
+        .min(100);
+    let mut line = LineBuf::new();
+    if sys.mem_valid {
+        line.push_u64(used_mb);
+        line.push_str(" / ");
+        line.push_u64(total_mb);
+        line.push_str(" MB");
+    } else {
+        line.push_str("PROC MEMINFO N/A");
+    }
+    g.text_fit(x, y, big_s, max_w, WHITE, line.as_str());
+    y += 7 * big_s + if l.compact { 4 } else { 8 };
+
+    line = LineBuf::new();
+    line.push_str("AVAILABLE ");
+    line.push_u64(avail_mb);
+    line.push_str(" MB");
+    g.text_fit(x, y, line_s, max_w, SOFT, line.as_str());
+    y += step;
+
+    line = LineBuf::new();
+    line.push_str("MAX USED ");
+    line.push_u64(max_mb);
+    line.push_str(" MB / ");
+    line.push_usize(percent as usize);
+    line.push_str("%");
+    g.text_fit(x, y, line_s, max_w, SOFT, line.as_str());
+    y += step;
+
+    line = LineBuf::new();
+    line.push_str("TOTAL ");
+    line.push_u64(total_mb);
+    line.push_str(" MB / SOURCE /PROC/MEMINFO");
+    g.text_fit(x, y, line_s, max_w, MUTED, line.as_str());
+    y += step;
+
+    let bar_h = if l.compact {
+        12
+    } else if l.large {
+        26
+    } else {
+        18
+    };
+    let bar_y = (c.bottom() - pad - bar_h).min(y + 4);
+    if bar_y > y {
+        g.fill_rect(x, bar_y, max_w, bar_h, SECTION);
+        g.frame_rect(x, bar_y, max_w, bar_h, 1, BORDER);
+        let fill_w = ((max_w - 4) as u64 * percent / 100) as i32;
+        if fill_w > 0 {
+            g.fill_rect(x + 2, bar_y + 2, fill_w, bar_h - 4, GREEN);
+        }
+    }
+}
+
+fn draw_dashboard_card2(
+    g: &mut Gfx,
+    l: &Layout,
+    sys: &SysInfo,
+    input: &InputState,
+    uptime_ms: u64,
+    fps_x10: u32,
+    frame: u64,
+    flips: u64,
+) {
+    let (pad, title_s, big_s, line_s, step) = dash_metrics(l);
+    let c = l.dash_cards[2];
+    g.fill_rect(c.x, c.y, c.w, c.h, PANEL);
+    g.frame_rect(c.x, c.y, c.w, c.h, 2, BORDER);
+    g.fill_rect(c.x + 2, c.y + 2, 4, c.h - 4, PURPLE);
+    let x = c.x + pad + 6;
+    let max_w = c.w - 2 * pad - 6;
+    let mut y = c.y + pad;
+    g.text_fit(x, y, title_s, max_w, PURPLE, "CPU / UPTIME / INPUT");
+    y += 7 * title_s + if l.compact { 4 } else { 8 };
+    let mut line = LineBuf::new();
+    if sys.cpu_valid {
+        line.push_usize(sys.cpu_count);
+        line.push_str(" HARTS ONLINE");
+    } else {
+        line.push_str("CPU INFO N/A");
+    }
+    g.text_fit(x, y, big_s, max_w, WHITE, line.as_str());
+    y += 7 * big_s + if l.compact { 4 } else { 8 };
+
+    line = LineBuf::new();
+    line.push_str("UPTIME ");
+    push_mmss(&mut line, uptime_ms);
+    g.text_fit(x, y, line_s, max_w, SOFT, line.as_str());
+    y += step;
+
+    line = LineBuf::new();
+    line.push_str("FPS ");
+    push_fps_x10(&mut line, fps_x10);
+    line.push_str(" / FRAME ");
+    line.push_u64(frame);
+    line.push_str(" / FLIP ");
+    line.push_u64(flips);
+    g.text_fit(x, y, line_s, max_w, SOFT, line.as_str());
+    y += step;
+
+    line = LineBuf::new();
+    line.push_str("INPUT ");
+    line.push_usize(input.nodes);
+    line.push_str(" NODES / EVENTS ");
+    line.push_usize(input.events as usize);
+    g.text_fit(x, y, line_s, max_w, SOFT, line.as_str());
+    y += step;
+
+    line = LineBuf::new();
+    line.push_str("CLICKS ");
+    line.push_usize(input.clicks as usize);
+    line.push_str(" / LAST KEY ");
+    line.push_usize(input.last_key as usize);
+    g.text_fit(x, y, line_s, max_w, MUTED, line.as_str());
+    y += step;
+
+    g.text_fit(x, y, line_s, max_w, MUTED, "SOURCE /PROC/STAT + CLOCK");
+}
+
+fn draw_dashboard_card3(g: &mut Gfx, l: &Layout, sys: &SysInfo, info: &FbInfo, uptime_ms: u64) {
+    let (pad, title_s, big_s, line_s, step) = dash_metrics(l);
+    let c = l.dash_cards[3];
+    g.fill_rect(c.x, c.y, c.w, c.h, PANEL);
+    g.frame_rect(c.x, c.y, c.w, c.h, 2, BORDER);
+    g.fill_rect(c.x + 2, c.y + 2, 4, c.h - 4, YELLOW);
+    let x = c.x + pad + 6;
+    let max_w = c.w - 2 * pad - 6;
+    let mut y = c.y + pad;
+    g.text_fit(x, y, title_s, max_w, YELLOW, "KERNEL / REAL VERSION");
+    y += 7 * title_s + if l.compact { 4 } else { 8 };
+    let short = sys.short_version();
+    g.text_fit(
+        x,
+        y,
+        big_s,
+        max_w,
+        WHITE,
+        if short.is_empty() {
+            "VERSION N/A"
+        } else {
+            short
+        },
+    );
+    y += 7 * big_s + if l.compact { 4 } else { 8 };
+
+    let mut line = LineBuf::new();
+    line.push_str("VERSION ");
+    line.push_str(sys.version_str());
+    g.text_fit(x, y, line_s, max_w, SOFT, line.as_str());
+    y += step;
+
+    line = LineBuf::new();
+    line.push_str("CMDLINE ");
+    let cmdline = sys.cmdline_str();
+    line.push_str(if cmdline.is_empty() {
+        "(EMPTY)"
+    } else {
+        cmdline
+    });
+    g.text_fit(x, y, line_s, max_w, SOFT, line.as_str());
+    y += step;
+
+    line = LineBuf::new();
+    line.push_str("DISPLAY ");
+    line.push_str(info.driver_id());
+    line.push_str(" / 2D BGRX8888");
+    g.text_fit(x, y, line_s, max_w, MUTED, line.as_str());
+    y += step;
+
+    line = LineBuf::new();
+    line.push_str("SESSION ELAPSED ");
+    push_mmss(&mut line, uptime_ms);
+    g.text_fit(x, y, line_s, max_w, MUTED, line.as_str());
+    y += step;
+
+    g.text_fit(x, y, line_s, max_w, MUTED, "SOURCE /PROC/VERSION + CMDLINE");
+}
+
+fn draw_dashboard_buttons(g: &mut Gfx, l: &Layout) {
     let labels = ["INPUT TEST", "DISPLAY TEST", "MOTION TEST", "QUIT"];
     let accents = [GREEN, PINK, YELLOW, RED];
     let button_scale = if l.large { 2 } else { 1 };
     for index in 0..4 {
-        let rect = l.dash_buttons[index];
-        let hovered = rect.contains(input.x, input.y);
         draw_button(
             g,
-            rect,
+            l.dash_buttons[index],
             labels[index],
             false,
-            hovered,
+            false,
             accents[index],
             button_scale,
         );
     }
+}
 
-    let _ = state;
+fn draw_dashboard(
+    g: &mut Gfx,
+    l: &Layout,
+    info: &FbInfo,
+    sys: &SysInfo,
+    input: &InputState,
+    uptime_ms: u64,
+    fps_x10: u32,
+    frame: u64,
+    flips: u64,
+    yoffset: usize,
+) {
+    draw_dashboard_title(g, l);
+    draw_dashboard_card0(g, l, info, yoffset);
+    draw_dashboard_card1(g, l, sys);
+    draw_dashboard_card2(g, l, sys, input, uptime_ms, fps_x10, frame, flips);
+    draw_dashboard_card3(g, l, sys, info, uptime_ms);
+    draw_dashboard_buttons(g, l);
+}
+
+fn refresh_dashboard(
+    g: &mut Gfx,
+    l: &Layout,
+    info: &FbInfo,
+    sys: &SysInfo,
+    input: &InputState,
+    uptime_ms: u64,
+    fps_x10: u32,
+    frame: u64,
+    flips: u64,
+) {
+    draw_dashboard_card1(g, l, sys);
+    draw_dashboard_card2(g, l, sys, input, uptime_ms, fps_x10, frame, flips);
+    draw_dashboard_card3(g, l, sys, info, uptime_ms);
 }
 
 fn draw_display_page(g: &mut Gfx, l: &Layout, state: &AppState, info: &FbInfo, input: &InputState) {
@@ -2020,6 +2100,119 @@ fn draw_display_page(g: &mut Gfx, l: &Layout, state: &AppState, info: &FbInfo, i
     );
 }
 
+fn input_info_metrics(l: &Layout) -> (Rect, i32, i32, i32, i32, i32) {
+    let p = l.input_info;
+    let pad = if l.compact { 8 } else { 12 };
+    let scale = if l.large { 2 } else { 1 };
+    let step = 7 * scale + if l.compact { 5 } else { 7 };
+    let x = p.x + pad + 4;
+    let max_w = p.w - 2 * pad - 4;
+    let title_s = if l.large { 2 } else { 1 };
+    let y0 = p.y + pad + 7 * title_s + 8;
+    (p, x, max_w, y0, scale, step)
+}
+
+fn draw_input_info_line(g: &mut Gfx, l: &Layout, state: &AppState, input: &InputState, index: i32) {
+    let (_p, x, max_w, y0, scale, step) = input_info_metrics(l);
+    let y = y0 + index * step;
+    g.fill_rect(x, y - 2, max_w, step, PANEL);
+    let mut line = LineBuf::new();
+    match index {
+        0 => {
+            line.push_str("NODES ");
+            line.push_usize(input.nodes);
+            g.text_fit(x, y, scale, max_w, SOFT, line.as_str());
+        }
+        1 => {
+            line.push_str("PTR ");
+            line.push_str(if input.nodes > 0 { "READY" } else { "NO INPUT" });
+            g.text_fit(
+                x,
+                y,
+                scale,
+                max_w,
+                if input.nodes > 0 { GREEN } else { RED },
+                line.as_str(),
+            );
+        }
+        2 => {
+            line.push_str("X ");
+            line.push_usize(input.x.max(0) as usize);
+            line.push_str(" Y ");
+            line.push_usize(input.y.max(0) as usize);
+            g.text_fit(x, y, scale, max_w, WHITE, line.as_str());
+        }
+        3 => {
+            line.push_str("EVENTS ");
+            line.push_usize(input.events as usize);
+            g.text_fit(x, y, scale, max_w, SOFT, line.as_str());
+        }
+        4 => {
+            line.push_str("CLICKS ");
+            line.push_usize(input.clicks as usize);
+            g.text_fit(x, y, scale, max_w, SOFT, line.as_str());
+        }
+        5 => {
+            line.push_str("BUTTON ");
+            line.push_str(if input.pressed { "DOWN" } else { "UP" });
+            g.text_fit(
+                x,
+                y,
+                scale,
+                max_w,
+                if input.pressed { YELLOW } else { SOFT },
+                line.as_str(),
+            );
+        }
+        6 => {
+            line.push_str("STROKES ");
+            line.push_usize(state.stroke_len);
+            line.push_byte(b'/');
+            line.push_usize(MAX_STROKES);
+            g.text_fit(x, y, scale, max_w, SOFT, line.as_str());
+        }
+        _ => {
+            line.push_str("KEY ");
+            line.push_usize(input.last_key as usize);
+            g.text_fit(x, y, scale, max_w, MUTED, line.as_str());
+        }
+    }
+}
+
+fn draw_input_info_panel(g: &mut Gfx, l: &Layout, state: &AppState, input: &InputState) {
+    let (p, x, max_w, y0, scale, step) = input_info_metrics(l);
+    let pad = if l.compact { 8 } else { 12 };
+    g.fill_rect(p.x, p.y, p.w, p.h, PANEL);
+    g.frame_rect(p.x, p.y, p.w, p.h, 2, BORDER);
+    g.fill_rect(p.x + 2, p.y + 2, 4, p.h - 4, GREEN);
+    g.text_fit(
+        x,
+        p.y + pad,
+        if l.large { 2 } else { 1 },
+        max_w,
+        GREEN,
+        "LIVE INPUT",
+    );
+    for index in 0..8 {
+        draw_input_info_line(g, l, state, input, index);
+    }
+    let mut y = y0 + 8 * step;
+    if input.nodes == 0 && y + 3 * step <= p.bottom() - pad {
+        y += 4;
+        g.text_fit(x, y, scale, max_w, RED, "NO INPUT DEVICE");
+        y += step;
+        g.text_fit(x, y, scale, max_w, RED, "ADD -DEVICE VIRTIO");
+        y += step;
+        g.text_fit(x, y, scale, max_w, RED, "-MOUSE-DEVICE + KEYBOARD");
+    } else if y + step <= p.bottom() - pad {
+        g.text_fit(x, y, 1, max_w, MUTED, "DRAG INSIDE CANVAS");
+        y += step;
+        if y + step <= p.bottom() - pad {
+            g.text_fit(x, y, 1, max_w, MUTED, "ARROWS + ENTER ALSO WORK");
+        }
+    }
+}
+
 fn draw_input_page(g: &mut Gfx, l: &Layout, state: &AppState, input: &InputState) {
     let title_scale = if l.large {
         3
@@ -2077,107 +2270,7 @@ fn draw_input_page(g: &mut Gfx, l: &Layout, state: &AppState, input: &InputState
     g.frame_rect(c.x + 8, c.y + 8, 92, 18, 1, BORDER);
     g.text(c.x + 14, c.y + 14, 1, CYAN, "DRAW AREA");
 
-    // Info panel.
-    let p = l.input_info;
-    g.fill_rect(p.x, p.y, p.w, p.h, PANEL);
-    g.frame_rect(p.x, p.y, p.w, p.h, 2, BORDER);
-    g.fill_rect(p.x + 2, p.y + 2, 4, p.h - 4, GREEN);
-    let pad = if l.compact { 8 } else { 12 };
-    let scale = if l.large { 2 } else { 1 };
-    let step = 7 * scale + if l.compact { 5 } else { 7 };
-    let x = p.x + pad + 4;
-    let max_w = p.w - 2 * pad - 4;
-    let mut y = p.y + pad;
-    g.text_fit(
-        x,
-        y,
-        if l.large { 2 } else { 1 },
-        max_w,
-        GREEN,
-        "LIVE INPUT",
-    );
-    y += 7 * if l.large { 2 } else { 1 } + 8;
-
-    let mut line = LineBuf::new();
-    line.push_str("NODES ");
-    line.push_usize(input.nodes);
-    g.text_fit(x, y, scale, max_w, SOFT, line.as_str());
-    y += step;
-
-    line = LineBuf::new();
-    line.push_str("PTR ");
-    line.push_str(if input.nodes > 0 { "READY" } else { "NO INPUT" });
-    g.text_fit(
-        x,
-        y,
-        scale,
-        max_w,
-        if input.nodes > 0 { GREEN } else { RED },
-        line.as_str(),
-    );
-    y += step;
-
-    line = LineBuf::new();
-    line.push_str("X ");
-    line.push_usize(input.x.max(0) as usize);
-    line.push_str(" Y ");
-    line.push_usize(input.y.max(0) as usize);
-    g.text_fit(x, y, scale, max_w, WHITE, line.as_str());
-    y += step;
-
-    line = LineBuf::new();
-    line.push_str("EVENTS ");
-    line.push_usize(input.events as usize);
-    g.text_fit(x, y, scale, max_w, SOFT, line.as_str());
-    y += step;
-
-    line = LineBuf::new();
-    line.push_str("CLICKS ");
-    line.push_usize(input.clicks as usize);
-    g.text_fit(x, y, scale, max_w, SOFT, line.as_str());
-    y += step;
-
-    line = LineBuf::new();
-    line.push_str("BUTTON ");
-    line.push_str(if input.pressed { "DOWN" } else { "UP" });
-    g.text_fit(
-        x,
-        y,
-        scale,
-        max_w,
-        if input.pressed { YELLOW } else { SOFT },
-        line.as_str(),
-    );
-    y += step;
-
-    line = LineBuf::new();
-    line.push_str("STROKES ");
-    line.push_usize(state.stroke_len);
-    line.push_byte(b'/');
-    line.push_usize(MAX_STROKES);
-    g.text_fit(x, y, scale, max_w, SOFT, line.as_str());
-    y += step;
-
-    line = LineBuf::new();
-    line.push_str("KEY ");
-    line.push_usize(input.last_key as usize);
-    g.text_fit(x, y, scale, max_w, MUTED, line.as_str());
-    y += step;
-
-    if input.nodes == 0 && y + 3 * step <= p.bottom() - pad {
-        y += 4;
-        g.text_fit(x, y, scale, max_w, RED, "NO INPUT DEVICE");
-        y += step;
-        g.text_fit(x, y, scale, max_w, RED, "ADD -DEVICE VIRTIO");
-        y += step;
-        g.text_fit(x, y, scale, max_w, RED, "-MOUSE-DEVICE + KEYBOARD");
-    } else if y + step <= p.bottom() - pad {
-        g.text_fit(x, y, 1, max_w, MUTED, "DRAG INSIDE CANVAS");
-        y += step;
-        if y + step <= p.bottom() - pad {
-            g.text_fit(x, y, 1, max_w, MUTED, "ARROWS + ENTER ALSO WORK");
-        }
-    }
+    draw_input_info_panel(g, l, state, input);
 
     let hover0 = l.page_buttons[0].contains(input.x, input.y);
     let hover1 = l.page_buttons[1].contains(input.x, input.y);
@@ -2217,15 +2310,47 @@ fn tri_wave(phase: i32, span: i32) -> i32 {
     }
 }
 
-fn draw_motion_page(
-    g: &mut Gfx,
-    l: &Layout,
-    state: &AppState,
-    input: &InputState,
-    fps: u32,
-    flips: u64,
-    yoffset: usize,
-) {
+fn motion_field(l: &Layout) -> Option<(Rect, Rect)> {
+    let a = l.motion_area;
+    let field = Rect::new(a.x + 12, a.y + 12, a.w - 24, a.h - 24);
+    if field.w <= 40 || field.h <= 40 {
+        return None;
+    }
+    let header_h = 20;
+    let inner = Rect::new(
+        field.x + 6,
+        field.y + header_h + 8,
+        field.w - 12,
+        field.h - header_h - 16,
+    );
+    if inner.w <= 20 || inner.h <= 20 {
+        return None;
+    }
+    Some((field, inner))
+}
+
+fn motion_box(inner: Rect, index: usize, tick_value: u64) -> (i32, i32, i32, i32) {
+    let sizes = [24i32, 34, 20, 40];
+    let bw = sizes[index].min(inner.w / 5).max(8);
+    let bh = (sizes[index] * 3 / 4).min(inner.h / 5).max(8);
+    let tick = (tick_value as i32).wrapping_mul(3);
+    let phase_x = tick
+        .wrapping_mul(5 + index as i32)
+        .wrapping_add(index as i32 * 97);
+    let phase_y = tick
+        .wrapping_mul(4 + index as i32)
+        .wrapping_add(index as i32 * 53);
+    let bx = inner.x + tri_wave(phase_x, inner.w - bw);
+    let by = inner.y + tri_wave(phase_y, inner.h - bh);
+    (bx, by, bw, bh)
+}
+
+fn motion_scan_x(inner: Rect, tick_value: u64) -> i32 {
+    let tick = (tick_value as i32).wrapping_mul(3);
+    inner.x + tri_wave(tick.wrapping_mul(11), inner.w - 3)
+}
+
+fn draw_motion_title(g: &mut Gfx, l: &Layout, fps_x10: u32, flips: u64, yoffset: usize) {
     let title_scale = if l.large {
         3
     } else if l.compact {
@@ -2233,13 +2358,14 @@ fn draw_motion_page(
     } else {
         2
     };
+    g.fill_rect(l.main.x, l.main.y, l.main.w, l.page_title_h, BG);
     g.text_fit(
         l.main.x,
         l.main.y,
         title_scale,
         l.main.w / 2,
         WHITE,
-        "MOTION / DOUBLE BUFFER",
+        "MOTION / LIVE ANIMATION",
     );
     let mut tag = LineBuf::new();
     tag.push_str("YOFF ");
@@ -2247,9 +2373,9 @@ fn draw_motion_page(
     tag.push_str(" / FLIPS ");
     tag.push_u64(flips);
     tag.push_str(" / FPS ");
-    tag.push_usize(fps as usize);
+    push_fps_x10(&mut tag, fps_x10);
     let tag_w = text_width(tag.as_str(), 1);
-    if tag_w + text_width("MOTION / DOUBLE BUFFER", title_scale) + 16 < l.main.w {
+    if tag_w + text_width("MOTION / LIVE ANIMATION", title_scale) + 16 < l.main.w {
         g.text(
             l.main.right() - tag_w,
             l.main.y + (7 * title_scale - 7) / 2,
@@ -2258,16 +2384,12 @@ fn draw_motion_page(
             tag.as_str(),
         );
     }
+}
 
-    let a = l.motion_area;
-    g.fill_rect(a.x, a.y, a.w, a.h, PANEL);
-    g.frame_rect(a.x, a.y, a.w, a.h, 2, BORDER);
-    let field = Rect::new(a.x + 12, a.y + 12, a.w - 24, a.h - 24);
-    if field.w <= 40 || field.h <= 40 {
+fn draw_motion_header(g: &mut Gfx, l: &Layout, state: &AppState) {
+    let Some((field, _inner)) = motion_field(l) else {
         return;
-    }
-    g.fill_rect(field.x, field.y, field.w, field.h, SECTION);
-    g.frame_rect(field.x, field.y, field.w, field.h, 2, BORDER);
+    };
     let header_h = 20;
     g.fill_rect(field.x + 2, field.y + 2, field.w - 4, header_h, HEADER);
     let mut line = LineBuf::new();
@@ -2286,50 +2408,54 @@ fn draw_motion_page(
         if state.anim_running { GREEN } else { YELLOW },
         line.as_str(),
     );
+}
 
-    let inner = Rect::new(
-        field.x + 6,
-        field.y + header_h + 8,
-        field.w - 12,
-        field.h - header_h - 16,
-    );
-    if inner.w <= 20 || inner.h <= 20 {
+fn draw_motion_objects(g: &mut Gfx, l: &Layout, tick: u64) {
+    let Some((_field, inner)) = motion_field(l) else {
         return;
-    }
-    let tick = (state.anim_tick as i32).wrapping_mul(3);
+    };
     let colors = [ORANGE, PINK, CYAN, GREEN];
-    let sizes = [24i32, 34, 20, 40];
     for (index, &color) in colors.iter().enumerate() {
-        let bw = sizes[index].min(inner.w / 5).max(8);
-        let bh = (sizes[index] * 3 / 4).min(inner.h / 5).max(8);
-        let bx = inner.x + tri_wave(tick * (5 + index as i32) + index as i32 * 97, inner.w - bw);
-        let by = inner.y + tri_wave(tick * (4 + index as i32) + index as i32 * 53, inner.h - bh);
+        let (bx, by, bw, bh) = motion_box(inner, index, tick);
         g.fill_rect(bx, by, bw, bh, color);
         g.frame_rect(bx - 1, by - 1, bw + 2, bh + 2, 1, WHITE);
     }
-
-    // Pulsing rings give a second geometry motion independent of the boxes.
-    let cx = inner.x + inner.w / 2;
-    let cy = inner.y + inner.h / 2;
-    let max_r = (inner.w.min(inner.h) / 2 - 4).max(8);
-    for ring in 0..3 {
-        let phase = state.anim_tick as i32 * 4 + ring * 30;
-        let radius = max_r * tri_wave(phase, max_r) / max_r;
-        if radius > 2 {
-            g.circle_ring(
-                cx,
-                cy,
-                radius,
-                2,
-                colors[(ring as usize + 1) % colors.len()],
-            );
-        }
-    }
-    let scan_x = inner.x + tri_wave(tick * 11, inner.w - 3);
+    let scan_x = motion_scan_x(inner, tick);
     g.fill_rect(scan_x, inner.y, 3, inner.h, 0xff44_dd88);
+}
 
-    let hover0 = l.page_buttons[0].contains(input.x, input.y);
-    let hover1 = l.page_buttons[1].contains(input.x, input.y);
+fn clear_motion_objects(g: &mut Gfx, l: &Layout, tick: u64) {
+    let Some((_field, inner)) = motion_field(l) else {
+        return;
+    };
+    for index in 0..4 {
+        let (bx, by, bw, bh) = motion_box(inner, index, tick);
+        g.fill_rect(bx - 2, by - 2, bw + 4, bh + 4, SECTION);
+    }
+    let scan_x = motion_scan_x(inner, tick);
+    g.fill_rect(scan_x, inner.y, 3, inner.h, SECTION);
+}
+
+fn draw_motion_page(
+    g: &mut Gfx,
+    l: &Layout,
+    state: &AppState,
+    fps_x10: u32,
+    flips: u64,
+    yoffset: usize,
+) {
+    draw_motion_title(g, l, fps_x10, flips, yoffset);
+    let a = l.motion_area;
+    g.fill_rect(a.x, a.y, a.w, a.h, PANEL);
+    g.frame_rect(a.x, a.y, a.w, a.h, 2, BORDER);
+    let Some((field, _inner)) = motion_field(l) else {
+        return;
+    };
+    g.fill_rect(field.x, field.y, field.w, field.h, SECTION);
+    g.frame_rect(field.x, field.y, field.w, field.h, 2, BORDER);
+    draw_motion_header(g, l, state);
+    draw_motion_objects(g, l, state.anim_tick);
+
     draw_button(
         g,
         l.page_buttons[0],
@@ -2339,7 +2465,7 @@ fn draw_motion_page(
             "RESUME ANIMATION"
         },
         false,
-        hover0,
+        false,
         YELLOW,
         if l.large { 2 } else { 1 },
     );
@@ -2348,10 +2474,87 @@ fn draw_motion_page(
         l.page_buttons[1],
         "RESET MOTION",
         false,
-        hover1,
+        false,
         ORANGE,
         if l.large { 2 } else { 1 },
     );
+}
+
+fn refresh_motion_step(g: &mut Gfx, l: &Layout, state: &AppState, old_tick: u64) {
+    clear_motion_objects(g, l, old_tick);
+    draw_motion_header(g, l, state);
+    draw_motion_objects(g, l, state.anim_tick);
+}
+
+fn draw_scene(
+    g: &mut Gfx,
+    l: &Layout,
+    state: &AppState,
+    info: &FbInfo,
+    sys: &SysInfo,
+    input: &InputState,
+    uptime_ms: u64,
+    fps_x10: u32,
+    loop_hz: u32,
+    frame: u64,
+    flips: u64,
+    yoffset: usize,
+) {
+    draw_chrome(g, l, state, info, sys, input, uptime_ms, fps_x10, loop_hz);
+    match state.page {
+        Page::Dashboard => draw_dashboard(
+            g, l, info, sys, input, uptime_ms, fps_x10, frame, flips, yoffset,
+        ),
+        Page::Display => draw_display_page(g, l, state, info, input),
+        Page::Input => draw_input_page(g, l, state, input),
+        Page::Motion => draw_motion_page(g, l, state, fps_x10, flips, yoffset),
+    }
+}
+
+fn cursor_draw_pos(input: &InputState) -> (i32, i32) {
+    let max_x = (input.width - 13 * CURSOR_SCALE).max(CURSOR_SCALE);
+    let max_y = (input.height - 20 * CURSOR_SCALE).max(CURSOR_SCALE);
+    (
+        input.x.clamp(CURSOR_SCALE, max_x),
+        input.y.clamp(CURSOR_SCALE, max_y),
+    )
+}
+
+fn draw_cursor(g: &mut Gfx, input: &InputState) {
+    let (x, y) = cursor_draw_pos(input);
+    g.arrow_cursor(x, y, CURSOR_SCALE, WHITE, 0xff00_0000);
+}
+
+fn save_cursor_patch(g: &Gfx, x: i32, y: i32, backup: &mut [u32; CURSOR_PATCH_LEN]) {
+    let ox = (x - CURSOR_SCALE) as usize;
+    let oy = (y - CURSOR_SCALE) as usize;
+    for row in 0..CURSOR_PATCH_H {
+        // SAFETY: cursor_draw_pos keeps the whole 28x42 patch inside the
+        // scanout surface. Copy as 32-bit words rather than bytes so the hot
+        // cursor path does not fall back to the byte-wise memcpy helper.
+        unsafe {
+            let src = g.base.add((oy + row) * g.line + ox);
+            let dst = backup.as_mut_ptr().add(row * CURSOR_PATCH_W);
+            for col in 0..CURSOR_PATCH_W {
+                core::ptr::write_volatile(dst.add(col), core::ptr::read_volatile(src.add(col)));
+            }
+        }
+    }
+}
+
+fn restore_cursor_patch(g: &mut Gfx, x: i32, y: i32, backup: &[u32; CURSOR_PATCH_LEN]) {
+    let ox = (x - CURSOR_SCALE) as usize;
+    let oy = (y - CURSOR_SCALE) as usize;
+    for row in 0..CURSOR_PATCH_H {
+        // SAFETY: same geometry guarantee as save_cursor_patch.
+        unsafe {
+            let dst = g.base.add((oy + row) * g.line + ox);
+            let src = backup.as_ptr().add(row * CURSOR_PATCH_W);
+            for col in 0..CURSOR_PATCH_W {
+                core::ptr::write_volatile(dst.add(col), core::ptr::read_volatile(src.add(col)));
+            }
+        }
+    }
 }
 
 fn draw_frame(
@@ -2362,22 +2565,16 @@ fn draw_frame(
     sys: &SysInfo,
     input: &InputState,
     uptime_ms: u64,
-    fps: u32,
+    fps_x10: u32,
+    loop_hz: u32,
     frame: u64,
     flips: u64,
     yoffset: usize,
 ) {
-    draw_chrome(g, l, state, info, sys, input, uptime_ms, fps, flips);
-    match state.page {
-        Page::Dashboard => draw_dashboard(
-            g, l, state, info, sys, input, uptime_ms, fps, frame, flips, yoffset,
-        ),
-        Page::Display => draw_display_page(g, l, state, info, input),
-        Page::Input => draw_input_page(g, l, state, input),
-        Page::Motion => draw_motion_page(g, l, state, input, fps, flips, yoffset),
-    }
-    let cursor_scale = if l.large { 3 } else { 2 };
-    g.arrow_cursor(input.x, input.y, cursor_scale, WHITE, 0xff00_0000);
+    draw_scene(
+        g, l, state, info, sys, input, uptime_ms, fps_x10, loop_hz, frame, flips, yoffset,
+    );
+    draw_cursor(g, input);
 }
 
 fn clamp_to_canvas(x: i32, y: i32, canvas: Rect) -> (i32, i32) {
@@ -2388,10 +2585,27 @@ fn clamp_to_canvas(x: i32, y: i32, canvas: Rect) -> (i32, i32) {
     (x.max(min_x).min(max_x), y.max(min_y).min(max_y))
 }
 
-fn update_drawing(state: &mut AppState, input: &InputState, l: &Layout) {
+fn draw_stroke(g: &mut Gfx, stroke: Stroke) {
+    if stroke.x0 == stroke.x1 && stroke.y0 == stroke.y1 {
+        g.filled_circle(stroke.x0, stroke.y0, 2, stroke.color);
+    } else {
+        g.line(stroke.x0, stroke.y0, stroke.x1, stroke.y1, stroke.color);
+        g.line(
+            stroke.x0,
+            stroke.y0 + 1,
+            stroke.x1,
+            stroke.y1 + 1,
+            stroke.color,
+        );
+    }
+}
+
+/// Advance the drawing state and paint only the newly added segment. Returns
+/// true when a fresh stroke segment was drawn.
+fn apply_drawing(g: &mut Gfx, l: &Layout, state: &mut AppState, input: &InputState) -> bool {
     if state.page != Page::Input {
         state.drawing = false;
-        return;
+        return false;
     }
     let inside = l.canvas.contains(input.x, input.y);
     if input.pressed {
@@ -2401,18 +2615,29 @@ fn update_drawing(state: &mut AppState, input: &InputState, l: &Layout) {
                 state.drawing = true;
                 state.last_draw = (x, y);
                 state.stroke_color = state.stroke_color.wrapping_add(1);
+                let before = state.stroke_len;
                 state.push_stroke(x, y, x, y);
+                if state.stroke_len > before {
+                    draw_stroke(g, state.strokes[before]);
+                    return true;
+                }
             }
         } else {
             let (x, y) = clamp_to_canvas(input.x, input.y, l.canvas);
             if (x, y) != state.last_draw {
+                let before = state.stroke_len;
                 state.push_stroke(state.last_draw.0, state.last_draw.1, x, y);
                 state.last_draw = (x, y);
+                if state.stroke_len > before {
+                    draw_stroke(g, state.strokes[before]);
+                    return true;
+                }
             }
         }
     } else {
         state.drawing = false;
     }
+    false
 }
 
 fn handle_click(state: &mut AppState, input: &InputState, l: &Layout) {
@@ -2427,7 +2652,11 @@ fn handle_click(state: &mut AppState, input: &InputState, l: &Layout) {
     }
     for (index, rect) in l.nav.iter().enumerate() {
         if rect.contains(x, y) {
-            state.page = Page::from_index(index);
+            let page = Page::from_index(index);
+            if state.page != page {
+                state.page = page;
+                state.full_redraw = true;
+            }
             return;
         }
     }
@@ -2436,9 +2665,18 @@ fn handle_click(state: &mut AppState, input: &InputState, l: &Layout) {
             for index in 0..4 {
                 if l.dash_buttons[index].contains(x, y) {
                     match index {
-                        0 => state.page = Page::Input,
-                        1 => state.page = Page::Display,
-                        2 => state.page = Page::Motion,
+                        0 => {
+                            state.page = Page::Input;
+                            state.full_redraw = true;
+                        }
+                        1 => {
+                            state.page = Page::Display;
+                            state.full_redraw = true;
+                        }
+                        2 => {
+                            state.page = Page::Motion;
+                            state.full_redraw = true;
+                        }
                         _ => state.quit = true,
                     }
                     return;
@@ -2448,23 +2686,29 @@ fn handle_click(state: &mut AppState, input: &InputState, l: &Layout) {
         Page::Display => {
             if l.page_buttons[0].contains(x, y) {
                 state.pattern = (state.pattern + 1) % 2;
+                state.full_redraw = true;
             } else if l.page_buttons[1].contains(x, y) {
                 state.page = Page::Input;
+                state.full_redraw = true;
             }
         }
         Page::Input => {
             if l.page_buttons[0].contains(x, y) {
-                state.stroke_len = 0;
+                if state.stroke_len > 0 {
+                    state.stroke_len = 0;
+                    state.full_redraw = true;
+                }
             } else if l.page_buttons[1].contains(x, y) {
-                state.stroke_len = 0;
                 state.reset_counters = true;
             }
         }
         Page::Motion => {
             if l.page_buttons[0].contains(x, y) {
                 state.anim_running = !state.anim_running;
+                state.full_redraw = true;
             } else if l.page_buttons[1].contains(x, y) {
                 state.anim_tick = 0;
+                state.full_redraw = true;
             }
         }
     }
@@ -2475,20 +2719,42 @@ fn process_keys(state: &mut AppState, input: &InputState) {
         state.quit = true;
     }
     if input.page_request >= 0 && input.page_request < 4 {
-        state.page = Page::from_index(input.page_request as usize);
+        let page = Page::from_index(input.page_request as usize);
+        if state.page != page {
+            state.page = page;
+            state.full_redraw = true;
+        }
     }
     if input.next_page {
         state.page = state.page.next();
+        state.full_redraw = true;
     }
     if input.clear_request {
+        if state.page == Page::Input && state.stroke_len > 0 {
+            state.full_redraw = true;
+        }
         state.stroke_len = 0;
     }
     if input.action_request {
         match state.page {
-            Page::Dashboard => state.page = Page::Input,
-            Page::Display => state.pattern = (state.pattern + 1) % 2,
-            Page::Input => state.stroke_len = 0,
-            Page::Motion => state.anim_running = !state.anim_running,
+            Page::Dashboard => {
+                state.page = Page::Input;
+                state.full_redraw = true;
+            }
+            Page::Display => {
+                state.pattern = (state.pattern + 1) % 2;
+                state.full_redraw = true;
+            }
+            Page::Input => {
+                if state.stroke_len > 0 {
+                    state.stroke_len = 0;
+                    state.full_redraw = true;
+                }
+            }
+            Page::Motion => {
+                state.anim_running = !state.anim_running;
+                state.full_redraw = true;
+            }
         }
     }
 }
@@ -2609,110 +2875,51 @@ unsafe extern "C" fn fb_paint_main(argc: usize, argv: *const *const c_char) -> !
 
     let mut state = AppState::new();
     let launch_ms = now_ms();
-    let interactive = !smoke;
 
-    if interactive {
-        write_mode_line(&info, "interactive");
-        write_str("fb-paint: dashboards + input + display + motion, Q/QUIT to exit\n");
-    }
-
-    let total_frames = if smoke { SMOKE_FRAMES } else { u32::MAX };
-    let smoke_pages = [Page::Dashboard, Page::Display, Page::Input, Page::Motion];
-    let mut frame = 0u64;
-    let mut flips = 0u64;
-    let mut fps = 0u32;
-    let mut fps_window_start = now_ms();
-    let mut fps_window_frames = 0u32;
-    let mut last_refresh = now_ms();
-
-    while frame < total_frames as u64 {
-        let now = now_ms();
-        if now.saturating_sub(last_refresh) >= 500 {
-            sys.refresh();
-            last_refresh = now;
-        }
-        if smoke {
-            state.page = smoke_pages[(frame as usize) % smoke_pages.len()];
-        } else {
-            input.drain();
-            process_keys(&mut state, &input);
-            handle_click(&mut state, &input, &l);
-            if state.reset_counters {
-                input.events = 0;
-                input.clicks = 0;
-                state.reset_counters = false;
-            }
-            if state.quit {
-                break;
-            }
-        }
-        update_drawing(&mut state, &input, &l);
-        if state.anim_running && state.page != Page::Input {
-            state.anim_tick = state.anim_tick.wrapping_add(1);
-        }
-
-        if now.saturating_sub(fps_window_start) >= 500 {
-            let elapsed = now.saturating_sub(fps_window_start);
-            fps = (fps_window_frames as u64 * 1000 + elapsed / 2)
-                .checked_div(elapsed)
-                .unwrap_or(0) as u32;
-            fps_window_start = now;
-            fps_window_frames = 0;
-        }
-
-        let uptime_ms = if sys.uptime_valid {
-            sys.uptime_ms
-        } else {
-            now.saturating_sub(launch_ms)
-        };
-        let buffer_index = if double_buffered {
-            ((frame as usize + 1) & 1) as usize
-        } else {
-            0
-        };
-        let yoffset = buffer_index * height as usize;
-        let mut gfx = Gfx::new(
-            unsafe { base.add(buffer_index * height as usize * line) },
-            line,
-            width,
-            height,
-        );
-        draw_frame(
-            &mut gfx,
-            &l,
-            &state,
-            &info,
-            &sys,
-            &input,
-            uptime_ms,
-            fps,
-            frame,
-            flips + 1,
-            yoffset,
-        );
-
-        var.yoffset = yoffset as u32;
-        let ret = ioctl(
-            fd,
-            FBIOPAN_DISPLAY,
-            &mut var as *mut fb_var_screeninfo as usize,
-        );
-        if ret != 0 {
-            fail("FBIOPAN_DISPLAY", ret);
-        }
-        flips += 1;
-        frame += 1;
-        fps_window_frames = fps_window_frames.saturating_add(1);
-
-        if smoke {
-            sleep_ms(8);
-        } else {
-            sleep_ms(FRAME_DELAY_MS);
-        }
-    }
-
-    let elapsed = now_ms().saturating_sub(launch_ms);
     if smoke {
+        let smoke_pages = [Page::Dashboard, Page::Display, Page::Input, Page::Motion];
+        let mut flips = 0u64;
+        for frame_index in 0..SMOKE_FRAMES {
+            state.page = smoke_pages[(frame_index as usize) % smoke_pages.len()];
+            let buffer_index = if double_buffered {
+                ((frame_index as usize + 1) & 1) as usize
+            } else {
+                0
+            };
+            let yoffset = buffer_index * height as usize;
+            let mut gfx = Gfx::new(
+                unsafe { base.add(buffer_index * height as usize * line) },
+                line,
+                width,
+                height,
+            );
+            draw_frame(
+                &mut gfx,
+                &l,
+                &state,
+                &info,
+                &sys,
+                &input,
+                0,
+                0,
+                0,
+                frame_index as u64,
+                flips + 1,
+                yoffset,
+            );
+            var.yoffset = yoffset as u32;
+            let ret = ioctl(
+                fd,
+                FBIOPAN_DISPLAY,
+                &mut var as *mut fb_var_screeninfo as usize,
+            );
+            if ret != 0 {
+                fail("FBIOPAN_DISPLAY", ret);
+            }
+            flips += 1;
+            sleep_ms(8);
+        }
+        let elapsed = now_ms().saturating_sub(launch_ms);
         write_mode_line(&info, "smoke");
         if double_buffered {
             write_str("fb-paint: double-buffered, 2 frames, flipped to yoffset ");
@@ -2720,7 +2927,7 @@ unsafe extern "C" fn fb_paint_main(argc: usize, argv: *const *const c_char) -> !
             write_str("\n");
         }
         write_str("fb-paint: rendered pages=4 frames=");
-        write_dec(frame as usize);
+        write_dec(SMOKE_FRAMES as usize);
         write_str(" flips=");
         write_dec(flips as usize);
         write_str(" elapsed=");
@@ -2746,9 +2953,238 @@ unsafe extern "C" fn fb_paint_main(argc: usize, argv: *const *const c_char) -> !
         }
     }
 
+    write_mode_line(&info, "interactive");
+    write_str("fb-paint: dirty-rect console + cursor patch + live FPS, Q/QUIT to exit\n");
+
+    let mut frame = 0u64;
+    let mut flips = 0u64;
+    let mut fps_x10 = 0u32;
+    let mut loop_hz = 0u32;
+    let mut stats_ms = now_ms();
+    let mut fps_window_flips = 0u64;
+    let mut loop_count = 0u32;
+    let mut last_motion_ms = stats_ms;
+    let mut active_buf = 0usize;
+    let mut cursor_drawn = false;
+    let mut shown_x = input.x;
+    let mut shown_y = input.y;
+    let mut shown_events = input.events;
+    let mut shown_clicks = input.clicks;
+    let mut shown_key = input.last_key;
+    let mut shown_pressed = input.pressed;
+    let mut shown_strokes = state.stroke_len;
+
+    loop {
+        loop_count = loop_count.saturating_add(1);
+        input.drain();
+        process_keys(&mut state, &input);
+        handle_click(&mut state, &input, &l);
+        if state.reset_counters {
+            input.events = 0;
+            input.clicks = 0;
+            state.reset_counters = false;
+        }
+        if state.quit {
+            break;
+        }
+
+        let now = now_ms();
+        let mut full = state.full_redraw;
+        state.full_redraw = false;
+
+        let mut stats_due = false;
+        if now.saturating_sub(stats_ms) >= 500 {
+            sys.refresh();
+            let elapsed = now.saturating_sub(stats_ms).max(1);
+            let window_flips = fps_window_flips + 1;
+            fps_x10 = ((window_flips * 10000 + elapsed / 2) / elapsed).min(u32::MAX as u64) as u32;
+            loop_hz =
+                ((loop_count as u64 * 1000 + elapsed / 2) / elapsed).min(u32::MAX as u64) as u32;
+            stats_ms = now;
+            fps_window_flips = 0;
+            loop_count = 0;
+            stats_due = true;
+        }
+
+        let old_tick = state.anim_tick;
+        let motion_advanced = state.page == Page::Motion
+            && state.anim_running
+            && now.saturating_sub(last_motion_ms) >= ANIMATION_INTERVAL_MS;
+        if motion_advanced {
+            state.anim_tick = state.anim_tick.wrapping_add(1);
+            last_motion_ms = now;
+        }
+
+        let x_dirty = input.x != shown_x || input.y != shown_y;
+        let events_dirty = input.events != shown_events;
+        let clicks_dirty = input.clicks != shown_clicks;
+        let key_dirty = input.last_key != shown_key;
+        let pressed_dirty = input.pressed != shown_pressed;
+        let input_dirty = x_dirty || events_dirty || clicks_dirty || key_dirty || pressed_dirty;
+        let active_input = input_dirty;
+        let needs_render = full || stats_due || motion_advanced || input_dirty || !cursor_drawn;
+        if !needs_render {
+            sleep_ms(IDLE_DELAY_MS);
+            continue;
+        }
+
+        let uptime_ms = if sys.uptime_valid {
+            sys.uptime_ms
+        } else {
+            now.saturating_sub(launch_ms)
+        };
+
+        if full {
+            let target_buf = if double_buffered {
+                active_buf ^ 1
+            } else {
+                active_buf
+            };
+            let yoffset = target_buf * height as usize;
+            let mut gfx = Gfx::new(
+                unsafe { base.add(target_buf * height as usize * line) },
+                line,
+                width,
+                height,
+            );
+            draw_scene(
+                &mut gfx,
+                &l,
+                &state,
+                &info,
+                &sys,
+                &input,
+                uptime_ms,
+                fps_x10,
+                loop_hz,
+                frame,
+                flips + 1,
+                yoffset,
+            );
+            let (cursor_x, cursor_y) = cursor_draw_pos(&input);
+            save_cursor_patch(&gfx, cursor_x, cursor_y, &mut state.cursor_backup);
+            state.cursor_x = cursor_x;
+            state.cursor_y = cursor_y;
+            draw_cursor(&mut gfx, &input);
+            var.yoffset = yoffset as u32;
+            let ret = ioctl(
+                fd,
+                FBIOPAN_DISPLAY,
+                &mut var as *mut fb_var_screeninfo as usize,
+            );
+            if ret != 0 {
+                fail("FBIOPAN_DISPLAY", ret);
+            }
+            active_buf = target_buf;
+            cursor_drawn = true;
+        } else {
+            let yoffset = active_buf * height as usize;
+            let mut gfx = Gfx::new(
+                unsafe { base.add(active_buf * height as usize * line) },
+                line,
+                width,
+                height,
+            );
+            if cursor_drawn {
+                restore_cursor_patch(
+                    &mut gfx,
+                    state.cursor_x,
+                    state.cursor_y,
+                    &state.cursor_backup,
+                );
+            }
+            if motion_advanced {
+                refresh_motion_step(&mut gfx, &l, &state, old_tick);
+            }
+            if state.page == Page::Input {
+                let _ = apply_drawing(&mut gfx, &l, &mut state, &input);
+            }
+            if stats_due {
+                draw_header_stats(&mut gfx, &l, uptime_ms, fps_x10, loop_hz);
+                match state.page {
+                    Page::Dashboard => refresh_dashboard(
+                        &mut gfx,
+                        &l,
+                        &info,
+                        &sys,
+                        &input,
+                        uptime_ms,
+                        fps_x10,
+                        frame,
+                        flips + 1,
+                    ),
+                    Page::Motion => draw_motion_title(&mut gfx, &l, fps_x10, flips + 1, yoffset),
+                    _ => {}
+                }
+            }
+            if x_dirty {
+                draw_status_line(&mut gfx, &l, &input, 1);
+            }
+            if events_dirty {
+                draw_status_line(&mut gfx, &l, &input, 2);
+            }
+            if clicks_dirty {
+                draw_status_line(&mut gfx, &l, &input, 3);
+            }
+            if key_dirty {
+                draw_status_line(&mut gfx, &l, &input, 5);
+            }
+            if state.page == Page::Input {
+                if x_dirty {
+                    draw_input_info_line(&mut gfx, &l, &state, &input, 2);
+                }
+                if events_dirty {
+                    draw_input_info_line(&mut gfx, &l, &state, &input, 3);
+                }
+                if clicks_dirty {
+                    draw_input_info_line(&mut gfx, &l, &state, &input, 4);
+                }
+                if pressed_dirty {
+                    draw_input_info_line(&mut gfx, &l, &state, &input, 5);
+                }
+                if state.stroke_len != shown_strokes {
+                    draw_input_info_line(&mut gfx, &l, &state, &input, 6);
+                }
+                if key_dirty {
+                    draw_input_info_line(&mut gfx, &l, &state, &input, 7);
+                }
+            }
+            let (cursor_x, cursor_y) = cursor_draw_pos(&input);
+            save_cursor_patch(&gfx, cursor_x, cursor_y, &mut state.cursor_backup);
+            state.cursor_x = cursor_x;
+            state.cursor_y = cursor_y;
+            draw_cursor(&mut gfx, &input);
+            var.yoffset = yoffset as u32;
+            let ret = ioctl(
+                fd,
+                FBIOPAN_DISPLAY,
+                &mut var as *mut fb_var_screeninfo as usize,
+            );
+            if ret != 0 {
+                fail("FBIOPAN_DISPLAY", ret);
+            }
+            cursor_drawn = true;
+        }
+
+        flips += 1;
+        frame += 1;
+        fps_window_flips = fps_window_flips.saturating_add(1);
+        shown_x = input.x;
+        shown_y = input.y;
+        shown_events = input.events;
+        shown_clicks = input.clicks;
+        shown_key = input.last_key;
+        shown_pressed = input.pressed;
+        shown_strokes = state.stroke_len;
+        // While a pointer/keyboard stream is live, loop straight back into
+        // drain() instead of putting a tick-long sleep after every flip.
+        if !active_input {
+            sleep_ms(ACTIVE_DELAY_MS);
+        }
+    }
+
     // Leave a calm final dashboard painted on the scanout when the user quits.
     state = AppState::new();
-    let yoffset = 0usize;
     let mut final_gfx = Gfx::new(base, line, width, height);
     let uptime_ms = if sys.uptime_valid {
         sys.uptime_ms
@@ -2763,10 +3199,11 @@ unsafe extern "C" fn fb_paint_main(argc: usize, argv: *const *const c_char) -> !
         &sys,
         &input,
         uptime_ms,
-        fps,
+        fps_x10,
+        loop_hz,
         frame,
         flips,
-        yoffset,
+        0,
     );
     var.yoffset = 0;
     let _ = ioctl(
