@@ -172,9 +172,9 @@ impl FramebufferOps for VirtioGpuFramebuffer {
 
         Ok(FramebufferFixedInfo {
             id,
-            // The Linux ABI stores these as `unsigned long`; this port's
-            // `c_ulong` is 32 bits, which is enough for a 4 GiB scanout.
-            smem_start: self.phys as u32,
+            // The Linux ABI stores these as `unsigned long`; BlueOS rv64
+            // uses the LP64 layout, so the field is 64 bits wide.
+            smem_start: self.phys as libc::c_ulong,
             smem_len: self.len as u32,
             type_: FB_TYPE_PACKED_PIXELS,
             visual: FB_VISUAL_TRUECOLOR,
