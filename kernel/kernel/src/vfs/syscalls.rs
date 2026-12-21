@@ -687,34 +687,47 @@ impl From<Timespec> for Duration {
     }
 }
 
-/// `struct stat` is `libc::stat` itself: the kernel writes the exact bytes the
-/// user ABI defines, so there is a single definition of the layout.
-pub use libc::stat as Stat;
-
-fn timespec_from_duration(duration: Duration) -> libc::timespec {
-    libc::timespec {
-        tv_sec: duration.as_secs() as libc::time_t,
-        tv_nsec: duration.subsec_nanos() as libc::c_long,
-    }
+#[repr(C)]
+pub struct Stat {
+    pub st_dev: libc::dev_t,
+    pub st_ino: libc::ino_t,
+    pub st_mode: libc::mode_t,
+    pub st_nlink: libc::nlink_t,
+    pub st_uid: libc::uid_t,
+    pub st_gid: libc::gid_t,
+    pub st_rdev: libc::dev_t,
+    pub st_size: libc::off_t,
+    __st_size_padding: libc::c_int,
+    pub st_atim: Timespec,
+    pub st_mtim: Timespec,
+    pub st_ctim: Timespec,
+    pub st_blksize: libc::blksize_t,
+    pub st_blocks: libc::blkcnt_t,
+    __st_spare: [libc::c_int; 2usize],
 }
 
-fn stat_from_attr(attr: FileAttr) -> Stat {
-    Stat {
-        st_dev: attr.dev as libc::dev_t,
-        st_ino: attr.ino as libc::ino_t,
-        st_nlink: attr.nlinks as libc::nlink_t,
-        st_mode: attr.mode as libc::mode_t,
-        st_uid: attr.uid as libc::uid_t,
-        st_gid: attr.gid as libc::gid_t,
-        st_rdev: attr.rdev as libc::dev_t,
-        st_size: attr.size as libc::off_t,
-        st_blksize: attr.blk_size as libc::blksize_t,
-        st_blocks: (attr.blocks * (attr.blk_size / 512)) as libc::blkcnt_t,
-        st_atim: timespec_from_duration(attr.atime),
-        st_mtim: timespec_from_duration(attr.mtime),
-        st_ctim: timespec_from_duration(attr.ctime),
+impl From<FileAttr> for Stat {
+    fn from(attr: FileAttr) -> Self {
+        Self {
+            st_dev: attr.dev as libc::dev_t,
+            st_ino: attr.ino as libc::ino_t,
+            st_nlink: attr.nlinks as libc::nlink_t,
+            st_mode: attr.mode as libc::mode_t,
+            st_uid: attr.uid as libc::uid_t,
+            st_gid: attr.gid as libc::gid_t,
+            st_rdev: attr.rdev as libc::dev_t,
+            st_size: attr.size as libc::off_t,
+            __st_size_padding: 0,
+            st_blksize: attr.blk_size as libc::blksize_t,
+            st_blocks: (attr.blocks * (attr.blk_size / 512)) as libc::blkcnt_t,
+            st_atim: attr.atime.into(),
+            st_mtim: attr.mtime.into(),
+            st_ctim: attr.ctime.into(),
+            __st_spare: [0; 2],
+        }
     }
 }
+crate::static_assert!(size_of::<Stat>() == size_of::<libc::stat>());
 
 pub fn stat(path: *const c_char, buf: *mut Stat) -> c_int {
     if path.is_null() || buf.is_null() {
@@ -732,7 +745,7 @@ pub fn stat(path: *const c_char, buf: *mut Stat) -> c_int {
     };
     let file_attr = dir_entry.inode().file_attr();
 
-    let stat = stat_from_attr(file_attr);
+    let stat = Stat::from(file_attr);
     unsafe {
         copy_nonoverlapping(&stat, buf, 1);
     }
@@ -751,7 +764,7 @@ pub fn fstat(fd: i32, buf: *mut Stat) -> c_int {
     };
 
     let file_attr = file_ops.stat();
-    let stat = stat_from_attr(file_attr);
+    let stat = Stat::from(file_attr);
     if buf.is_null() {
         return -libc::EFAULT;
     }
@@ -761,26 +774,41 @@ pub fn fstat(fd: i32, buf: *mut Stat) -> c_int {
     0
 }
 
-/// `struct statfs` is `libc::statfs` itself, for the same single-source reason
-/// as `Stat`.
-pub use libc::statfs as Statfs;
+#[repr(C)]
+pub struct Statfs {
+    pub f_type: libc::c_ulong,
+    pub f_bsize: libc::c_ulong,
+    pub f_blocks: libc::fsblkcnt_t,
+    pub f_bfree: libc::fsblkcnt_t,
+    pub f_bavail: libc::fsblkcnt_t,
+    pub f_files: libc::fsfilcnt_t,
+    pub f_ffree: libc::fsfilcnt_t,
+    pub f_fsid: u64,
+    pub f_namelen: libc::c_ulong,
+    pub f_frsize: libc::c_ulong,
+    pub f_flags: libc::c_ulong,
+    pub f_spare: [libc::c_ulong; 4],
+}
 
-fn statfs_from_info(info: FileSystemInfo) -> Statfs {
-    Statfs {
-        f_type: info.magic as libc::c_ulong,
-        f_bsize: info.bsize as libc::c_ulong,
-        f_frsize: info.frsize as libc::c_ulong,
-        f_blocks: info.blocks as libc::fsblkcnt_t,
-        f_bfree: info.bfree as libc::fsblkcnt_t,
-        f_bavail: info.bavail as libc::fsblkcnt_t,
-        f_files: info.files as libc::fsfilcnt_t,
-        f_ffree: info.ffree as libc::fsfilcnt_t,
-        f_fsid: info.fsid,
-        f_namelen: info.namelen as libc::c_ulong,
-        f_flags: info.flags as libc::c_ulong,
-        f_spare: [0; 4],
+impl From<FileSystemInfo> for Statfs {
+    fn from(info: FileSystemInfo) -> Self {
+        Self {
+            f_type: info.magic as libc::c_ulong,
+            f_bsize: info.bsize as libc::c_ulong,
+            f_frsize: info.frsize as libc::c_ulong,
+            f_blocks: info.blocks as libc::fsblkcnt_t,
+            f_bfree: info.bfree as libc::fsblkcnt_t,
+            f_bavail: info.bavail as libc::fsblkcnt_t,
+            f_files: info.files as libc::fsfilcnt_t,
+            f_ffree: info.ffree as libc::fsfilcnt_t,
+            f_fsid: info.fsid,
+            f_namelen: info.namelen as libc::c_ulong,
+            f_flags: info.flags as libc::c_ulong,
+            f_spare: [0; 4],
+        }
     }
 }
+crate::static_assert!(size_of::<Statfs>() == size_of::<libc::statfs>());
 
 pub fn statfs(path: *const c_char, buf: *mut Statfs) -> c_int {
     if path.is_null() || buf.is_null() {
@@ -802,7 +830,7 @@ pub fn statfs(path: *const c_char, buf: *mut Statfs) -> c_int {
         return -libc::EAGAIN;
     };
 
-    let statvfs = statfs_from_info(fs_info);
+    let statvfs = Statfs::from(fs_info);
     unsafe {
         copy_nonoverlapping(&statvfs, buf, 1);
     }
@@ -825,7 +853,7 @@ pub fn fstatfs(fd: i32, buf: *mut Statfs) -> c_int {
     };
 
     let fs_info = file.fs_info();
-    let statvfs = statfs_from_info(fs_info);
+    let statvfs = Statfs::from(fs_info);
     unsafe {
         copy_nonoverlapping(&statvfs, buf, 1);
     }

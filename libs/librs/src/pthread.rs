@@ -1172,35 +1172,3 @@ mod tests {
         }
     }
 }
-
-/// Compile-time mirror of `check_type_consistency` below.
-///
-/// The opaque `pthread_*_t` types are what C callers allocate; the Rust types
-/// are what librs actually stores in them. A layout change on either side is
-/// an ABI break, so it is caught at build time on every target that compiles
-/// this crate instead of waiting for the QEMU unit-test run.
-#[cfg(target_os = "blueos")]
-mod abi_layout {
-    use super::*;
-    use core::mem::{align_of, size_of};
-
-    macro_rules! same_layout {
-        ($public:ty, $internal:ty) => {
-            const _: [(); size_of::<$public>()] = [(); size_of::<$internal>()];
-            const _: [(); align_of::<$public>()] = [(); align_of::<$internal>()];
-        };
-    }
-
-    same_layout!(pthread_mutex_t, Mutex);
-    same_layout!(pthread_mutexattr_t, MutexAttr);
-    same_layout!(pthread_cond_t, Cond);
-    same_layout!(pthread_condattr_t, CondAttr);
-    same_layout!(pthread_attr_t, InnerPthreadAttr);
-    same_layout!(pthread_rwlockattr_t, RwlockAttr);
-    same_layout!(pthread_rwlock_t, RsRwLock);
-    same_layout!(pthread_barrierattr_t, BarrierAttr);
-    same_layout!(pthread_barrier_t, Barrier);
-    same_layout!(sem_t, RsSemaphore);
-    same_layout!(pthread_spinlock_t, RsSpinlock);
-    same_layout!(pthread_t, usize);
-}

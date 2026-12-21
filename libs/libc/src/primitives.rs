@@ -56,9 +56,12 @@ cfg_if! {
 }
 
 cfg_if! {
-    // BlueOS targets use the standard LP64 data model on 64-bit CPUs
-    // (matching the `lp64` LLVM ABI and `core::ffi::c_long`).
-    if #[cfg(all(target_pointer_width = "64", not(windows)))] {
+    // BlueOS uses 32-bit `long` on all targets (including 64-bit), matching the
+    // C code compiled with the BlueOS toolchain.
+    if #[cfg(target_os = "blueos")] {
+        pub type c_long = i32;
+        pub type c_ulong = u32;
+    } else if #[cfg(all(target_pointer_width = "64", not(windows)))] {
         pub type c_long = i64;
         pub type c_ulong = u64;
     } else {
