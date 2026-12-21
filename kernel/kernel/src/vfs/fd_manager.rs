@@ -66,7 +66,9 @@ pub fn close_open_files(files: Vec<Arc<dyn FileOps>>) {
     }
     for file in distinct {
         if Arc::strong_count(&file) == 1 {
-            let _ = file.close();
+            // Best effort: a failing close must not keep the remaining
+            // descriptors open, and `Result` is `#[must_use]`.
+            drop(file.close());
         }
     }
 }
