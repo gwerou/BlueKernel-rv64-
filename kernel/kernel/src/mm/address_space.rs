@@ -759,9 +759,10 @@ impl AddressSpace {
     /// frames and their contents survive; pages not yet faulted pick the new
     /// permissions up from the VMA when demand paging installs them.
     ///
-    /// A frame that is still shared with another address space (COW, refcount
-    /// > 1) never gets `W` here, even when the caller asks for write access:
-    /// the next store faults and the COW path makes the private copy.
+    /// A frame whose COW refcount is above one (still shared with another
+    /// address space) never gets `W` here, even when the caller asks for
+    /// write access: the next store faults and the COW path makes the private
+    /// copy.
     ///
     /// # Errors
     /// - [`error::code::EINVAL`] — misaligned start or length, empty access, or
