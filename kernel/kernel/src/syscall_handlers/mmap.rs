@@ -323,6 +323,39 @@ pub fn do_mprotect(addr: usize, length: usize, prot: libc::c_int) -> libc::c_int
     }
 }
 
+/// Release the mapped range `[addr, addr + length)` (`munmap(2)`).
+///
+/// Returns `0` on success or a negative errno. `addr` and `length` must be
+/// page aligned and `length` must be non-zero. Anonymous pages return to the
+/// buddy pool (a frame still shared through COW only loses one reference); a
+/// device mapping (the framebuffer) loses its leaves and VMA but never its
+/// frames. A range with no mapping at all is a successful no-op, matching
+/// Linux; a range touching the kernel-managed user stack is refused with
+/// `EPERM`.
+#[cfg(not(all(paging, target_arch = "riscv64")))]
+pub fn do_munmap(_addr: usize, _length: usize) -> libc::c_int {
+    crate::error::code::ENOSYS.to_errno()
+}
+
+/// See the non-RV64 stub above for the contract; this is the real
+/// implementation.
+#[cfg(all(paging, target_arch = "riscv64"))]
+pub fn do_munmap(addr: usize, length: usize) -> libc::c_int {
+    use crate::{error, scheduler};
+
+    if length == 0 {
+        return error::code::EINVAL.to_errno();
+    }
+    let thread = scheduler::current_thread_ref();
+    let Some(proc) = thread.process() else {
+        return error::code::EINVAL.to_errno();
+    };
+    match proc.address_space().release_range(addr, length) {
+        Ok(()) => 0,
+        Err(e) => e.to_errno(),
+    }
+}
+
 /// Direct-call entry used by `bk_syscall!` in `syscall_mode = "dsc"` builds.
 ///
 /// Kept next to `handle_context` so the two entry paths cannot drift: both end

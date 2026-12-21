@@ -58,8 +58,11 @@ pub unsafe extern "C" fn mmap(
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/munmap.html>.
-/// The BlueOS ABI has no `munmap` yet: the kernel releases a process's ranges
-/// when it retires, so this stays a successful no-op.
+///
+/// Releases the range and its anonymous backing frames back to the kernel,
+/// like Linux; a framebuffer mapping only loses its page-table entries. The
+/// address and length must be page-aligned, and unmapping a range that holds
+/// no mapping succeeds.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn munmap(addr: *mut c_void, len: size_t) -> c_int {
     unsafe { Sys::munmap(addr, len).map(|()| 0).syscall_failed() }
