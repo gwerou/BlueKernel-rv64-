@@ -48,8 +48,8 @@ use fbui::{
     PANEL, PANEL_ALT, PINK, PURPLE, RED, SECTION, SOFT, WHITE, YELLOW,
 };
 use libc::{
-    c_ulong, fb_fix_screeninfo, fb_var_screeninfo, FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO,
-    FBIOPAN_DISPLAY, O_NONBLOCK, O_RDONLY,
+    c_ulong, fb_fix_screeninfo, fb_var_screeninfo, BKFBIO_FLUSH_RECT, FBIOGET_FSCREENINFO,
+    FBIOGET_VSCREENINFO, FBIOPAN_DISPLAY, O_NONBLOCK, O_RDONLY,
 };
 
 /// `open(2)` flags: this program only ever opens the scanout read-write.
@@ -70,9 +70,9 @@ const IDLE_DELAY_MS: usize = 4;
 /// After a rendered frame, only a tiny breather so input is drained again
 /// almost immediately.
 const ACTIVE_DELAY_MS: usize = 1;
-/// Motion page frame budget: cap animation flips near 60 Hz so a fast host
-/// cannot spin the scanout path at hundreds of frames per second.
-const ANIMATION_INTERVAL_MS: u64 = 16;
+/// Motion page frame budget: cap animation flips near 30 Hz so a phone-class
+/// TCG host is not asked to push a dozen damage rectangles 60 times a second.
+const ANIMATION_INTERVAL_MS: u64 = 33;
 /// Fixed 2x software cursor. Keeping one scale lets the saved-background patch
 /// stay small (28x42) and cache-friendly.
 const CURSOR_SCALE: i32 = 2;
@@ -128,20 +128,54 @@ fn panic(_: &PanicInfo) -> ! {
 
 // The image links no libc, and the compiler lowers struct initialization,
 // buffer fills and strlen to these helpers. They have to exist here or the
-// link fails.
+// link fails. Word-sized volatile accesses keep these helpers fast under
+// emulation without letting the compiler turn them into recursive calls.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn memset(dst: *mut u8, value: c_int, len: usize) -> *mut u8 {
-    let mut index = 0usize;
-    while index < len {
-        unsafe { core::ptr::write_volatile(dst.add(index), value as u8) };
-        index += 1;
+    let byte = value as u8;
+    let start = dst as usize;
+    let end = start.wrapping_add(len);
+    let mut cursor = start;
+    while cursor < end && cursor & 7 != 0 {
+        unsafe { core::ptr::write_volatile(cursor as *mut u8, byte) };
+        cursor += 1;
+    }
+    let pattern = u64::from_ne_bytes([byte; 8]);
+    while cursor + 8 <= end {
+        unsafe { core::ptr::write_volatile(cursor as *mut u64, pattern) };
+        cursor += 8;
+    }
+    while cursor < end {
+        unsafe { core::ptr::write_volatile(cursor as *mut u8, byte) };
+        cursor += 1;
     }
     dst
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+    let dst_addr = dst as usize;
+    let src_addr = src as usize;
     let mut index = 0usize;
+    if (dst_addr & 7) == (src_addr & 7) {
+        let head = (8 - (dst_addr & 7)) & 7;
+        let head = head.min(len);
+        while index < head {
+            unsafe {
+                core::ptr::write_volatile(dst.add(index), core::ptr::read_volatile(src.add(index)))
+            };
+            index += 1;
+        }
+        while index + 8 <= len {
+            unsafe {
+                core::ptr::write_volatile(
+                    dst.add(index).cast::<u64>(),
+                    core::ptr::read_volatile(src.add(index).cast::<u64>()),
+                )
+            };
+            index += 8;
+        }
+    }
     while index < len {
         unsafe {
             core::ptr::write_volatile(dst.add(index), core::ptr::read_volatile(src.add(index)))
@@ -153,7 +187,7 @@ unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
-    if (dst as usize) < (src as usize) {
+    if (dst as usize) <= (src as usize) {
         return unsafe { memcpy(dst, src, len) };
     }
     let mut index = len;
@@ -270,6 +304,38 @@ fn fail(stage: &str, code: isize) -> ! {
 
 fn ioctl(fd: usize, request: c_ulong, arg: usize) -> isize {
     unsafe { raw_syscall(NR::Ioctl as usize, fd, request as usize, arg) as isize }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FbFlushRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+/// Push one changed rectangle of the visible frame to the display. The kernel
+/// translates it to a virtio-gpu TRANSFER_TO_HOST_2D + RESOURCE_FLUSH pair;
+/// unlike FBIOPAN_DISPLAY this does not resubmit the whole 1080p surface.
+fn flush_rect(fd: usize, x: i32, y: i32, w: i32, h: i32) -> bool {
+    if w <= 0 || h <= 0 {
+        return true;
+    }
+    if x < 0 || y < 0 {
+        return false;
+    }
+    let mut rect = FbFlushRect {
+        x: x as u32,
+        y: y as u32,
+        width: w as u32,
+        height: h as u32,
+    };
+    ioctl(
+        fd,
+        BKFBIO_FLUSH_RECT as c_ulong,
+        &mut rect as *mut FbFlushRect as usize,
+    ) == 0
 }
 
 fn c_str_eq(arg: *const c_char, expected: &[u8]) -> bool {
@@ -1796,10 +1862,17 @@ fn draw_dashboard(
     draw_dashboard_buttons(g, l);
 }
 
+fn redraw_strip(g: &mut Gfx, x: i32, y: i32, scale: i32, max_w: i32, color: u32, text: &str) {
+    // Erase only this text line's band; the card frame and static lines stay
+    // untouched on the display (and in the damage rectangle list).
+    g.fill_rect(x, y - 2, max_w, 7 * scale + 4, PANEL);
+    g.text_fit(x, y, scale, max_w, color, text);
+}
+
 fn refresh_dashboard(
     g: &mut Gfx,
     l: &Layout,
-    info: &FbInfo,
+    _info: &FbInfo,
     sys: &SysInfo,
     input: &InputState,
     uptime_ms: u64,
@@ -1807,9 +1880,130 @@ fn refresh_dashboard(
     frame: u64,
     flips: u64,
 ) {
-    draw_dashboard_card1(g, l, sys);
-    draw_dashboard_card2(g, l, sys, input, uptime_ms, fps_x10, frame, flips);
-    draw_dashboard_card3(g, l, sys, info, uptime_ms);
+    let (pad, title_s, big_s, line_s, step) = dash_metrics(l);
+    let title_gap = if l.compact { 4 } else { 8 };
+    let big_gap = if l.compact { 4 } else { 8 };
+
+    // Card 1 / memory: big usage line, available line, max-used line, bar.
+    {
+        let c = l.dash_cards[1];
+        let x = c.x + pad + 6;
+        let max_w = c.w - 2 * pad - 6;
+        let mut y = c.y + pad;
+        y += 7 * title_s + title_gap;
+        let used_mb = sys.mem_used_kb / 1024;
+        let total_mb = sys.mem_total_kb / 1024;
+        let avail_mb = sys.mem_avail_kb / 1024;
+        let max_mb = sys.mem_max_kb / 1024;
+        let percent = sys
+            .mem_used_kb
+            .saturating_mul(100)
+            .checked_div(sys.mem_total_kb)
+            .unwrap_or(0)
+            .min(100);
+        let mut line = LineBuf::new();
+        if sys.mem_valid {
+            line.push_u64(used_mb);
+            line.push_str(" / ");
+            line.push_u64(total_mb);
+            line.push_str(" MB");
+        } else {
+            line.push_str("PROC MEMINFO N/A");
+        }
+        redraw_strip(g, x, y, big_s, max_w, WHITE, line.as_str());
+        y += 7 * big_s + big_gap;
+
+        line = LineBuf::new();
+        line.push_str("AVAILABLE ");
+        line.push_u64(avail_mb);
+        line.push_str(" MB");
+        redraw_strip(g, x, y, line_s, max_w, SOFT, line.as_str());
+        y += step;
+
+        line = LineBuf::new();
+        line.push_str("MAX USED ");
+        line.push_u64(max_mb);
+        line.push_str(" MB / ");
+        line.push_usize(percent as usize);
+        line.push_str("%");
+        redraw_strip(g, x, y, line_s, max_w, SOFT, line.as_str());
+        y += step;
+
+        // TOTAL line is static, but advance past it exactly like the full draw.
+        y += step;
+        let bar_h = if l.compact {
+            12
+        } else if l.large {
+            26
+        } else {
+            18
+        };
+        let bar_y = (c.bottom() - pad - bar_h).min(y + 4);
+        if bar_y > y {
+            g.fill_rect(x, bar_y, max_w, bar_h, SECTION);
+            g.frame_rect(x, bar_y, max_w, bar_h, 1, BORDER);
+            let fill_w = ((max_w - 4) as u64 * percent / 100) as i32;
+            if fill_w > 0 {
+                g.fill_rect(x + 2, bar_y + 2, fill_w, bar_h - 4, GREEN);
+            }
+        }
+    }
+
+    // Card 2 / uptime, frame rate, input counters.
+    {
+        let c = l.dash_cards[2];
+        let x = c.x + pad + 6;
+        let max_w = c.w - 2 * pad - 6;
+        let mut y = c.y + pad;
+        y += 7 * title_s + title_gap;
+        y += 7 * big_s + big_gap;
+
+        let mut line = LineBuf::new();
+        line.push_str("UPTIME ");
+        push_mmss(&mut line, uptime_ms);
+        redraw_strip(g, x, y, line_s, max_w, SOFT, line.as_str());
+        y += step;
+
+        line = LineBuf::new();
+        line.push_str("FPS ");
+        push_fps_x10(&mut line, fps_x10);
+        line.push_str(" / FRAME ");
+        line.push_u64(frame);
+        line.push_str(" / FLIP ");
+        line.push_u64(flips);
+        redraw_strip(g, x, y, line_s, max_w, SOFT, line.as_str());
+        y += step;
+
+        line = LineBuf::new();
+        line.push_str("INPUT ");
+        line.push_usize(input.nodes);
+        line.push_str(" NODES / EVENTS ");
+        line.push_usize(input.events as usize);
+        redraw_strip(g, x, y, line_s, max_w, SOFT, line.as_str());
+        y += step;
+
+        line = LineBuf::new();
+        line.push_str("CLICKS ");
+        line.push_usize(input.clicks as usize);
+        line.push_str(" / LAST KEY ");
+        line.push_usize(input.last_key as usize);
+        redraw_strip(g, x, y, line_s, max_w, MUTED, line.as_str());
+    }
+
+    // Card 3 / only the session elapsed time is live.
+    {
+        let c = l.dash_cards[3];
+        let x = c.x + pad + 6;
+        let max_w = c.w - 2 * pad - 6;
+        let mut y = c.y + pad;
+        y += 7 * title_s + title_gap;
+        y += 7 * big_s + big_gap;
+        y += step * 3;
+        let mut line = LineBuf::new();
+        line.push_str("SESSION ELAPSED ");
+        push_mmss(&mut line, uptime_ms);
+        redraw_strip(g, x, y, line_s, max_w, MUTED, line.as_str());
+    }
 }
 
 fn draw_display_page(g: &mut Gfx, l: &Layout, state: &AppState, info: &FbInfo, input: &InputState) {
@@ -2386,12 +2580,19 @@ fn draw_motion_title(g: &mut Gfx, l: &Layout, fps_x10: u32, flips: u64, yoffset:
     }
 }
 
-fn draw_motion_header(g: &mut Gfx, l: &Layout, state: &AppState) {
+fn draw_motion_header(g: &mut Gfx, l: &Layout, state: &AppState, full: bool) {
     let Some((field, _inner)) = motion_field(l) else {
         return;
     };
     let header_h = 20;
-    g.fill_rect(field.x + 2, field.y + 2, field.w - 4, header_h, HEADER);
+    if full {
+        g.fill_rect(field.x + 2, field.y + 2, field.w - 4, header_h, HEADER);
+    } else {
+        // Incremental ticks only repaint the status text band; the strip's
+        // background and the field chrome stay as already painted.
+        let band_w = (field.w - 12).min(340).max(16);
+        g.fill_rect(field.x + 6, field.y + 4, band_w, header_h - 6, HEADER);
+    }
     let mut line = LineBuf::new();
     line.push_str(if state.anim_running {
         "ANIMATION RUNNING"
@@ -2453,7 +2654,7 @@ fn draw_motion_page(
     };
     g.fill_rect(field.x, field.y, field.w, field.h, SECTION);
     g.frame_rect(field.x, field.y, field.w, field.h, 2, BORDER);
-    draw_motion_header(g, l, state);
+    draw_motion_header(g, l, state, true);
     draw_motion_objects(g, l, state.anim_tick);
 
     draw_button(
@@ -2482,7 +2683,7 @@ fn draw_motion_page(
 
 fn refresh_motion_step(g: &mut Gfx, l: &Layout, state: &AppState, old_tick: u64) {
     clear_motion_objects(g, l, old_tick);
-    draw_motion_header(g, l, state);
+    draw_motion_header(g, l, state, false);
     draw_motion_objects(g, l, state.anim_tick);
 }
 
@@ -2966,6 +3167,7 @@ unsafe extern "C" fn fb_paint_main(argc: usize, argv: *const *const c_char) -> !
     let mut last_motion_ms = stats_ms;
     let mut active_buf = 0usize;
     let mut cursor_drawn = false;
+    let mut flush_supported = true;
     let mut shown_x = input.x;
     let mut shown_y = input.y;
     let mut shown_events = input.events;
@@ -2989,7 +3191,7 @@ unsafe extern "C" fn fb_paint_main(argc: usize, argv: *const *const c_char) -> !
         }
 
         let now = now_ms();
-        let mut full = state.full_redraw;
+        let full = state.full_redraw || !cursor_drawn;
         state.full_redraw = false;
 
         let mut stats_due = false;
@@ -3035,7 +3237,11 @@ unsafe extern "C" fn fb_paint_main(argc: usize, argv: *const *const c_char) -> !
         };
 
         if full {
-            let target_buf = if double_buffered {
+            // The first frame paints the buffer already on scanout, so the
+            // console replaces the boot dashboard in place without a
+            // set_scanout round trip. Later page changes use the back buffer.
+            let switch_buffer = double_buffered && cursor_drawn;
+            let target_buf = if switch_buffer {
                 active_buf ^ 1
             } else {
                 active_buf
@@ -3066,16 +3272,32 @@ unsafe extern "C" fn fb_paint_main(argc: usize, argv: *const *const c_char) -> !
             state.cursor_x = cursor_x;
             state.cursor_y = cursor_y;
             draw_cursor(&mut gfx, &input);
-            var.yoffset = yoffset as u32;
-            let ret = ioctl(
-                fd,
-                FBIOPAN_DISPLAY,
-                &mut var as *mut fb_var_screeninfo as usize,
-            );
-            if ret != 0 {
-                fail("FBIOPAN_DISPLAY", ret);
+            if switch_buffer {
+                var.yoffset = yoffset as u32;
+                let ret = ioctl(
+                    fd,
+                    FBIOPAN_DISPLAY,
+                    &mut var as *mut fb_var_screeninfo as usize,
+                );
+                if ret != 0 {
+                    fail("FBIOPAN_DISPLAY", ret);
+                }
+                active_buf = target_buf;
+            } else if flush_supported && flush_rect(fd, 0, 0, width, height) {
+                // Already scanout; transfer and flush in place.
+            } else {
+                flush_supported = false;
+                var.yoffset = yoffset as u32;
+                let ret = ioctl(
+                    fd,
+                    FBIOPAN_DISPLAY,
+                    &mut var as *mut fb_var_screeninfo as usize,
+                );
+                if ret != 0 {
+                    fail("FBIOPAN_DISPLAY", ret);
+                }
+                active_buf = target_buf;
             }
-            active_buf = target_buf;
             cursor_drawn = true;
         } else {
             let yoffset = active_buf * height as usize;
@@ -3085,12 +3307,19 @@ unsafe extern "C" fn fb_paint_main(argc: usize, argv: *const *const c_char) -> !
                 width,
                 height,
             );
+            gfx.begin_damage();
             if cursor_drawn {
                 restore_cursor_patch(
                     &mut gfx,
                     state.cursor_x,
                     state.cursor_y,
                     &state.cursor_backup,
+                );
+                gfx.add_damage(
+                    state.cursor_x - CURSOR_SCALE,
+                    state.cursor_y - CURSOR_SCALE,
+                    CURSOR_PATCH_W as i32,
+                    CURSOR_PATCH_H as i32,
                 );
             }
             if motion_advanced {
@@ -3154,14 +3383,34 @@ unsafe extern "C" fn fb_paint_main(argc: usize, argv: *const *const c_char) -> !
             state.cursor_x = cursor_x;
             state.cursor_y = cursor_y;
             draw_cursor(&mut gfx, &input);
-            var.yoffset = yoffset as u32;
-            let ret = ioctl(
-                fd,
-                FBIOPAN_DISPLAY,
-                &mut var as *mut fb_var_screeninfo as usize,
-            );
-            if ret != 0 {
-                fail("FBIOPAN_DISPLAY", ret);
+            let mut flushed = false;
+            if flush_supported {
+                let damage = gfx.damage_rects();
+                let mut index = 0usize;
+                let mut ok = true;
+                while index < damage.len() {
+                    let rect = damage[index];
+                    if !flush_rect(fd, rect.x, rect.y, rect.w, rect.h) {
+                        ok = false;
+                        break;
+                    }
+                    index += 1;
+                }
+                flushed = ok;
+                if !ok {
+                    flush_supported = false;
+                }
+            }
+            if !flushed {
+                var.yoffset = yoffset as u32;
+                let ret = ioctl(
+                    fd,
+                    FBIOPAN_DISPLAY,
+                    &mut var as *mut fb_var_screeninfo as usize,
+                );
+                if ret != 0 {
+                    fail("FBIOPAN_DISPLAY", ret);
+                }
             }
             cursor_drawn = true;
         }

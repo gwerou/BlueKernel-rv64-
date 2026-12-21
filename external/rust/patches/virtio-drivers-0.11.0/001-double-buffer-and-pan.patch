@@ -1,7 +1,8 @@
-# Patch: double-buffered framebuffer and page flip for virtio-gpu.
+# Patch: double-buffered framebuffer, page flip and rectangle flush for virtio-gpu.
 # Reason: BlueKernel's /dev/fb0 stacks two frames in one resource and uses
 # FBIOPAN_DISPLAY to flip between them; the 0.11 driver only builds a
-# single-frame resource and can only flush it whole.
+# single-frame resource and can only flush it whole. BKFBIO_FLUSH_RECT also
+# needs a visible-frame rectangle transfer/flush that leaves scanout alone.
 
 --- a/src/device/gpu.rs
 +++ b/src/device/gpu.rs
@@ -46,14 +47,14 @@
          self.rect = Some(display_info.rect);
 +        self.buffers = count;
 +        self.yoffset = 0;
- 
--        // create resource 2d
++
 +        let virtual_height = display_info
 +            .rect
 +            .height
 +            .checked_mul(count)
 +            .ok_or(Error::InvalidParam)?;
-+
+ 
+-        // create resource 2d
 +        // create resource 2d, tall enough for every frame
          self.resource_create_2d(
              RESOURCE_ID_FB,
@@ -75,7 +76,7 @@
          self.set_scanout(display_info.rect, SCANOUT_ID, RESOURCE_ID_FB)?;
  
          // SAFETY: `Dma::new` guarantees that the pointer returned from
-@@ -127,9 +152,15 @@
+@@ -127,9 +152,33 @@
          Ok(buf)
      }
  
@@ -84,16 +85,34 @@
      pub fn flush(&mut self) -> Result {
 -        let rect = self.rect.ok_or(Error::NotReady)?;
 +        let visible = self.rect.ok_or(Error::NotReady)?;
++        self.flush_rect(0, 0, visible.width, visible.height)
++    }
++
++    /// Transfer and flush one rectangle of the visible frame. Coordinates are
++    /// relative to the visible frame (the active `yoffset` is added here), so a
++    /// mapped framebuffer client can push a cursor-sized update without
++    /// resubmitting the whole 1080p surface.
++    pub fn flush_rect(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result {
++        let visible = self.rect.ok_or(Error::NotReady)?;
++        if width == 0
++            || height == 0
++            || x >= visible.width
++            || y >= visible.height
++            || width > visible.width - x
++            || height > visible.height - y
++        {
++            return Err(Error::InvalidParam);
++        }
 +        let rect = Rect {
-+            x: 0,
-+            y: self.yoffset,
-+            width: visible.width,
-+            height: visible.height,
++            x,
++            y: self.yoffset + y,
++            width,
++            height,
 +        };
          // copy data from guest to host
          self.transfer_to_host_2d(rect, 0, RESOURCE_ID_FB)?;
          // flush data to screen
-@@ -137,6 +168,30 @@
+@@ -137,6 +186,35 @@
          Ok(())
      }
  
@@ -101,12 +120,17 @@
 +    /// to the host, point the scanout at it and flush it.
 +    ///
 +    /// `yoffset` may address any row whose frame still fits in the resource;
-+    /// a multiple of the display height is a plain page flip.
++    /// a multiple of the display height is a plain page flip. Repeating the
++    /// current `yoffset` is an in-place flush without a `SET_SCANOUT` round
++    /// trip, which avoids rebuilding the host display surface per frame.
 +    pub fn pan(&mut self, yoffset: u32) -> Result {
 +        let visible = self.rect.ok_or(Error::NotReady)?;
 +        let total_height = visible.height * self.buffers;
 +        if yoffset >= total_height || visible.height > total_height - yoffset {
 +            return Err(Error::InvalidParam);
++        }
++        if yoffset == self.yoffset {
++            return self.flush_rect(0, 0, visible.width, visible.height);
 +        }
 +        let rect = Rect {
 +            x: 0,

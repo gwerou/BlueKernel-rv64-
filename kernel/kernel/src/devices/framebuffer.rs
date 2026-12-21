@@ -16,7 +16,10 @@ use crate::devices::{Device, DeviceClass, DeviceId, DeviceManager};
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use blueos_infra::tinyrwlock::RwLock;
 use embedded_io::ErrorKind;
-use libc::{FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO, FBIOPAN_DISPLAY, FBIOPUT_VSCREENINFO};
+use libc::{
+    BKFBIO_FLUSH_RECT, FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO, FBIOPAN_DISPLAY,
+    FBIOPUT_VSCREENINFO,
+};
 
 /// Linux framebuffer character-device major number.
 pub const FRAMEBUFFER_MAJOR: usize = 29;
@@ -135,7 +138,18 @@ pub struct FramebufferVariableInfo {
     pub reserved: [u32; 4],
 }
 
+/// One changed rectangle of the visible frame for [`FramebufferOps::flush_rect`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct FramebufferFlushRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 const _: [(); 12] = [(); core::mem::size_of::<FramebufferBitfield>()];
+const _: [(); 16] = [(); core::mem::size_of::<FramebufferFlushRect>()];
 const _: [(); 80] = [(); core::mem::size_of::<FramebufferFixedInfo>()];
 const _: [(); 160] = [(); core::mem::size_of::<FramebufferVariableInfo>()];
 
@@ -200,6 +214,17 @@ pub trait FramebufferOps {
     /// (virtio-gpu transfers to the host) override this and stage writes
     /// instead of paying a round trip per `write_bytes`.
     fn flush(&mut self) -> Result<(), ErrorKind> {
+        Ok(())
+    }
+
+    /// Push only one changed rectangle of the currently visible frame.
+    ///
+    /// Coordinates are relative to the visible frame (the driver adds the
+    /// active `yoffset`); memory-backed panels already show their writes, so
+    /// the default is a no-op. virtio-gpu overrides this with a bounded
+    /// TRANSFER_TO_HOST_2D + RESOURCE_FLUSH instead of resubmitting a full
+    /// 1080p surface for every cursor step.
+    fn flush_rect(&mut self, _x: u32, _y: u32, _width: u32, _height: u32) -> Result<(), ErrorKind> {
         Ok(())
     }
 
@@ -344,6 +369,18 @@ impl<T: FramebufferOps + 'static> Device for FramebufferDevice<T> {
                 unsafe {
                     store_user_variable_info(arg as *mut FramebufferVariableInfo, &variable_info)
                 }
+            }
+            req if req == BKFBIO_FLUSH_RECT => {
+                if arg == 0 {
+                    return Err(ErrorKind::InvalidInput);
+                }
+                let rect = unsafe { core::ptr::read_unaligned(arg as *const FramebufferFlushRect) };
+                if rect.width == 0 || rect.height == 0 {
+                    return Err(ErrorKind::InvalidInput);
+                }
+                self.ops
+                    .write()
+                    .flush_rect(rect.x, rect.y, rect.width, rect.height)
             }
             req if req == FBIOPAN_DISPLAY => {
                 // The argument is an `fb_var_screeninfo` whose `yoffset` picks

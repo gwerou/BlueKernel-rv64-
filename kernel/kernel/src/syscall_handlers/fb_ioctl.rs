@@ -39,9 +39,12 @@ pub const FBIOGET_FSCREENINFO: u32 = 0x4602;
 pub const FBIOGET_VSCREENINFO: u32 = 0x4600;
 pub const FBIOPUT_VSCREENINFO: u32 = 0x4601;
 pub const FBIOPAN_DISPLAY: u32 = 0x4606;
+/// BlueKernel extension: transfer/flush one changed visible-frame rectangle.
+pub const BKFBIO_FLUSH_RECT: u32 = 0x46F0;
 
 const FIXED_LEN: usize = 80;
 const VAR_LEN: usize = 160;
+const RECT_LEN: usize = 16;
 
 /// Bytes staged for one request: the larger of the two fbdev structs.
 #[repr(C, align(8))]
@@ -51,7 +54,11 @@ struct Stage([u8; VAR_LEN]);
 pub const fn is_framebuffer_request(cmd: u32) -> bool {
     matches!(
         cmd,
-        FBIOGET_FSCREENINFO | FBIOGET_VSCREENINFO | FBIOPUT_VSCREENINFO | FBIOPAN_DISPLAY
+        FBIOGET_FSCREENINFO
+            | FBIOGET_VSCREENINFO
+            | FBIOPUT_VSCREENINFO
+            | FBIOPAN_DISPLAY
+            | BKFBIO_FLUSH_RECT
     )
 }
 
@@ -66,6 +73,7 @@ pub fn dispatch(root: usize, fd: c_int, request: u64, arg: usize) -> isize {
         FBIOGET_FSCREENINFO => (FIXED_LEN, Direction::Out),
         FBIOGET_VSCREENINFO => (VAR_LEN, Direction::Out),
         FBIOPUT_VSCREENINFO | FBIOPAN_DISPLAY => (VAR_LEN, Direction::In),
+        BKFBIO_FLUSH_RECT => (RECT_LEN, Direction::In),
         _ => return -libc::EINVAL as isize,
     };
     if arg == 0 {
