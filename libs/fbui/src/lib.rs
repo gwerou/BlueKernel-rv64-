@@ -127,6 +127,124 @@ pub fn text_width(text: &str, scale: i32) -> i32 {
     }
 }
 
+/// One rectangle of pixels changed during a damage-tracked frame. The user
+/// console hands these rectangles to the framebuffer driver so a virtio-gpu
+/// update transfers only what changed instead of a whole 1080p frame.
+#[derive(Clone, Copy, Default)]
+pub struct DamageRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// Maximum coalesced damage rectangles kept per frame. A cursor move, a
+/// status line and a dashboard strip usually collapse into two or three boxes;
+/// once the list fills, the smallest-union pair is merged instead of falling
+/// back to a full-screen transfer.
+const MAX_DAMAGE_RECTS: usize = 12;
+
+#[derive(Clone, Copy)]
+struct DamageTracker {
+    rects: [DamageRect; MAX_DAMAGE_RECTS],
+    len: usize,
+    enabled: bool,
+}
+
+impl DamageTracker {
+    const fn new() -> Self {
+        Self {
+            rects: [DamageRect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            }; MAX_DAMAGE_RECTS],
+            len: 0,
+            enabled: false,
+        }
+    }
+
+    fn add(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        if !self.enabled || w <= 0 || h <= 0 {
+            return;
+        }
+        let mut nx = x;
+        let mut ny = y;
+        let mut nw = w;
+        let mut nh = h;
+        // Pick the single best merge candidate (least extra area in the
+        // existing rectangle) instead of the first passing one. Text glyphs
+        // must fold into the strip/header that already covers them rather
+        // than growing an unrelated nearby animation box.
+        let mut best: Option<usize> = None;
+        let mut best_overflow = i64::MAX;
+        let mut best_union = i64::MAX;
+        let mut best_bounds = (nx, ny, nw, nh);
+        for (index, r) in self.rects[..self.len].iter().enumerate() {
+            let ux0 = r.x.min(nx);
+            let uy0 = r.y.min(ny);
+            let ux1 = (r.x + r.w).max(nx + nw);
+            let uy1 = (r.y + r.h).max(ny + nh);
+            let union = (ux1 - ux0) as i64 * (uy1 - uy0) as i64;
+            let r_area = r.w as i64 * r.h as i64;
+            let sum = r_area + (nw as i64 * nh as i64);
+            if union <= sum.saturating_mul(2) + 512 {
+                let overflow = union.saturating_sub(r_area);
+                if best.is_none()
+                    || overflow < best_overflow
+                    || (overflow == best_overflow && union < best_union)
+                {
+                    best = Some(index);
+                    best_overflow = overflow;
+                    best_union = union;
+                    best_bounds = (ux0, uy0, ux1 - ux0, uy1 - uy0);
+                }
+            }
+        }
+        if let Some(index) = best {
+            nx = best_bounds.0;
+            ny = best_bounds.1;
+            nw = best_bounds.2;
+            nh = best_bounds.3;
+            self.len -= 1;
+            self.rects[index] = self.rects[self.len];
+        }
+        let next = DamageRect {
+            x: nx,
+            y: ny,
+            w: nw,
+            h: nh,
+        };
+        if self.len < MAX_DAMAGE_RECTS {
+            self.rects[self.len] = next;
+            self.len += 1;
+            return;
+        }
+        let mut best = 0usize;
+        let mut best_union = i64::MAX;
+        let mut best_rect = next;
+        for (index, r) in self.rects.iter().enumerate() {
+            let ux0 = r.x.min(nx);
+            let uy0 = r.y.min(ny);
+            let ux1 = (r.x + r.w).max(nx + nw);
+            let uy1 = (r.y + r.h).max(ny + nh);
+            let union = (ux1 - ux0) as i64 * (uy1 - uy0) as i64;
+            if union < best_union {
+                best_union = union;
+                best = index;
+                best_rect = DamageRect {
+                    x: ux0,
+                    y: uy0,
+                    w: ux1 - ux0,
+                    h: uy1 - uy0,
+                };
+            }
+        }
+        self.rects[best] = best_rect;
+    }
+}
+
 /// Pixel drawing surface. `line` is the row pitch in pixels (not bytes).
 #[derive(Clone, Copy)]
 pub struct Gfx {
@@ -134,6 +252,7 @@ pub struct Gfx {
     pub line: usize,
     pub width: i32,
     pub height: i32,
+    damage: DamageTracker,
 }
 
 impl Gfx {
@@ -143,6 +262,36 @@ impl Gfx {
             line,
             width,
             height,
+            damage: DamageTracker::new(),
+        }
+    }
+
+    /// Start recording changed rectangles for an incremental frame.
+    pub fn begin_damage(&mut self) {
+        self.damage = DamageTracker {
+            rects: [DamageRect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            }; MAX_DAMAGE_RECTS],
+            len: 0,
+            enabled: true,
+        };
+    }
+
+    /// Record a rectangle changed by a path that writes pixels directly
+    /// (the saved cursor background patch, for example).
+    pub fn add_damage(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        self.damage.add(x, y, w, h);
+    }
+
+    /// Coalesced damage rectangles collected since [`Self::begin_damage`].
+    pub fn damage_rects(&self) -> &[DamageRect] {
+        if self.damage.enabled {
+            &self.damage.rects[..self.damage.len]
+        } else {
+            &[]
         }
     }
 
@@ -153,6 +302,9 @@ impl Gfx {
     pub fn put(&mut self, x: i32, y: i32, color: u32) {
         if x < 0 || y < 0 || x >= self.width || y >= self.height {
             return;
+        }
+        if self.damage.enabled {
+            self.damage.add(x, y, 1, 1);
         }
         unsafe {
             let row = self.base.add(y as usize * self.line);
@@ -171,15 +323,35 @@ impl Gfx {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        if self.damage.enabled {
+            self.damage
+                .add(x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32);
+        }
+        let count = x1 - x0;
+        // Store two 32-bit pixels per 64-bit write when the row is aligned;
+        // clearing a 1920x1080 surface drops from 2M stores to 1M.
+        let packed = (color as u64) | ((color as u64) << 32);
         for yy in y0..y1 {
             // SAFETY: x0..x1 and y0..y1 were clamped to the surface bounds by
             // the caller above, and `line` is the pitch in pixels.
             unsafe {
-                let row = core::ptr::slice_from_raw_parts_mut(
-                    self.base.add(yy * self.line + x0),
-                    x1 - x0,
-                );
-                (*row).fill(color);
+                let row = self.base.add(yy * self.line + x0);
+                let mut index = 0usize;
+                if (row as usize) & 4 != 0 {
+                    core::ptr::write_volatile(row, color);
+                    index = 1;
+                }
+                let pairs = (count - index) / 2;
+                if pairs > 0 {
+                    let words =
+                        core::ptr::slice_from_raw_parts_mut(row.add(index).cast::<u64>(), pairs);
+                    (*words).fill(packed);
+                    index += pairs * 2;
+                }
+                while index < count {
+                    core::ptr::write_volatile(row.add(index), color);
+                    index += 1;
+                }
             }
         }
         // Keep the framebuffer stores observable to the compiler even though
@@ -377,7 +549,10 @@ impl Gfx {
 
 /// Small stack-formatted ASCII line builder: no allocator, no `fmt`.
 pub struct LineBuf {
-    bytes: [u8; 128],
+    // Only `bytes[..len]` is ever read. Keeping the backing storage
+    // uninitialised avoids a 128-byte memset in every formatter call, which
+    // is noticeable when QEMU is emulating the guest CPU on a phone.
+    bytes: [core::mem::MaybeUninit<u8>; 128],
     len: usize,
 }
 
@@ -390,7 +565,7 @@ impl Default for LineBuf {
 impl LineBuf {
     pub const fn new() -> Self {
         Self {
-            bytes: [0u8; 128],
+            bytes: [const { core::mem::MaybeUninit::uninit() }; 128],
             len: 0,
         }
     }
@@ -401,7 +576,7 @@ impl LineBuf {
 
     pub fn push_byte(&mut self, byte: u8) {
         if self.len < self.bytes.len() {
-            self.bytes[self.len] = byte;
+            self.bytes[self.len].write(byte);
             self.len += 1;
         }
     }
@@ -473,7 +648,11 @@ impl LineBuf {
     }
 
     pub fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+        // SAFETY: every index below `len` was initialized by `push_byte`
+        // before `len` was advanced past it.
+        let bytes =
+            unsafe { core::slice::from_raw_parts(self.bytes.as_ptr().cast::<u8>(), self.len) };
+        core::str::from_utf8(bytes).unwrap_or("")
     }
 }
 

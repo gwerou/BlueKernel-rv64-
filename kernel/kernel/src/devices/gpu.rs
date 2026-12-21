@@ -285,6 +285,23 @@ impl FramebufferOps for VirtioGpuFramebuffer {
         Ok(())
     }
 
+    fn flush_rect(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<(), ErrorKind> {
+        if width == 0
+            || height == 0
+            || x >= self.width
+            || y >= self.height
+            || width > self.width - x
+            || height > self.height - y
+        {
+            return Err(ErrorKind::InvalidInput);
+        }
+        // Mapped framebuffer writers leave no staged `dirty` range behind, so
+        // this pushes only the caller's rectangle unconditionally.
+        self.gpu
+            .flush_rect(x, y, width, height)
+            .map_err(device_error)
+    }
+
     fn pan(&mut self, yoffset: u32) -> Result<(), ErrorKind> {
         if yoffset > self.max_yoffset() {
             return Err(ErrorKind::InvalidInput);

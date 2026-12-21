@@ -283,6 +283,10 @@ pub const FBIOGET_VSCREENINFO: c_ulong = 0x4600;
 pub const FBIOPUT_VSCREENINFO: c_ulong = 0x4601;
 pub const FBIOGET_FSCREENINFO: c_ulong = 0x4602;
 pub const FBIOPAN_DISPLAY: c_ulong = 0x4606;
+/// BlueKernel extension: flush one changed rectangle of the visible frame.
+/// The argument is a `struct { u32 x, y, width, height; }` in visible-frame
+/// coordinates. Unlike `FBIOPAN_DISPLAY`, this never changes the scanout.
+pub const BKFBIO_FLUSH_RECT: c_ulong = 0x46F0;
 pub const TCGETS: c_ulong = 0x5401;
 pub const TCSETS: c_ulong = 0x5402;
 pub const TCSETSW: c_ulong = 0x5403;
