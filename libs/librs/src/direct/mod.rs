@@ -26,7 +26,7 @@ use crate::{
 };
 
 use alloc::{boxed::Box, vec::Vec};
-use blueos_header::syscalls::NR::{Close, Lseek, Mount, Umount};
+use blueos_header::syscalls::NR::{Close, Lseek, Mount, Umount, Wait4};
 use blueos_scal::bk_syscall;
 use core::{ptr, slice};
 use libc::{c_char, c_int, c_long, c_ulong, c_void, off_t, EINVAL, EIO, ENOMEM, SEEK_SET};
@@ -278,6 +278,12 @@ pub unsafe extern "C" fn mount(
 pub unsafe extern "C" fn umount(_target: *const c_char) -> c_int {
     // NOTE: not posix call
     bk_syscall!(Umount, _target) as c_int
+}
+
+/// Reap a child: `wait4(pid, status, options, NULL)`. Returns the reaped pid
+/// or `-errno`; `status` receives the raw POSIX wait status word.
+pub unsafe fn wait4(pid: c_int, status: *mut c_int, options: c_int) -> isize {
+    bk_syscall!(Wait4, pid, status, options, 0usize) as isize
 }
 
 #[cfg(test)]

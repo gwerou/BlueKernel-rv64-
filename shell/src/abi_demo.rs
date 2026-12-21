@@ -1244,6 +1244,7 @@ fn wait4_syscall(pid: isize, status: *mut i32, options: usize) -> isize {
             options,
             0,
             0,
+            0,
         )
     }) as isize
 }
