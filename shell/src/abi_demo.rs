@@ -38,8 +38,10 @@ const SIGUSR2: i32 = 12;
 const SIGALRM: i32 = 14;
 
 const EPERM: isize = 1;
+const ESRCH: isize = 3;
 const EINTR: isize = 4;
 const EAGAIN: isize = 11;
+const EINVAL: isize = 22;
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
@@ -333,6 +335,10 @@ fn sigaction_install(signo: i32, act: &SigAction, old: Option<&mut SigAction>) -
             old_ptr,
         ) as isize
     }
+}
+
+fn kill_syscall(pid: i32, sig: i32) -> isize {
+    unsafe { raw_syscall(NR::Kill as usize, pid as isize as usize, sig as usize, 0) as isize }
 }
 
 fn queue_signal(pid: usize, signo: i32) -> isize {
@@ -777,6 +783,43 @@ fn test_sigtimedwait(pid: usize) {
     }
 }
 
+fn test_kill(pid: usize) {
+    // Self-targeted kill with SIGUSR1: blocked so the signal only becomes
+    // pending and can be consumed by sigtimedwait.
+    if sigprocmask_how(SIG_SETMASK, Some(bit(SIGUSR1)), None) != 0 {
+        fail(b"kill block usr1");
+    }
+    if kill_syscall(pid as i32, SIGUSR1) != 0 {
+        fail(b"kill self usr1");
+    }
+    if sigpending() & bit(SIGUSR1) == 0 {
+        fail(b"kill usr1 pending");
+    }
+    let zero = TimeSpec { sec: 0, nsec: 0 };
+    let ret = sigtimedwait(bit(SIGUSR1), None, Some(&zero));
+    if ret != SIGUSR1 as isize || sigpending() & bit(SIGUSR1) != 0 {
+        fail(b"kill usr1 consume");
+    }
+    if sigprocmask_how(SIG_SETMASK, Some(0), None) != 0 {
+        fail(b"kill unblock usr1");
+    }
+
+    // Signal 0 only probes existence.
+    if kill_syscall(pid as i32, 0) != 0 {
+        fail(b"kill self probe");
+    }
+    if kill_syscall(0x7fff_0000, 0) != -ESRCH {
+        fail(b"kill missing pid esrch");
+    }
+    if kill_syscall(pid as i32, 65) != -EINVAL || kill_syscall(pid as i32, -1) != -EINVAL {
+        fail(b"kill invalid signal einval");
+    }
+    if pid != 1 && kill_syscall(1, 0) != -EPERM {
+        fail(b"kill root eperm");
+    }
+    write_all(1, b"abi-demo: kill ok\n");
+}
+
 fn test_periodic_overrun() {
     if sigprocmask_how(SIG_SETMASK, Some(bit(SIGALRM)), None) != 0 {
         fail(b"block alrm overrun");
@@ -1046,6 +1089,7 @@ unsafe extern "C" fn abi_demo_main() -> ! {
     test_timer_pending_and_handler(pid);
     test_altstack_and_layout(pid);
     test_sigtimedwait(pid);
+    test_kill(pid);
     test_periodic_overrun();
     test_mqueue_staging();
     // Runs last: it lowers this process's descriptor limit for good.

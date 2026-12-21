@@ -12,6 +12,7 @@
 // COUNT: abi-demo: altstack signal ok == 1
 // COUNT: abi-demo: sigtimedwait ok == 1
 // COUNT: abi-demo: sigtimedwait timeout ok == 1
+// COUNT: abi-demo: kill ok == 1
 // COUNT: abi-demo: overrun ok == 1
 // COUNT: abi-demo: mqueue ok == 1
 // COUNT: abi-demo: sysconf ok == 1

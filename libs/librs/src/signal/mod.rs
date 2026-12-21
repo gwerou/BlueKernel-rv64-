@@ -18,7 +18,7 @@
 
 use super::errno::ERRNO;
 use blueos_header::syscalls::NR::{
-    RtSigAction, RtSigPending, RtSigProcmask, RtSigQueueInfo, RtSigSuspend, RtSigTimedWait,
+    Kill, RtSigAction, RtSigPending, RtSigProcmask, RtSigQueueInfo, RtSigSuspend, RtSigTimedWait,
     SigAltStack,
 };
 use blueos_scal::bk_syscall;
@@ -87,6 +87,11 @@ unsafe extern "C" fn __sigreturn_trampoline() {
             nr = const blueos_header::syscalls::NR::RtSigReturn as isize,
         )
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kill(pid: pid_t, sig: c_int) -> c_int {
+    syscall_result(bk_syscall!(Kill, pid, sig) as isize)
 }
 
 #[unsafe(no_mangle)]

@@ -24,7 +24,7 @@
 
 use crate::syncs::__getreent;
 use blueos_header::syscalls::NR::{
-    ClockGetTime, Close, FStat, GetPid, Lseek, Open, Read, SchedYield, Write,
+    ClockGetTime, Close, FStat, GetPid, Kill, Lseek, Open, Read, SchedYield, Write,
 };
 use blueos_scal::bk_syscall;
 use core::slice;
@@ -186,8 +186,9 @@ pub unsafe extern "C" fn _isatty(fd: c_int) -> c_int {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _kill(_pid: c_int, _sig: c_int) -> c_int {
-    unsafe { fail(libc::ENOSYS) }
+pub unsafe extern "C" fn _kill(pid: c_int, sig: c_int) -> c_int {
+    let ret = bk_syscall!(Kill, pid, sig) as isize;
+    unsafe { syscall_c_int(ret) }
 }
 
 #[unsafe(no_mangle)]

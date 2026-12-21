@@ -120,6 +120,8 @@ pub mod syscalls {
         GetRlimit,
         // Apply a `struct rlimit` for `setrlimit(2)`.
         SetRlimit,
+        // Send a signal to a process (`kill(2)`).
+        Kill,
         LastNR,
     }
 }
