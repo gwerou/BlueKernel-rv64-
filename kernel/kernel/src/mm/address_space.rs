@@ -351,15 +351,18 @@ impl AddressSpace {
             .load_image_range(start, len, flags)
     }
 
-    /// Release a loaded image range: retire its mappings and drop its VMA.
+    /// Release a loaded image range: retire its mappings and drop all of its
+    /// VMA fragments.
     #[cfg(paging)]
     pub fn release_image(&self, start: usize, len: usize) {
         self.state.irqsave_lock().release_image(start, len)
     }
 
-    /// Rewrite the access attributes of a loaded image range in place.
-    /// `flags` with no READ/WRITE/EXECUTE revokes access (NONE) while retaining
-    /// backing; otherwise the range becomes accessible with `flags`.
+    /// Rewrite the access attributes of a loaded image range in place, in
+    /// both the page table and the VMA tree (the covering VMA is split at the
+    /// range boundaries). `flags` with no READ/WRITE/EXECUTE revokes access
+    /// (NONE) while retaining backing; otherwise the range becomes accessible
+    /// with `flags`.
     #[cfg(paging)]
     pub fn protect_image(
         &self,
@@ -1305,7 +1308,7 @@ mod tests {
             )
             .unwrap();
         // The loader reprotects text after inserting the reservation; the VMA
-        // intentionally keeps its initial RW flags.
+        // flags now mirror the narrowing instead of keeping the initial RW.
         parent
             .protect_image(
                 BASE,
@@ -1313,6 +1316,11 @@ mod tests {
                 MemFlags::READ | MemFlags::EXECUTE | MemFlags::USER,
             )
             .unwrap();
+
+        assert_eq!(
+            parent.find_containing(BASE).unwrap().flags(),
+            MemFlags::READ | MemFlags::EXECUTE | MemFlags::USER
+        );
 
         let child = AddressSpace::new().unwrap();
         child.duplicate_from(&parent).unwrap();

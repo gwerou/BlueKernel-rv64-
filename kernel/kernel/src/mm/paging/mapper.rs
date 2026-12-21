@@ -472,8 +472,17 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         for va in (start..end).step_by(P::PAGE_SIZE) {
             if let Some(slot) = self.existing_slot(va) {
                 let entry = unsafe { slot.read() };
-                if entry & 0b11 == 0b10 {
-                    let frame = P::table_address(entry | 1).expect("retired page descriptor");
+                // A released leaf is either the `entry & !1` retired descriptor
+                // from the loop above (bit 1 set) or, after a NONE reprotect, the
+                // bare page-aligned PFN. The latter used to be skipped here,
+                // leaking every page the loader had revoked to NONE (alignment
+                // holes and padding in an ELF allocation). An untouched slot is
+                // zero and decodes to None.
+                let frame = (entry & 0b11 == 0b10)
+                    .then(|| P::table_address(entry | 1))
+                    .flatten()
+                    .or_else(|| Self::recover_pfn(entry));
+                if let Some(frame) = frame {
                     // Copy-on-write: decrement the frame refcount.  If it's
                     // still shared, skip the buddy free — some sibling address
                     // space still has a PTE pointing at this PFN.
