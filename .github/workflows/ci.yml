@@ -172,6 +172,16 @@ jobs:
             --board "$BOARD" \
             --build-type "$BUILD_TYPE" \
             --syscall-mode "$SYSCALL_MODE"
+      - name: Upload kernel image
+        # The release images are what people flash, so keep the one each
+        # profile built even when a QEMU check failed.
+        if: ${{ always() && matrix.board == 'riscv64' && matrix.build_type == 'release' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-image-${{ matrix.syscall_mode }}
+          path: out/${{ matrix.board }}.${{ matrix.build_type }}.${{ matrix.syscall_mode }}/bin/kernel_image_initramfs
+          if-no-files-found: warn
+          retention-days: 3
   miri:
     name: MIRI check
     needs: resolve-dependencies

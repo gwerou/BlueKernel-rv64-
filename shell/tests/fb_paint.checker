@@ -8,7 +8,7 @@
 // ASSERT-FAIL: Unknown command
 // ASSERT-FAIL: fb-paint: .* failed
 // COUNT: \[fb\] fb0: virtio-gpu [1-9][0-9]*x[1-9][0-9]*, [0-9]+ bytes at 0x[0-9a-f]+, scanout attached == 1
-// COUNT: \[fb\] fb0: boot dashboard painted with live geometry, CPU and memory info == 1
+// COUNT: \[fb\] fb0: panel cleared, console owns the scanout == 1
 // COUNT: Hello, shell! == 1
 // COUNT: fb-paint: smoke [1-9][0-9]*x[1-9][0-9]* 32bpp [0-9]+ B stride, [0-9]+ bytes mapped == 1
 // COUNT: fb-paint: double-buffered, 2 frames, flipped to yoffset [1-9][0-9]* == 1
@@ -19,12 +19,12 @@
 //
 // The single-file image with a virtio-gpu attached: `/bin/fb-paint --smoke`
 // runs as an ordinary ELF started by the shell through fork/execve. The kernel
-// paints the real-parameter boot dashboard first, then the test console maps
-// `/dev/fb0` through `MAP_SHARED`, renders the dashboard, display test card,
-// input page and motion page, flips all four through `FBIOPAN_DISPLAY` and
-// exits through `ExitThread`.
+// hands the scanout over blank, then the test console maps `/dev/fb0` through
+// `MAP_SHARED`, renders the dashboard, display test card, input page and motion
+// page, flips all four through `FBIOPAN_DISPLAY` and exits through
+// `ExitThread`.
 //
-// The `[fb] fb0: ...` and boot-dashboard lines prove the kernel display path;
+// The `[fb] fb0: ...` and panel-cleared lines prove the kernel display path;
 // the `fb-paint:` lines prove the user side mapped the scanout, read its real
 // geometry, handled both buffers and completed every page. `failed` is a hard
 // verdict from the program, so it ends the check instead of waiting for a
