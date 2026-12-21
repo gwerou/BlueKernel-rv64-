@@ -79,12 +79,17 @@ fn run() {
 /// to exactly the serial console this would otherwise be.
 #[cfg(shell_elf_user)]
 fn start_fb_console() {
-    const PANEL: &str = "/dev/fb0";
+    // `open` takes a C string, and a Rust string literal is *not* NUL
+    // terminated: the byte after `"/dev/fb0"` is whatever the compiler put
+    // next (here `0x01`), so the kernel saw `/dev/fb0\x01\x01...` and failed
+    // with `ENOENT`. That silently disabled the automatic start at boot while
+    // typing `/bin/fb-paint` by hand still worked. Spell the terminator out.
+    const PANEL: &[u8] = b"/dev/fb0\0";
     const CONSOLE: &str = "/bin/fb-paint";
     // Probe with the same `open` the console itself begins with. The boot path
     // deliberately does not `stat` anything: a headless machine is the common
     // case, and one syscall is all this check needs.
-    // SAFETY: both strings are NUL-terminated literals that outlive the call.
+    // SAFETY: `PANEL` is NUL-terminated and outlives the call.
     let panel = unsafe { libc::open(PANEL.as_ptr().cast(), libc::O_RDONLY) };
     if panel < 0 {
         return;

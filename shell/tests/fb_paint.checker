@@ -10,6 +10,7 @@
 // COUNT: \[fb\] fb0: virtio-gpu [1-9][0-9]*x[1-9][0-9]*, [0-9]+ bytes at 0x[0-9a-f]+, scanout attached == 1
 // COUNT: \[fb\] fb0: panel cleared, console owns the scanout == 1
 // COUNT: Hello, shell! == 1
+// COUNT: fb-paint: framebuffer console starting, ESC exits == 1
 // COUNT: fb-paint: smoke [1-9][0-9]*x[1-9][0-9]* 32bpp [0-9]+ B stride, [0-9]+ bytes mapped == 1
 // COUNT: fb-paint: double-buffered, 2 frames, flipped to yoffset [1-9][0-9]* == 1
 // COUNT: fb-paint: rendered pages=4 frames=4 flips=4 .* == 1
@@ -23,6 +24,11 @@
 // `MAP_SHARED`, renders the dashboard, display test card, input page and motion
 // page, flips all four through `FBIOPAN_DISPLAY` and exits through
 // `ExitThread`.
+//
+// `Hello, shell!` is followed by the shell's automatic start of the console:
+// on a machine with a panel the shell hands `/dev/fb0` to `/bin/fb-paint`
+// right after the greeting, so the line `fb-paint: framebuffer console
+// starting, ESC exits` must appear exactly once before anything is typed.
 //
 // The `[fb] fb0: ...` and panel-cleared lines prove the kernel display path;
 // the `fb-paint:` lines prove the user side mapped the scanout, read its real
