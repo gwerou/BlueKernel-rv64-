@@ -3455,34 +3455,20 @@ unsafe extern "C" fn fb_paint_main(argc: usize, argv: *const *const c_char) -> !
         }
     }
 
-    // Leave a calm final dashboard painted on the scanout when the user quits.
-    state = AppState::new();
-    let mut final_gfx = Gfx::new(base, line, width, height);
-    let uptime_ms = if sys.uptime_valid {
-        sys.uptime_ms
-    } else {
-        now_ms().saturating_sub(launch_ms)
-    };
-    draw_frame(
-        &mut final_gfx,
-        &l,
-        &state,
-        &info,
-        &sys,
-        &input,
-        uptime_ms,
-        fps_x10,
-        loop_hz,
-        frame,
-        flips,
-        0,
-    );
+    // Close the window: a quit (QUIT button, ESC or Q) hands the panel back
+    // blank, the same state the kernel leaves it in at boot ("panel cleared,
+    // console owns the scanout").  Painting one last frame and exiting left
+    // that frame on the glass forever, which reads as a window that never
+    // closed.  Clear both frames, flip the scanout back to frame 0 and push
+    // the cleared frame to the host.
+    unsafe { core::ptr::write_bytes(base as *mut u8, 0, smem_len) };
     var.yoffset = 0;
     let _ = ioctl(
         fd,
         FBIOPAN_DISPLAY,
         &mut var as *mut fb_var_screeninfo as usize,
     );
+    write_str("fb-paint: panel cleared, closed\n");
 
     write_str("fb-paint: interactive session ended frames=");
     write_dec(frame as usize);
