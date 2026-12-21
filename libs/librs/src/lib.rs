@@ -52,6 +52,7 @@ pub mod net;
 pub mod poll;
 pub mod pthread;
 pub mod random;
+pub mod resource;
 pub mod sched;
 pub mod semaphore;
 #[cfg(target_arch = "riscv64")]

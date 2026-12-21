@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod limits;
+
 #[cfg(enable_vfs)]
 use crate::vfs::fd_manager::FdManager;
+pub use limits::ProcessLimits;
 use crate::{
     error::Error,
     mm::address_space::AddressSpace,
@@ -436,9 +439,16 @@ pub(crate) fn queue_pending_signal_to_pid_with_info(pid: u32, signo: i32, info: 
     true
 }
 
-#[inline]
 pub fn current_process() -> Option<Arc<Process>> {
     scheduler::current_thread_ref().process()
+}
+
+/// Soft `RLIMIT_NOFILE` of the calling process, or `None` outside a process.
+///
+/// `open`/`dup` consult this so a lowered descriptor limit is enforced rather
+/// than merely reported.
+pub fn nofile_limit() -> Option<libc::rlim_t> {
+    current_process().map(|p| p.limits().irqsave_read().soft(libc::RLIMIT_NOFILE))
 }
 
 pub struct ProcessTable {
@@ -717,6 +727,9 @@ pub struct Process {
     // This process's open-file table.
     #[cfg(enable_vfs)]
     fd_manager: SpinLock<FdManager>,
+    // Resource limits (`getrlimit`/`setrlimit`). A process may only tighten
+    // them, so this never changes after the kernel sets the defaults.
+    limits: SpinLock<ProcessLimits>,
     // Signal handlers and pending state for this process.
     signal: SpinLock<SignalState>,
     // Bumped and woken whenever a signal is queued so `sigsuspend` /
@@ -756,6 +769,7 @@ impl Process {
             #[cfg(enable_vfs)]
             fd_manager: SpinLock::new(FdManager::new()),
 
+            limits: SpinLock::new(ProcessLimits::default()),
             signal: SpinLock::new(SignalState::new()),
             signal_waker: AtomicUsize::new(0),
         });
@@ -799,6 +813,7 @@ impl Process {
             #[cfg(enable_vfs)]
             fd_manager: SpinLock::new(parent.fd_manager.irqsave_lock().clone()),
 
+            limits: SpinLock::new(*parent.limits.irqsave_read()),
             signal: SpinLock::new(child_sig),
             signal_waker: AtomicUsize::new(0),
         });
@@ -938,6 +953,11 @@ impl Process {
     #[cfg(enable_vfs)]
     pub fn fd_manager(&self) -> &SpinLock<FdManager> {
         &self.fd_manager
+    }
+
+    /// Access this process's resource limits.
+    pub fn limits(&self) -> &SpinLock<ProcessLimits> {
+        &self.limits
     }
 
     /// This process's independent address space.

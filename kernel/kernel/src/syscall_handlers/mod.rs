@@ -1434,6 +1434,28 @@ define_syscall_handler!(
 );
 
 define_syscall_handler!(
+    sysconf(name: c_int) -> c_long {
+        posix_limits::sysconf(name)
+    }
+);
+
+define_syscall_handler!(
+    getrlimit(resource: c_int, out: *mut libc::rlimit) -> c_int {
+        posix_limits::getrlimit(resource, out)
+    }
+);
+
+define_syscall_handler!(
+    setrlimit(resource: c_int, value: *const libc::rlimit) -> c_int {
+        if value.is_null() {
+            return -libc::EFAULT;
+        }
+        // SAFETY: a kernel-thread caller passes a live kernel `rlimit`.
+        posix_limits::setrlimit(resource, unsafe { &*value })
+    }
+);
+
+define_syscall_handler!(
     ioctl(fd: c_int, request: c_ulong, out: *mut core::ffi::c_void) -> c_int {
         vfs_syscalls::ioctl(fd, request as core::ffi::c_ulong, out)
     }
@@ -1525,6 +1547,9 @@ syscall_table! {
     (Mmap, mmap),
     (GetRandom, getrandom),
     (Poll, poll),
+    (Sysconf, sysconf),
+    (GetRlimit, getrlimit),
+    (SetRlimit, setrlimit),
 }
 
 #[cfg(all(enable_syscall, syscall_mode = "linux_abi"))]
@@ -1555,6 +1580,8 @@ pub mod getrandom;
 pub(crate) mod linux_abi;
 #[cfg(enable_syscall)]
 pub mod mmap;
+#[cfg(enable_syscall)]
+pub(crate) mod posix_limits;
 pub(crate) mod posix_signals;
 pub mod posix_timers;
 #[cfg(all(user_mode, target_arch = "riscv64"))]

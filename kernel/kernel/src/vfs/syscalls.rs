@@ -171,6 +171,13 @@ pub fn open(path: *const c_char, flags: c_int, mode: libc::mode_t) -> c_int {
     };
 
     current_fd!(mut fd_manager, err: -libc::EBADF);
+    // POSIX `open` fails with `EMFILE` once the soft `RLIMIT_NOFILE` is
+    // reached; without this check `setrlimit` would only be advisory.
+    if let Some(limit) = crate::process::nofile_limit()
+        && fd_manager.count() >= limit as usize
+    {
+        return -libc::EMFILE;
+    }
     let fd = fd_manager.alloc_fd(file);
     fd as i32
 }
@@ -183,6 +190,14 @@ pub fn creat(path: *const c_char, mode: libc::mode_t) -> c_int {
 /// Close a file descriptor
 pub fn dup2(oldfd: i32, newfd: i32) -> i32 {
     current_fd!(mut fd_manager, err: -libc::EBADF);
+    // A descriptor at or beyond the soft `RLIMIT_NOFILE` is not addressable,
+    // matching Linux's `EBADF` for `dup2`/`fcntl(F_DUPFD)`.
+    if newfd >= 0
+        && let Some(limit) = crate::process::nofile_limit()
+        && newfd as usize >= limit as usize
+    {
+        return -libc::EBADF;
+    }
     match fd_manager.dup2(oldfd, newfd) {
         Ok(fd) => fd,
         Err(e) => e.to_errno(),
