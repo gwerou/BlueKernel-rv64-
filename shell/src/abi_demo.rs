@@ -1095,6 +1095,10 @@ fn mprotect_syscall(addr: usize, len: usize, prot: usize) -> isize {
     unsafe { raw_syscall(NR::Mprotect as usize, addr, len, prot) as isize }
 }
 
+fn munmap_syscall(addr: usize, len: usize) -> isize {
+    unsafe { raw_syscall(NR::Munmap as usize, addr, len, 0) as isize }
+}
+
 /// `mprotect(2)`: an anonymous mapping keeps its contents and backing frames
 /// across permission changes, write access can be dropped and restored on a
 /// sub-range, and malformed requests come back with the documented errno.
@@ -1164,6 +1168,67 @@ fn test_mprotect() {
     write_all(1, b"abi-demo: mprotect ok\n");
 }
 
+/// `munmap(2)`: dropping the middle of a mapping really removes those VMAs
+/// (a later `mprotect` finds no mapping there), the neighbouring pages keep
+/// their contents, the freed hole is handed out again by the next `mmap` as
+/// fresh zeroed memory, and bad arguments come back as `EINVAL`.
+fn test_munmap() {
+    const PAGE: usize = 4096;
+    let len = 4 * PAGE;
+    const PROT_RW: usize = 3;
+    let base = mmap_syscall(0, len, PROT_RW, 0x22, -1, 0);
+    if base <= 0 || (base as usize) & (PAGE - 1) != 0 {
+        fail(b"munmap mmap");
+    }
+    let base = base as usize;
+    for i in 0..len / 8 {
+        unsafe { (base as *mut u64).add(i).write_volatile(i as u64 + 1) };
+    }
+    if munmap_syscall(base + PAGE, 2 * PAGE) != 0 {
+        fail(b"munmap middle");
+    }
+    // The hole has no VMA any more, so mprotect over it reports ENOMEM.
+    if mprotect_syscall(base + PAGE, 2 * PAGE, 1) != -12 {
+        fail(b"munmap hole enomem");
+    }
+    // The pages on either side survived with their contents.
+    if mprotect_syscall(base, PAGE, 1) != 0 || mprotect_syscall(base, PAGE, PROT_RW) != 0 {
+        fail(b"munmap neighbour mprotect");
+    }
+    let first = unsafe { (base as *const u64).read_volatile() };
+    let last_index = 3 * PAGE / 8;
+    let last = unsafe { (base as *const u64).add(last_index).read_volatile() };
+    if first != 1 || last != last_index as u64 + 1 {
+        fail(b"munmap neighbour contents");
+    }
+    // The lowest hole is reused by the next mmap, and its frames read zero.
+    let again = mmap_syscall(0, 2 * PAGE, PROT_RW, 0x22, -1, 0);
+    if again != (base + PAGE) as isize {
+        fail(b"munmap hole reuse");
+    }
+    if unsafe { (again as *const u64).read_volatile() } != 0 {
+        fail(b"munmap fresh zero");
+    }
+    if munmap_syscall(again as usize, 2 * PAGE) != 0 {
+        fail(b"munmap reused");
+    }
+    // Errors: a zero length or an unaligned address/length is EINVAL.
+    if munmap_syscall(base, 0) != -22 {
+        fail(b"munmap zero einval");
+    }
+    if munmap_syscall(base + 1, PAGE) != -22 {
+        fail(b"munmap unaligned addr einval");
+    }
+    if munmap_syscall(base, PAGE + 1) != -22 {
+        fail(b"munmap unaligned len einval");
+    }
+    // The rest goes away too; unmapping an empty range is a no-op success.
+    if munmap_syscall(base, len) != 0 || munmap_syscall(base, len) != 0 {
+        fail(b"munmap rest");
+    }
+    write_all(1, b"abi-demo: munmap ok\n");
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn abi_demo_main() -> ! {
     let pid = getpid();
@@ -1177,6 +1242,7 @@ unsafe extern "C" fn abi_demo_main() -> ! {
     test_periodic_overrun();
     test_mqueue_staging();
     test_mprotect();
+    test_munmap();
     // Runs last: it lowers this process's descriptor limit for good.
     test_limits_and_sysconf();
     write_all(1, b"abi-demo: all ok\n");

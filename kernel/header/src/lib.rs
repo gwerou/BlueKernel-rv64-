@@ -124,6 +124,8 @@ pub mod syscalls {
         Kill,
         // Change the access permissions of mapped pages (`mprotect(2)`).
         Mprotect,
+        // Release a mapped range and its backing pages (`munmap(2)`).
+        Munmap,
         LastNR,
     }
 }

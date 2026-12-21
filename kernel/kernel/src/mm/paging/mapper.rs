@@ -529,6 +529,59 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         }
     }
 
+    /// Clear the leaves of a range whose backing frames belong to someone
+    /// else (a device mapping): every valid last-level descriptor is zeroed and
+    /// empty tables are pruned, but no frame is ever returned to the allocator
+    /// and no COW refcount is touched — the driver keeps owning the frames.
+    ///
+    /// # Safety
+    /// Same as [`Self::release_owned_range`]; the caller must keep the frames
+    /// alive elsewhere, because nothing here frees or dereferences them.
+    pub(crate) unsafe fn unmap_range_keep_frames(
+        &mut self,
+        virt: VirtualAddress,
+        len: usize,
+        mut synchronize: impl FnMut(),
+    ) {
+        let start = virt.into_raw();
+        let end = start.checked_add(len).expect("range overflow");
+        for va in (start..end).step_by(P::PAGE_SIZE) {
+            if let Some(slot) = self.existing_slot(va) {
+                let entry = unsafe { slot.read() };
+                if P::is_valid(entry) {
+                    unsafe {
+                        slot.write(0);
+                    }
+                }
+            }
+        }
+        synchronize();
+        let mut retired = 0;
+        let span = P::PAGE_SIZE * (P::PAGE_SIZE / size_of::<usize>());
+        let mut va = start;
+        while va < end {
+            unsafe {
+                self.prune_empty_path(va, &mut retired);
+            }
+            va += (span - (va & (span - 1))).min(end - va);
+        }
+        if retired != 0 {
+            synchronize();
+            while retired != 0 {
+                let frame = retired;
+                retired = unsafe {
+                    (kernel_phys_to_virt(PhysicalAddress::new(frame)).into_raw() as *const usize)
+                        .read()
+                };
+                unsafe {
+                    self.allocator
+                        .free_frame(PhysicalAddress::new(frame))
+                        .expect("release empty owned table");
+                }
+            }
+        }
+    }
+
     unsafe fn prune_empty_path(&mut self, va: usize, retired: &mut usize) {
         assert!(P::LEVELS <= 4);
         let mut tables = [0usize; 4];

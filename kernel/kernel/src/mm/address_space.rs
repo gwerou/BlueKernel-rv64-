@@ -869,12 +869,15 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Release every present page in `[start, start+len)`, including its VMA.
+    /// Release every mapped page in `[start, start+len)`, including its VMA.
     ///
-    /// Walks the PTEs under the range and drops each frame's COW refcount
-    /// before returning the physical storage to the buddy pool.  Shared pages
-    /// (refcount > 1) decrement the refcount and skip the free so a sibling
-    /// address space can keep using the frame.
+    /// Anonymous pages are walked leaf by leaf: each frame's COW refcount is
+    /// dropped before the physical storage returns to the buddy pool (a frame
+    /// still shared with a sibling address space is only dereferenced). A
+    /// device VMA is different: its frames belong to the driver, so only the
+    /// leaves and the VMA records are removed and the frames stay untouched.
+    /// A range touching the kernel-managed user stack is refused because the
+    /// stack layout would keep naming pages that are gone.
     #[cfg(all(paging, target_arch = "riscv64"))]
     pub(crate) fn release_range(&self, start: usize, len: usize) -> Result<(), error::Error> {
         if (start | len) & (PageEntry::PAGE_SIZE - 1) != 0 {
@@ -886,17 +889,28 @@ impl AddressSpace {
         let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
         let mut state = self.state.irqsave_lock();
 
-        // The release path below returns every present frame to the buddy pool.
-        // A device VMA does not own its frames, so unmapping one has to split
-        // the walk per VMA; until that exists, refuse rather than free memory
-        // the kernel still needs.
         if state
             .vmas
             .range(..end)
-            .any(|(_, vma)| vma.end() > start && vma.backing().is_device())
+            .any(|(&key, vma)| vma.end() > start && state.manages_vma(key))
         {
-            return Err(error::code::EBUSY);
+            return Err(error::code::EPERM);
         }
+
+        // Remember, before any clipping, what part of the range each covering
+        // VMA owns and whether its frames are the address space's to free.
+        let segments: Vec<(usize, usize, bool)> = state
+            .vmas
+            .range(..end)
+            .filter(|(_, vma)| vma.end() > start)
+            .map(|(&key, vma)| {
+                (
+                    key.max(start),
+                    vma.end().min(end),
+                    vma.backing().is_device(),
+                )
+            })
+            .collect();
 
         // Clip every VMA that intersects `[start, end)`.  A VMA that begins
         // inside the range gets split off as a right fragment; one that ends
@@ -912,11 +926,13 @@ impl AddressSpace {
             if vma.start() < start {
                 state.vmas.get_mut(&key).unwrap().set_end(start)?;
             }
-            // If the VMA ends after our range, trim it to start at `end`.
+            // If the VMA ends after our range, trim it to start at `end`. The
+            // right fragment keeps the backing, shifted to its own first byte,
+            // so a device range left behind still points at the right frame.
             if vma.end() > end {
-                state
-                    .vmas
-                    .insert(end, Vma::new(end, vma.end(), vma.flags())?);
+                let mut right = Vma::new(end, vma.end(), vma.flags())?;
+                right.backing = vma.backing().shifted(end - vma.start());
+                state.vmas.insert(end, right);
             }
             // If the VMA is now fully inside our range (start <= vma.start()
             // and end >= vma.end()), remove it.
@@ -929,16 +945,32 @@ impl AddressSpace {
             }
         }
 
-        // Now drop the PTEs for the whole range.  `release_owned_range` walks
-        // each page, clears the valid bit, and — on RV64 — drops the COW
-        // refcount before returning the frame to buddy (or skipping free if
-        // still shared).
-        unsafe {
-            state.mapper.release_owned_range(
-                VirtualAddress::new(start),
-                len,
-                crate::arch::mmu::sync_kernel_mappings,
-            );
+        // Retire the PTEs segment by segment.  Anonymous frames go back to
+        // buddy (or lose one COW reference); device frames stay with the
+        // driver and only the leaves pointing at them are cleared.
+        for (seg_start, seg_end, is_device) in segments {
+            let seg_len = seg_end - seg_start;
+            if seg_len == 0 {
+                continue;
+            }
+            // SAFETY: the range is owned by this address space and no VMA
+            // naming it survives; `sync_kernel_mappings` invalidates the
+            // translations between clearing leaves and freeing frames.
+            unsafe {
+                if is_device {
+                    state.mapper.unmap_range_keep_frames(
+                        VirtualAddress::new(seg_start),
+                        seg_len,
+                        crate::arch::mmu::sync_kernel_mappings,
+                    );
+                } else {
+                    state.mapper.release_owned_range(
+                        VirtualAddress::new(seg_start),
+                        seg_len,
+                        crate::arch::mmu::sync_kernel_mappings,
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -1220,8 +1252,15 @@ mod tests {
         // SAFETY: the frame is still owned by the test.
         assert_eq!(unsafe { (direct as *const u8).read() }, 0xa5);
 
-        // Teardown refuses to free a frame the address space does not own.
-        assert_eq!(aspace.release_range(BASE, PAGE), Err(error::code::EBUSY));
+        // Teardown clears the leaf and drops the VMA, but never frees a frame
+        // the address space does not own: the pixels stay intact.
+        assert_eq!(aspace.release_range(BASE, PAGE), Ok(()));
+        assert!(
+            translate_root::<PageEntry>(aspace.root_address().into_raw(), BASE + 0x40).is_none()
+        );
+        assert!(aspace.find_containing(BASE + 0x40).is_none());
+        // SAFETY: the test still owns the frame and nothing maps it any more.
+        assert_eq!(unsafe { (direct as *const u8).read() }, 0xa5);
 
         // SAFETY: nothing maps the frame any more; the test still owns it.
         unsafe { BUDDY_ALLOC.free_pages_phys_addr(frame, 0) };

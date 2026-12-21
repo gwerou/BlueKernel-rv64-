@@ -1470,6 +1470,12 @@ define_syscall_handler!(
 );
 
 define_syscall_handler!(
+    munmap(addr: usize, length: usize) -> c_int {
+        mmap::do_munmap(addr, length)
+    }
+);
+
+define_syscall_handler!(
     ioctl(fd: c_int, request: c_ulong, out: *mut core::ffi::c_void) -> c_int {
         vfs_syscalls::ioctl(fd, request as core::ffi::c_ulong, out)
     }
@@ -1566,6 +1572,7 @@ syscall_table! {
     (SetRlimit, setrlimit),
     (Kill, kill),
     (Mprotect, mprotect),
+    (Munmap, munmap),
 }
 
 #[cfg(all(enable_syscall, syscall_mode = "linux_abi"))]

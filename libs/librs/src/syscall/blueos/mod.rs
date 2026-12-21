@@ -22,9 +22,9 @@ use blueos_header::syscalls::NR::{
     Accept, Bind, Chdir, ClockGetTime, ClockNanoSleep, ClockSetTime, Close, Connect, Dup2, FStat,
     FStatfs, Fcntl, FreeAddrinfo, Ftruncate, GetAddrinfo, GetDents, GetPid, GetPpid, Getcwd,
     Getsockopt, Ioctl, Link, Listen, Lseek, Mkdir, Mmap, MqClose, MqGetSetAttr, MqOpen,
-    MqTimedReceive, MqTimedSend, MqUnlink, Open, Read, Recv, Recvfrom, Recvmsg, Rename, Rmdir,
-    RtSigProcmask, RtSigSuspend, SchedYield, Send, Sendmsg, Sendto, Setsockopt, Shutdown, Socket,
-    Statfs, Unlink, Write,
+    MqTimedReceive, MqTimedSend, MqUnlink, Munmap, Open, Read, Recv, Recvfrom, Recvmsg, Rename,
+    Rmdir, RtSigProcmask, RtSigSuspend, SchedYield, Send, Sendmsg, Sendto, Setsockopt, Shutdown,
+    Socket, Statfs, Unlink, Write,
 };
 use blueos_scal::bk_syscall;
 use libc::{
@@ -64,9 +64,11 @@ impl Syscall for Sys {
         to_result(ret).map(|p| p as *mut c_void)
     }
 
-    unsafe fn munmap(_addr: *mut c_void, _len: usize) -> Result<()> {
-        // This is not valid for blueos now, do nothing
-        Ok(())
+    unsafe fn munmap(addr: *mut c_void, len: usize) -> Result<()> {
+        // The kernel clears the leaves and returns anonymous frames to buddy;
+        // a device mapping only loses its leaves. Refusals come back as
+        // `-errno`.
+        to_result(bk_syscall!(Munmap, addr as usize, len) as usize).map(|_| ())
     }
 
     unsafe fn clock_gettime(clk_id: clockid_t, tp: *mut timespec) -> Result<()> {
