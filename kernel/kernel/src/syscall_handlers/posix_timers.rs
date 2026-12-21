@@ -207,8 +207,13 @@ pub(crate) fn clock_gettime(clk_id: clockid_t, tp: *mut timespec) -> c_long {
         CLOCK_THREAD_CPUTIME_ID => current_thread_cpu_time_ns(),
         _ => monotonic_time_ns(),
     };
+    let ts = ns_to_timespec(time_ns);
     unsafe {
-        *tp = ns_to_timespec(time_ns);
+        // Zero the whole ABI object first so tail padding in `timespec` is
+        // deterministic before user_stage copies all 16 bytes to userspace.
+        core::ptr::write_bytes(tp.cast::<u8>(), 0, core::mem::size_of::<timespec>());
+        core::ptr::write(core::ptr::addr_of_mut!((*tp).tv_sec), ts.tv_sec);
+        core::ptr::write(core::ptr::addr_of_mut!((*tp).tv_nsec), ts.tv_nsec);
     }
     0
 }
