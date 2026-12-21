@@ -15,6 +15,7 @@
 // COUNT: abi-demo: kill ok == 1
 // COUNT: abi-demo: overrun ok == 1
 // COUNT: abi-demo: mqueue ok == 1
+// COUNT: abi-demo: mprotect ok == 1
 // COUNT: abi-demo: sysconf ok == 1
 // COUNT: abi-demo: limits ok == 1
 // COUNT: abi-demo: all ok == 1

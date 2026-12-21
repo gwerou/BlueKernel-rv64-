@@ -167,6 +167,21 @@ pub fn try_handle_user_store_fault(va: usize) -> bool {
         return false;
     }
 
+    // A store into a VMA that does not grant write access is a protection
+    // fault, not a fork-cleared COW page: `mprotect(PROT_READ)` (or an mmap
+    // without PROT_WRITE) must stay enforced even though the leaf below still
+    // looks read-only.  Only keep repairing when the covering VMA is writable.
+    let Some(process) = crate::process::current_process() else {
+        return false;
+    };
+    let writes_allowed = process
+        .address_space()
+        .find_containing(va)
+        .is_some_and(|vma| vma.flags().contains(MemFlags::WRITE));
+    if !writes_allowed {
+        return false;
+    }
+
     // Resolve the active user root through the current process instead of
     // reading satp directly: the generic user-memory layer owns that policy.
     let Ok(root) = crate::mm::user_access::current_root() else {

@@ -575,20 +575,33 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                     && let Some(vma) = proc.address_space().find_containing(fault_va)
                     && (vma.flags().contains(MemFlags::ANONYMOUS) || vma.backing().is_device())
                 {
-                    if proc.address_space().demand_page(fault_va, vma) {
-                        // Repaired — `mepc` still points at the faulting
-                        // instruction and the hart retries on return.
-                        return sp;
+                    // Only a missing leaf is repairable here, and only when the
+                    // VMA grants the access that faulted: a store into a
+                    // read-only VMA (`mprotect(PROT_READ)`, `mmap(PROT_READ)`)
+                    // is a protection fault, and installing a fresh zero frame
+                    // over the live leaf would lose the page and leak frames.
+                    let permitted = match cause {
+                        15 => vma.flags().contains(MemFlags::WRITE),
+                        13 => vma.flags().contains(MemFlags::READ),
+                        12 => vma.flags().contains(MemFlags::EXECUTE),
+                        _ => false,
+                    };
+                    if permitted {
+                        if proc.address_space().demand_page(fault_va, vma) {
+                            // Repaired — `mepc` still points at the faulting
+                            // instruction and the hart retries on return.
+                            return sp;
+                        }
+                        // OOM — fall through and kill.
+                        crate::kearly_println!(
+                            "[C#{}:0x{:x}] demand paging OOM at pc=0x{:x} va=0x{:x}",
+                            arch::current_cpu_id(),
+                            Thread::id(scheduler::current_thread_ref()),
+                            ctx.mepc,
+                            fault_va,
+                        );
+                        scheduler::retire_me();
                     }
-                    // OOM — fall through and kill.
-                    crate::kearly_println!(
-                        "[C#{}:0x{:x}] demand paging OOM at pc=0x{:x} va=0x{:x}",
-                        arch::current_cpu_id(),
-                        Thread::id(scheduler::current_thread_ref()),
-                        ctx.mepc,
-                        fault_va,
-                    );
-                    scheduler::retire_me();
                 }
             }
             // --- Last-ditch: fatal fault.  Try a registered signal handler

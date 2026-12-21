@@ -747,6 +747,127 @@ impl AddressSpace {
         true
     }
 
+    /// Rewrite the access permissions of `[start, start + len)` in place
+    /// (`mprotect(2)`).
+    ///
+    /// `access` holds only `READ`/`WRITE`/`EXECUTE` and must include `READ`
+    /// whenever `WRITE` or `EXECUTE` is set (Sv39 reserves `W` without `R`).
+    /// The range has to be fully covered by existing VMAs; every covering VMA
+    /// is split at the boundaries and then takes the new access bits while
+    /// keeping the rest of its flags (backing, `USER`, `GLOBAL`, `ANONYMOUS`).
+    /// Leaves that are already present are rewritten in place so the backing
+    /// frames and their contents survive; pages not yet faulted pick the new
+    /// permissions up from the VMA when demand paging installs them.
+    ///
+    /// A frame that is still shared with another address space (COW, refcount
+    /// > 1) never gets `W` here, even when the caller asks for write access:
+    /// the next store faults and the COW path makes the private copy.
+    ///
+    /// # Errors
+    /// - [`error::code::EINVAL`] — misaligned start or length, empty access, or
+    ///   a range outside the user window.
+    /// - [`error::code::ENOMEM`] — some page of the range has no VMA.
+    /// - [`error::code::EPERM`] — the range touches a device mapping or the
+    ///   kernel-managed user stack.
+    /// - [`error::code::EIO`] — a present leaf could not be rewritten.
+    #[cfg(all(paging, target_arch = "riscv64"))]
+    pub fn mprotect_range(
+        &self,
+        start: usize,
+        len: usize,
+        access: MemFlags,
+    ) -> Result<(), error::Error> {
+        const PAGE: usize = PageEntry::PAGE_SIZE;
+        let access_only = MemFlags::READ | MemFlags::WRITE | MemFlags::EXECUTE;
+        if (start | len) & (PAGE - 1) != 0 {
+            return Err(error::code::EINVAL);
+        }
+        if !access.contains(MemFlags::READ) || access.difference(access_only).bits() != 0 {
+            return Err(error::code::EINVAL);
+        }
+        let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
+        self.validate_range(start, end)?;
+
+        let mut state = self.state.irqsave_lock();
+
+        // 1. The range must be covered from start to end, and nothing in it
+        //    may be a device frame or the kernel-managed user stack.
+        let mut cursor = start;
+        while cursor < end {
+            let Some((&key, vma)) = state.vmas.range(..=cursor).next_back() else {
+                return Err(error::code::ENOMEM);
+            };
+            if !vma.contains(cursor) {
+                return Err(error::code::ENOMEM);
+            }
+            if vma.backing().is_device() || state.manages_vma(key) {
+                return Err(error::code::EPERM);
+            }
+            cursor = vma.end().min(end);
+        }
+
+        // 2. Clip the boundary VMAs so every VMA intersecting the range lies
+        //    wholly inside it. Same bookkeeping as `split_at`, but under the
+        //    lock this method already holds.
+        let split = |state: &mut State, key: usize, addr: usize| -> Result<(), error::Error> {
+            let Some(current) = state.vmas.get(&key).copied() else {
+                return Err(error::code::ENOENT);
+            };
+            if state.manages_vma(key) {
+                return Err(error::code::EBUSY);
+            }
+            let old_end = current.end();
+            if addr >= old_end {
+                return Err(error::code::EINVAL);
+            }
+            state.vmas.get_mut(&key).unwrap().set_end(addr)?;
+            let mut right = Vma::new(addr, old_end, current.flags())?;
+            right.backing = current.backing().shifted(addr - key);
+            state.vmas.insert(addr, right);
+            Ok(())
+        };
+        if let Some((&key, vma)) = state.vmas.range(..=start).next_back() {
+            let (start_lt, contains) = (vma.start() < start, vma.contains(start));
+            if start_lt && contains {
+                split(&mut state, key, start)?;
+            }
+        }
+        if let Some((&key, vma)) = state.vmas.range(..end).next_back() {
+            let (key, end_gt) = (key, vma.end() > end);
+            if end_gt {
+                split(&mut state, key, end)?;
+            }
+        }
+
+        // 3. Apply the new access bits to every VMA inside the range, then to
+        //    the leaves that already cover its pages.
+        for (_, vma) in state.vmas.range_mut(start..end) {
+            let old = vma.flags();
+            vma.set_flags((old & !access_only) | access);
+        }
+        let root = state.mapper.root_address().into_raw();
+        let mut va = start;
+        while va < end {
+            if let Some((phys, old)) = translate_root::<PageEntry>(root, va) {
+                let keep = old & !access_only;
+                let mut want = keep | access;
+                // A shared COW frame stays read-only; the store fault that
+                // follows makes the private copy.
+                let frame = phys.into_raw() & !(PAGE - 1);
+                if want.contains(MemFlags::WRITE) && cow::frame_is_shared(frame) {
+                    want.remove(MemFlags::WRITE);
+                }
+                if want != old && !protect_leaf_root::<PageEntry>(root, va, want) {
+                    return Err(error::code::EIO);
+                }
+            }
+            va += PAGE;
+        }
+        drop(state);
+        crate::arch::mmu::sync_kernel_mappings();
+        Ok(())
+    }
+
     /// Release every present page in `[start, start+len)`, including its VMA.
     ///
     /// Walks the PTEs under the range and drops each frame's COW refcount
