@@ -1,16 +1,7 @@
 use crate::prelude::*;
 
-#[cfg(not(target_os = "blueos"))]
 pub type blkcnt_t = i32;
-#[cfg(not(target_os = "blueos"))]
 pub type blksize_t = i32;
-
-// BlueOS follows the LP64 model on 64-bit CPUs, where `blkcnt_t` is a signed
-// 64-bit count (matching Linux and the `off_t` width it is derived from).
-#[cfg(target_os = "blueos")]
-pub type blkcnt_t = c_long;
-#[cfg(target_os = "blueos")]
-pub type blksize_t = c_long;
 
 pub type clockid_t = c_ulong;
 pub type pthread_spinlock_t = c_int;
@@ -25,10 +16,8 @@ cfg_if! {
         pub type ino_t = c_ushort;
         pub type off_t = c_int;
     } else if #[cfg(target_os = "blueos")] {
-        // `unsigned long` on every BlueOS target: 16-bit newlib ids could not
-        // describe more than 65535 inodes or device numbers.
-        pub type dev_t = c_ulong;
-        pub type ino_t = c_ulong;
+        pub type dev_t = c_ushort;
+        pub type ino_t = c_ushort;
         pub type off_t = c_long;
     } else {
         pub type dev_t = u32;
@@ -38,10 +27,7 @@ cfg_if! {
 }
 
 pub type fsblkcnt_t = u64;
-#[cfg(not(target_os = "blueos"))]
 pub type fsfilcnt_t = u32;
-#[cfg(target_os = "blueos")]
-pub type fsfilcnt_t = u64;
 pub type id_t = u32;
 pub type key_t = c_int;
 pub type loff_t = c_longlong;
@@ -50,16 +36,13 @@ pub type nfds_t = u32;
 #[cfg(not(target_os = "blueos"))]
 pub type nlink_t = c_ushort;
 #[cfg(target_os = "blueos")]
-pub type nlink_t = c_ulong;
+pub type nlink_t = c_ushort;
 #[cfg(target_pointer_width = "32")]
 pub type pthread_t = c_ulong;
 #[cfg(target_pointer_width = "64")]
 pub type pthread_t = c_ulonglong;
 pub type pthread_key_t = c_uint;
-#[cfg(not(target_os = "blueos"))]
 pub type rlim_t = u32;
-#[cfg(target_os = "blueos")]
-pub type rlim_t = c_ulong;
 
 cfg_if! {
     if #[cfg(target_os = "horizon")] {
@@ -326,8 +309,9 @@ s! {
         size: [u8; crate::__SIZEOF_PTHREAD_RWLOCK_T],
     }
 
-    // BlueOS keeps `pthread_mutexattr_t` 4-byte aligned on 64-bit targets to
-    // match the librs `MutexAttr` struct, whose fields are all `c_int`.
+    // BlueOS uses 32-bit `long` (`c_long = i32`), so `pthread_mutexattr_t`
+    // aligns to 4 on all targets including 64-bit. This matches the librs
+    // `MutexAttr` struct which is `#[repr(C)]` with `c_int` fields.
     #[cfg_attr(
         any(
             target_pointer_width = "32",
@@ -363,14 +347,7 @@ s! {
         size: [u8; crate::__SIZEOF_PTHREAD_COND_T],
     }
 
-    // `clockid_t` is `c_ulong`, so on LP64 blueos the attribute is a 64-bit
-    // clock id plus a 32-bit sharing flag: 16 bytes aligned to 8, not the
-    // 8-byte/4-aligned shape the 32-bit build has.
-    #[cfg_attr(all(target_os = "blueos", target_pointer_width = "64"), repr(C, align(8)))]
-    #[cfg_attr(
-        not(all(target_os = "blueos", target_pointer_width = "64")),
-        repr(align(4))
-    )]
+    #[repr(align(4))]
     pub struct pthread_condattr_t {
         // Unverified
         size: [u8; crate::__SIZEOF_PTHREAD_CONDATTR_T],
@@ -442,10 +419,7 @@ cfg_if! {
         pub const __SIZEOF_PTHREAD_COND_T: usize = 4;
         #[cfg(target_pointer_width = "64")]
         pub const __SIZEOF_PTHREAD_COND_T: usize = 16;
-        #[cfg(target_pointer_width = "32")]
         pub const __SIZEOF_PTHREAD_CONDATTR_T: usize = 8;
-        #[cfg(target_pointer_width = "64")]
-        pub const __SIZEOF_PTHREAD_CONDATTR_T: usize = 16;
         // Now only librs implementation for blueos, for consistency
         pub const __SIZEOF_PTHREAD_RWLOCK_T: usize = 4;
         pub const __SIZEOF_PTHREAD_RWLOCKATTR_T: usize = 1;

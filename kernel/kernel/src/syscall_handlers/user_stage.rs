@@ -1487,7 +1487,7 @@ fn do_sigqueueinfo(root: usize, tid: c_int, sig: c_int, info: usize) -> c_long {
         }
         staged.as_ptr()
     };
-    super::posix_signals::sigqueueinfo(tid, sig, info_ptr) as c_long
+    super::posix_signals::sigqueueinfo(tid, sig, info_ptr)
 }
 
 fn do_sigsuspend(root: usize, set: usize) -> c_long {

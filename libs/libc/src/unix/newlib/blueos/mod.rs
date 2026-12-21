@@ -123,17 +123,19 @@ s! {
     pub struct stat {
         pub st_dev: crate::dev_t,
         pub st_ino: crate::ino_t,
-        pub st_nlink: crate::nlink_t,
         pub st_mode: crate::mode_t,
+        pub st_nlink: crate::nlink_t,
         pub st_uid: crate::uid_t,
         pub st_gid: crate::gid_t,
         pub st_rdev: crate::dev_t,
         pub st_size: crate::off_t,
-        pub st_blksize: crate::blksize_t,
-        pub st_blocks: crate::blkcnt_t,
+        __st_size_padding: c_int,
         pub st_atim: crate::timespec,
         pub st_mtim: crate::timespec,
         pub st_ctim: crate::timespec,
+        pub st_blksize: crate::blksize_t,
+        pub st_blocks: crate::blkcnt_t,
+        __st_spare: [c_int; 2usize],
     }
 
     pub struct statfs {
@@ -559,51 +561,9 @@ const _: [(); 0x4601] = [(); FBIOPUT_VSCREENINFO as usize];
 const _: [(); 0x4602] = [(); FBIOGET_FSCREENINFO as usize];
 const _: [(); 0x4606] = [(); FBIOPAN_DISPLAY as usize];
 const _: [(); 12] = [(); mem::size_of::<fb_bitfield>()];
-// BlueOS follows LP64 on rv64, so `fb_fix_screeninfo` embeds two 64-bit
-// `c_ulong` fields and is 96 bytes (the 32-bit layout is 80 bytes).
-#[cfg(target_pointer_width = "64")]
-const _: [(); 96] = [(); mem::size_of::<fb_fix_screeninfo>()];
-#[cfg(target_pointer_width = "32")]
+// BlueOS uses 32-bit `c_ulong` on all targets, so `fb_fix_screeninfo` is
+// always 80 bytes regardless of pointer width.
 const _: [(); 80] = [(); mem::size_of::<fb_fix_screeninfo>()];
-// LP64 ABI guards: a wrong width here silently corrupts every `stat`,
-// `statfs` and `getdents` result, so pin the layouts at compile time.
-#[cfg(target_pointer_width = "64")]
-mod abi_lp64 {
-    use super::*;
-
-    const _: [(); 8] = [(); mem::size_of::<crate::c_long>()];
-    const _: [(); 8] = [(); mem::size_of::<crate::c_ulong>()];
-    const _: [(); 8] = [(); mem::size_of::<crate::off_t>()];
-    const _: [(); 8] = [(); mem::size_of::<crate::time_t>()];
-    const _: [(); 8] = [(); mem::size_of::<crate::dev_t>()];
-    const _: [(); 8] = [(); mem::size_of::<crate::ino_t>()];
-    const _: [(); 8] = [(); mem::size_of::<crate::nlink_t>()];
-    const _: [(); 8] = [(); mem::size_of::<crate::blksize_t>()];
-    const _: [(); 8] = [(); mem::size_of::<crate::blkcnt_t>()];
-    const _: [(); 8] = [(); mem::size_of::<crate::rlim_t>()];
-    const _: [(); 8] = [(); mem::size_of::<crate::fsfilcnt_t>()];
-    const _: [(); 8] = [(); mem::size_of::<sigset_t>()];
-    const _: [(); 8] = [(); mem::align_of::<sigset_t>()];
-    const _: [(); 16] = [(); mem::size_of::<crate::timespec>()];
-    const _: [(); 8] = [(); mem::align_of::<crate::timespec>()];
-
-    // st_dev, st_ino, st_nlink, st_rdev, st_size, st_blksize, st_blocks are all
-    // 8-byte fields on LP64; the three `timespec`s add 48 bytes.
-    const _: [(); 8] = [(); mem::size_of::<crate::dev_t>()];
-    const _: [(); 8] = [(); mem::size_of::<crate::ino_t>()];
-    const _: [(); 8] = [(); mem::size_of::<crate::nlink_t>()];
-    const _: [(); 4] = [(); mem::size_of::<crate::mode_t>()];
-    const _: [(); 4] = [(); mem::size_of::<crate::uid_t>()];
-    const _: [(); 4] = [(); mem::size_of::<crate::gid_t>()];
-    const _: [(); 8] = [(); mem::size_of::<crate::off_t>()];
-    const _: [(); 16] = [(); mem::size_of::<crate::timespec>()];
-    const _: [(); 8] = [(); mem::align_of::<crate::stat>()];
-    const _: [(); 120] = [(); mem::size_of::<crate::statfs>()];
-    // d_ino (8) + d_off (8) + d_reclen (2) + d_type (1) + d_namlen (2) + name
-    // (256) = 277 bytes, rounded up to the 8-byte alignment of `d_ino`.
-    const _: [(); 280] = [(); mem::size_of::<crate::dirent>()];
-}
-
 const _: [(); 160] = [(); mem::size_of::<fb_var_screeninfo>()];
 
 extern "C" {

@@ -21,13 +21,14 @@ pub type sighandler_t = size_t;
 pub type cc_t = c_uchar;
 
 cfg_if! {
-    if #[cfg(any(target_os = "espidf", target_os = "horizon", target_os = "vita"))] {
+    if #[cfg(any(
+        target_os = "espidf",
+        target_os = "horizon",
+        target_os = "vita",
+        target_os = "blueos"
+    ))] {
         pub type uid_t = c_ushort;
         pub type gid_t = c_ushort;
-    } else if #[cfg(target_os = "blueos")] {
-        // 16-bit ids cannot name more than 65535 users or groups.
-        pub type uid_t = u32;
-        pub type gid_t = u32;
     } else if #[cfg(target_os = "nto")] {
         pub type uid_t = i32;
         pub type gid_t = i32;
