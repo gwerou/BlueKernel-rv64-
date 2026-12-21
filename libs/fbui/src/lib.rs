@@ -172,10 +172,45 @@ impl Gfx {
             return;
         }
         for yy in y0..y1 {
+            // SAFETY: x0..x1 and y0..y1 were clamped to the surface bounds by
+            // the caller above, and `line` is the pitch in pixels.
             unsafe {
-                let row = self.base.add(yy * self.line);
-                for xx in x0..x1 {
-                    core::ptr::write_volatile(row.add(xx), color);
+                let row = core::ptr::slice_from_raw_parts_mut(
+                    self.base.add(yy * self.line + x0),
+                    x1 - x0,
+                );
+                (*row).fill(color);
+            }
+        }
+        // Keep the framebuffer stores observable to the compiler even though
+        // the mapped memory is only consumed by the display device later.
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Paint one 5x7 glyph, merging vertically adjacent lit pixels into a
+    /// single rectangle. Text is mostly on the cursor/status hot path, so
+    /// fewer `fill_rect` calls matter more than the tiny extra bookkeeping.
+    fn draw_glyph(&mut self, x: i32, y: i32, scale: i32, columns: [u8; 5], color: u32) {
+        for (col, &bits) in columns.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            let mut row = 0usize;
+            while row < 7 {
+                if bits & (1u8 << row) != 0 {
+                    let start = row;
+                    while row < 7 && bits & (1u8 << row) != 0 {
+                        row += 1;
+                    }
+                    self.fill_rect(
+                        x + col as i32 * scale,
+                        y + start as i32 * scale,
+                        scale,
+                        (row - start) as i32 * scale,
+                        color,
+                    );
+                } else {
+                    row += 1;
                 }
             }
         }
@@ -257,20 +292,7 @@ impl Gfx {
             return;
         }
         for &byte in text.as_bytes() {
-            let columns = glyph(byte);
-            for (col, bits) in columns.iter().enumerate() {
-                for row in 0..7 {
-                    if (bits & (1 << row)) != 0 {
-                        self.fill_rect(
-                            cursor_x + col as i32 * scale,
-                            y + row * scale,
-                            scale,
-                            scale,
-                            color,
-                        );
-                    }
-                }
-            }
+            self.draw_glyph(cursor_x, y, scale, glyph(byte), color);
             cursor_x += 6 * scale;
             if cursor_x >= self.width {
                 break;
@@ -289,20 +311,7 @@ impl Gfx {
             if cursor_x + 5 * scale > max_x {
                 break;
             }
-            let columns = glyph(byte);
-            for (col, bits) in columns.iter().enumerate() {
-                for row in 0..7 {
-                    if (bits & (1 << row)) != 0 {
-                        self.fill_rect(
-                            cursor_x + col as i32 * scale,
-                            y + row * scale,
-                            scale,
-                            scale,
-                            color,
-                        );
-                    }
-                }
-            }
+            self.draw_glyph(cursor_x, y, scale, glyph(byte), color);
             cursor_x += 6 * scale;
         }
     }
