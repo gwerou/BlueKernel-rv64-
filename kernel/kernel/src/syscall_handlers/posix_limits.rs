@@ -19,8 +19,8 @@
 //! placeholders is what lets unmodified libraries run on BlueKernel, so every
 //! number here is derived from a kernel table rather than hard-coded.
 
-use libc::{c_int, c_long, rlimit, rlim_t};
 use blueos_header::sysconf as sc;
+use libc::{c_int, c_long, rlim_t, rlimit};
 
 use crate::process;
 

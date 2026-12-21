@@ -855,10 +855,7 @@ fn do_stat(root: usize, path: usize, out: usize) -> c_long {
 fn do_setrlimit(root: usize, resource: c_int, value: usize) -> c_long {
     let mut staged = core::mem::MaybeUninit::<libc::rlimit>::zeroed();
     let bytes = unsafe {
-        core::slice::from_raw_parts_mut(
-            staged.as_mut_ptr().cast::<u8>(),
-            size_of::<libc::rlimit>(),
-        )
+        core::slice::from_raw_parts_mut(staged.as_mut_ptr().cast::<u8>(), size_of::<libc::rlimit>())
     };
     if let Err(e) = copy_in_raw(root, value, bytes) {
         return e;

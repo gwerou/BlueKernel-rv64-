@@ -16,7 +16,6 @@ pub mod limits;
 
 #[cfg(enable_vfs)]
 use crate::vfs::fd_manager::FdManager;
-pub use limits::ProcessLimits;
 use crate::{
     error::Error,
     mm::address_space::AddressSpace,
@@ -35,6 +34,7 @@ use core::{
     ops::DerefMut,
     sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
+pub use limits::ProcessLimits;
 use spin::Once;
 
 #[repr(transparent)]

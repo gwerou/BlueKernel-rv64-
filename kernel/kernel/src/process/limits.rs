@@ -19,7 +19,7 @@
 //! only tighten them: the hard limit is a ceiling that `setrlimit` cannot
 //! raise, exactly as POSIX requires for an unprivileged caller.
 
-use libc::{c_int, rlim_t, RLIM_INFINITY, RLIMIT_AS, RLIMIT_CORE, RLIMIT_NOFILE, RLIMIT_STACK};
+use libc::{c_int, rlim_t, RLIMIT_AS, RLIMIT_CORE, RLIMIT_NOFILE, RLIMIT_STACK, RLIM_INFINITY};
 
 /// Highest `RLIMIT_*` number the table covers (`RLIMIT_RTTIME`).
 const NR_RESOURCES: usize = 16;

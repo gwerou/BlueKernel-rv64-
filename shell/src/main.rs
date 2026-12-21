@@ -84,7 +84,10 @@ fn start_fb_console() {
     if fs::metadata(PANEL).is_err() {
         return;
     }
-    if fs::metadata(CONSOLE).map(|meta| !meta.is_file()).unwrap_or(true) {
+    if fs::metadata(CONSOLE)
+        .map(|meta| !meta.is_file())
+        .unwrap_or(true)
+    {
         return;
     }
     println!("fb-paint: framebuffer console starting, ESC exits");
