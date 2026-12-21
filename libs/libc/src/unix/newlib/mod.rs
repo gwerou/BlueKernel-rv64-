@@ -363,7 +363,14 @@ s! {
         size: [u8; crate::__SIZEOF_PTHREAD_COND_T],
     }
 
-    #[repr(align(4))]
+    // `clockid_t` is `c_ulong`, so on LP64 blueos the attribute is a 64-bit
+    // clock id plus a 32-bit sharing flag: 16 bytes aligned to 8, not the
+    // 8-byte/4-aligned shape the 32-bit build has.
+    #[cfg_attr(all(target_os = "blueos", target_pointer_width = "64"), repr(C, align(8)))]
+    #[cfg_attr(
+        not(all(target_os = "blueos", target_pointer_width = "64")),
+        repr(align(4))
+    )]
     pub struct pthread_condattr_t {
         // Unverified
         size: [u8; crate::__SIZEOF_PTHREAD_CONDATTR_T],
@@ -435,7 +442,10 @@ cfg_if! {
         pub const __SIZEOF_PTHREAD_COND_T: usize = 4;
         #[cfg(target_pointer_width = "64")]
         pub const __SIZEOF_PTHREAD_COND_T: usize = 16;
+        #[cfg(target_pointer_width = "32")]
         pub const __SIZEOF_PTHREAD_CONDATTR_T: usize = 8;
+        #[cfg(target_pointer_width = "64")]
+        pub const __SIZEOF_PTHREAD_CONDATTR_T: usize = 16;
         // Now only librs implementation for blueos, for consistency
         pub const __SIZEOF_PTHREAD_RWLOCK_T: usize = 4;
         pub const __SIZEOF_PTHREAD_RWLOCKATTR_T: usize = 1;
