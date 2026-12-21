@@ -451,7 +451,6 @@ fn ts_ns(ts: &TimeSpec) -> i64 {
 }
 
 fn test_timer_pending_and_handler(pid: usize) {
-    write_all(1, b"abi-demo: m2 timer start\n");
     if sigprocmask_how(SIG_SETMASK, Some(bit(SIGALRM)), None) != 0 {
         fail(b"block alrm");
     }
@@ -466,9 +465,7 @@ fn test_timer_pending_and_handler(pid: usize) {
         signo: SIGALRM,
         notify: 0,
     };
-    write_all(1, b"abi-demo: m3 masks ok\n");
     let id = timer_create(MONOTONIC, &ev);
-    write_all(1, b"abi-demo: m4 timer created\n");
     let arm = ITimerSpec {
         interval: TimeSpec { sec: 0, nsec: 0 },
         value: TimeSpec {
@@ -479,7 +476,6 @@ fn test_timer_pending_and_handler(pid: usize) {
     if timer_settime(id, &arm, None) != 0 {
         fail(b"timer_settime arm");
     }
-    write_all(1, b"abi-demo: m5 armed\n");
     let mut cur = ITimerSpec {
         interval: TimeSpec { sec: 0, nsec: 0 },
         value: TimeSpec { sec: 0, nsec: 0 },
@@ -932,11 +928,12 @@ fn test_mqueue_staging() {
     write_all(1, b"abi-demo: mqueue ok\n");
 }
 
-/// `struct rlimit` as the LP64 user ABI defines it (`rlim_t` is `c_ulong`).
+/// `struct rlimit` as this toolchain's C ABI defines it: `rlim_t` is
+/// 32-bit `unsigned long`, so the struct is two words.
 #[repr(C)]
 struct Rlimit {
-    rlim_cur: u64,
-    rlim_max: u64,
+    rlim_cur: u32,
+    rlim_max: u32,
 }
 
 /// `sysconf(3)` name numbers (`_SC_*`).
@@ -1004,7 +1001,7 @@ fn test_limits_and_sysconf() {
     if getrlimit(RLIMIT_NOFILE, &mut rl) != 0 {
         fail(b"getrlimit nofile");
     }
-    if rl.rlim_cur != open_max as u64 || rl.rlim_max != open_max as u64 {
+    if rl.rlim_cur != open_max as u32 || rl.rlim_max != open_max as u32 {
         fail(b"getrlimit nofile value");
     }
     if getrlimit(99, &mut rl) != -22 {
@@ -1013,7 +1010,7 @@ fn test_limits_and_sysconf() {
     // Tightening within the hard limit succeeds and is reported back.
     let lowered = Rlimit {
         rlim_cur: 64,
-        rlim_max: open_max as u64,
+        rlim_max: open_max as u32,
     };
     if setrlimit(RLIMIT_NOFILE, &lowered) != 0 {
         fail(b"setrlimit lower");
@@ -1024,7 +1021,7 @@ fn test_limits_and_sysconf() {
     // Raising the hard limit needs privilege this kernel does not model.
     let raised = Rlimit {
         rlim_cur: 64,
-        rlim_max: open_max as u64 + 1,
+        rlim_max: open_max as u32 + 1,
     };
     if setrlimit(RLIMIT_NOFILE, &raised) != -1 {
         fail(b"setrlimit raise");
@@ -1042,9 +1039,7 @@ fn test_limits_and_sysconf() {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn abi_demo_main() -> ! {
-    write_all(1, b"abi-demo: enter\n");
     let pid = getpid();
-    write_all(1, b"abi-demo: m1 pid\n");
     if pid == 0 || pid > 0x7fff_ffff {
         fail(b"getpid");
     }

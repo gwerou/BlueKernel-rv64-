@@ -1435,7 +1435,9 @@ define_syscall_handler!(
 
 define_syscall_handler!(
     sysconf(name: c_int) -> c_long {
-        posix_limits::sysconf(name)
+        // `sysconf` answers in the C `long` the ABI defines (32-bit here);
+        // widen it into the word the syscall return register carries.
+        posix_limits::sysconf(name) as c_long
     }
 );
 
