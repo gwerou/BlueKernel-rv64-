@@ -46,7 +46,8 @@ pub const _SC_HOST_NAME_MAX: c_int = 180;
 #[cfg(target_os = "blueos")]
 #[unsafe(no_mangle)]
 pub extern "C" fn sysconf(name: c_int) -> c_long {
-    unsafe { blueos_scal::bk_syscall!(blueos_header::syscalls::NR::Sysconf, name) as c_long }
+    use blueos_header::syscalls::NR::Sysconf;
+    unsafe { blueos_scal::bk_syscall!(Sysconf, name) as c_long }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sysconf.html>.
