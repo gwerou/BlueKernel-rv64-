@@ -103,6 +103,9 @@ pub(crate) fn sysconf(name: c_int) -> c_long {
         LOGIN_NAME_MAX => 255,
         TTY_NAME_MAX => 32,
         NPROCESSORS_CONF | NPROCESSORS_ONLN => crate::arch::cpu_count() as c_long,
+        // relibc numbers this one 58, and libraries built against it still ask
+        // with that value; answer both spellings the same way.
+        58 => crate::arch::cpu_count() as c_long,
         PHYS_PAGES => (total_memory() / PAGE_SIZE) as c_long,
         AVPHYS_PAGES => (free_memory() / PAGE_SIZE) as c_long,
         SYMLOOP_MAX => 40,
