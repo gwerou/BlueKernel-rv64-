@@ -928,6 +928,114 @@ fn test_mqueue_staging() {
     write_all(1, b"abi-demo: mqueue ok\n");
 }
 
+/// `struct rlimit` as the LP64 user ABI defines it (`rlim_t` is `c_ulong`).
+#[repr(C)]
+struct Rlimit {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
+/// `sysconf(3)` name numbers (`_SC_*`).
+const SC_OPEN_MAX: usize = 4;
+const SC_VERSION: usize = 29;
+const SC_PAGESIZE: usize = 30;
+const SC_NPROCESSORS_ONLN: usize = 58;
+const SC_PHYS_PAGES: usize = 85;
+
+/// `RLIMIT_NOFILE` from the shared Linux numbering.
+const RLIMIT_NOFILE: usize = 7;
+
+fn sysconf(name: usize) -> isize {
+    unsafe { raw_syscall(NR::Sysconf as usize, name, 0, 0) as isize }
+}
+
+fn getrlimit(resource: usize, out: &mut Rlimit) -> isize {
+    unsafe {
+        raw_syscall(
+            NR::GetRlimit as usize,
+            resource,
+            out as *mut Rlimit as usize,
+            0,
+        ) as isize
+    }
+}
+
+fn setrlimit(resource: usize, value: &Rlimit) -> isize {
+    unsafe {
+        raw_syscall(
+            NR::SetRlimit as usize,
+            resource,
+            value as *const Rlimit as usize,
+            0,
+        ) as isize
+    }
+}
+
+/// `sysconf` and the `rlimit` pair must answer with the kernel's real values,
+/// and `setrlimit` must follow the POSIX rules (soft <= hard, no raising the
+/// hard limit without privilege).
+fn test_limits_and_sysconf() {
+    if sysconf(SC_PAGESIZE) != 4096 {
+        fail(b"sysconf pagesize");
+    }
+    if sysconf(SC_VERSION) != 200809 {
+        fail(b"sysconf version");
+    }
+    if sysconf(SC_NPROCESSORS_ONLN) < 1 {
+        fail(b"sysconf ncpu");
+    }
+    if sysconf(SC_PHYS_PAGES) < 1 {
+        fail(b"sysconf phys pages");
+    }
+    let open_max = sysconf(SC_OPEN_MAX);
+    if open_max != 1024 {
+        fail(b"sysconf open max");
+    }
+    write_all(1, b"abi-demo: sysconf ok\n");
+
+    let mut rl = Rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if getrlimit(RLIMIT_NOFILE, &mut rl) != 0 {
+        fail(b"getrlimit nofile");
+    }
+    if rl.rlim_cur != open_max as u64 || rl.rlim_max != open_max as u64 {
+        fail(b"getrlimit nofile value");
+    }
+    if getrlimit(99, &mut rl) != -22 {
+        fail(b"getrlimit bad resource");
+    }
+    // Tightening within the hard limit succeeds and is reported back.
+    let lowered = Rlimit {
+        rlim_cur: 64,
+        rlim_max: open_max as u64,
+    };
+    if setrlimit(RLIMIT_NOFILE, &lowered) != 0 {
+        fail(b"setrlimit lower");
+    }
+    if getrlimit(RLIMIT_NOFILE, &mut rl) != 0 || rl.rlim_cur != 64 {
+        fail(b"setrlimit lower value");
+    }
+    // Raising the hard limit needs privilege this kernel does not model.
+    let raised = Rlimit {
+        rlim_cur: 64,
+        rlim_max: open_max as u64 + 1,
+    };
+    if setrlimit(RLIMIT_NOFILE, &raised) != -1 {
+        fail(b"setrlimit raise");
+    }
+    // A soft limit above the hard limit is invalid.
+    let inverted = Rlimit {
+        rlim_cur: 128,
+        rlim_max: 64,
+    };
+    if setrlimit(RLIMIT_NOFILE, &inverted) != -22 {
+        fail(b"setrlimit inverted");
+    }
+    write_all(1, b"abi-demo: limits ok\n");
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn abi_demo_main() -> ! {
     let pid = getpid();
@@ -939,6 +1047,8 @@ unsafe extern "C" fn abi_demo_main() -> ! {
     test_sigtimedwait(pid);
     test_periodic_overrun();
     test_mqueue_staging();
+    // Runs last: it lowers this process's descriptor limit for good.
+    test_limits_and_sysconf();
     write_all(1, b"abi-demo: all ok\n");
     exit(0)
 }

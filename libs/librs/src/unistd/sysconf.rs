@@ -39,6 +39,18 @@ pub const _SC_SYMLOOP_MAX: c_int = 173;
 pub const _SC_HOST_NAME_MAX: c_int = 180;
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sysconf.html>.
+///
+/// On BlueOS the kernel owns every tunable (CPU count, page counts, descriptor
+/// budget), so the value comes straight from the `Sysconf` syscall instead of a
+/// compiled-in table that drifts away from the real configuration.
+#[cfg(target_os = "blueos")]
+#[unsafe(no_mangle)]
+pub extern "C" fn sysconf(name: c_int) -> c_long {
+    unsafe { blueos_scal::bk_syscall!(blueos_header::syscalls::NR::Sysconf, name) as c_long }
+}
+
+/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sysconf.html>.
+#[cfg(not(target_os = "blueos"))]
 #[linkage = "weak"]
 #[unsafe(no_mangle)]
 pub extern "C" fn sysconf(name: c_int) -> c_long {

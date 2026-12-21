@@ -250,6 +250,17 @@ pub(super) fn dispatch(ctx: &Context) -> Option<usize> {
             let root = current_root()?;
             poll_user(root, a[0], a[1], a[2] as isize as c_int)
         }
+        n if n == NR::Sysconf as usize => super::posix_limits::sysconf(a[0] as c_int),
+        n if n == NR::GetRlimit as usize => {
+            let root = current_root()?;
+            out_struct::<libc::rlimit>(root, a[1], |b| {
+                super::posix_limits::getrlimit(a[0] as c_int, b)
+            })
+        }
+        n if n == NR::SetRlimit as usize => {
+            let root = current_root()?;
+            do_setrlimit(root, a[0] as c_int, a[1])
+        }
         _ => return None,
     };
     Some(ret as usize)
@@ -837,6 +848,23 @@ fn do_stat(root: usize, path: usize, out: usize) -> c_long {
         Err(e) => return neg(e),
     };
     out_struct::<Stat>(root, out, |b| vfs_syscalls::stat(path, b))
+}
+
+/// `setrlimit(2)` with the user `struct rlimit` staged into kernel memory, so
+/// the limit check never dereferences a user address directly.
+fn do_setrlimit(root: usize, resource: c_int, value: usize) -> c_long {
+    let mut staged = core::mem::MaybeUninit::<libc::rlimit>::zeroed();
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(
+            staged.as_mut_ptr().cast::<u8>(),
+            size_of::<libc::rlimit>(),
+        )
+    };
+    if let Err(e) = copy_in_raw(root, value, bytes) {
+        return e;
+    }
+    // SAFETY: `copy_in_raw` filled every byte of `staged` on success.
+    super::posix_limits::setrlimit(resource, unsafe { staged.assume_init_ref() }) as c_long
 }
 
 fn do_fstat(root: usize, fd: c_int, out: usize) -> c_long {

@@ -114,6 +114,12 @@ pub mod syscalls {
         RtSigReturn,
         // Wait for readiness on a set of file descriptors (`poll(2)`).
         Poll,
+        // Report a `sysconf(3)` tunable; `name` uses the POSIX `_SC_*` number.
+        Sysconf,
+        // Fill a `struct rlimit` for `getrlimit(2)`.
+        GetRlimit,
+        // Apply a `struct rlimit` for `setrlimit(2)`.
+        SetRlimit,
         LastNR,
     }
 }
@@ -125,6 +131,31 @@ pub struct PollFd {
     pub fd: i32,
     pub events: i16,
     pub revents: i16,
+}
+
+/// `sysconf(3)` name numbers, shared by the kernel handler and user libraries
+/// so both sides agree without duplicating a table.
+pub mod sysconf {
+    pub const ARG_MAX: i32 = 0;
+    pub const CHILD_MAX: i32 = 1;
+    pub const CLK_TCK: i32 = 2;
+    pub const NGROUPS_MAX: i32 = 3;
+    pub const OPEN_MAX: i32 = 4;
+    pub const STREAM_MAX: i32 = 5;
+    pub const TZNAME_MAX: i32 = 6;
+    pub const VERSION: i32 = 29;
+    pub const PAGESIZE: i32 = 30;
+    pub const RE_DUP_MAX: i32 = 44;
+    pub const GETGR_R_SIZE_MAX: i32 = 69;
+    pub const GETPW_R_SIZE_MAX: i32 = 70;
+    pub const LOGIN_NAME_MAX: i32 = 71;
+    pub const TTY_NAME_MAX: i32 = 72;
+    pub const NPROCESSORS_CONF: i32 = 83;
+    pub const NPROCESSORS_ONLN: i32 = 84;
+    pub const PHYS_PAGES: i32 = 85;
+    pub const AVPHYS_PAGES: i32 = 86;
+    pub const SYMLOOP_MAX: i32 = 173;
+    pub const HOST_NAME_MAX: i32 = 180;
 }
 
 pub mod thread {

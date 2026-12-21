@@ -9,6 +9,26 @@ pub type clock_t = c_long;
 pub type wchar_t = u32;
 
 pub type sigset_t = c_ulong;
+
+// Resource limits use the Linux numbering, so portable code that passes
+// `RLIMIT_*` constants keeps working unchanged.
+pub const RLIM_INFINITY: crate::rlim_t = crate::rlim_t::MAX;
+pub const RLIMIT_CPU: c_int = 0;
+pub const RLIMIT_FSIZE: c_int = 1;
+pub const RLIMIT_DATA: c_int = 2;
+pub const RLIMIT_STACK: c_int = 3;
+pub const RLIMIT_CORE: c_int = 4;
+pub const RLIMIT_RSS: c_int = 5;
+pub const RLIMIT_NPROC: c_int = 6;
+pub const RLIMIT_NOFILE: c_int = 7;
+pub const RLIMIT_MEMLOCK: c_int = 8;
+pub const RLIMIT_AS: c_int = 9;
+pub const RLIMIT_LOCKS: c_int = 10;
+pub const RLIMIT_SIGPENDING: c_int = 11;
+pub const RLIMIT_MSGQUEUE: c_int = 12;
+pub const RLIMIT_NICE: c_int = 13;
+pub const RLIMIT_RTPRIO: c_int = 14;
+pub const RLIMIT_RTTIME: c_int = 15;
 pub type timer_t = c_int;
 
 // Fixed-width types for wireless extensions
@@ -659,4 +679,8 @@ extern "C" {
 extern "C" {
     /// Fill `buf` with `buflen` random bytes; `flags` must be 0.
     pub fn getrandom(buf: *mut c_void, buflen: size_t, flags: c_uint) -> ssize_t;
+    /// Read the calling process's limit for `resource` into `rlim`.
+    pub fn getrlimit(resource: c_int, rlim: *mut crate::rlimit) -> c_int;
+    /// Set the calling process's limit for `resource`.
+    pub fn setrlimit(resource: c_int, rlim: *const crate::rlimit) -> c_int;
 }
