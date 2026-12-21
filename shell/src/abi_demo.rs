@@ -451,6 +451,7 @@ fn ts_ns(ts: &TimeSpec) -> i64 {
 }
 
 fn test_timer_pending_and_handler(pid: usize) {
+    write_all(1, b"abi-demo: m2 timer start\n");
     if sigprocmask_how(SIG_SETMASK, Some(bit(SIGALRM)), None) != 0 {
         fail(b"block alrm");
     }
@@ -465,7 +466,9 @@ fn test_timer_pending_and_handler(pid: usize) {
         signo: SIGALRM,
         notify: 0,
     };
+    write_all(1, b"abi-demo: m3 masks ok\n");
     let id = timer_create(MONOTONIC, &ev);
+    write_all(1, b"abi-demo: m4 timer created\n");
     let arm = ITimerSpec {
         interval: TimeSpec { sec: 0, nsec: 0 },
         value: TimeSpec {
@@ -476,6 +479,7 @@ fn test_timer_pending_and_handler(pid: usize) {
     if timer_settime(id, &arm, None) != 0 {
         fail(b"timer_settime arm");
     }
+    write_all(1, b"abi-demo: m5 armed\n");
     let mut cur = ITimerSpec {
         interval: TimeSpec { sec: 0, nsec: 0 },
         value: TimeSpec { sec: 0, nsec: 0 },
@@ -1038,7 +1042,9 @@ fn test_limits_and_sysconf() {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn abi_demo_main() -> ! {
+    write_all(1, b"abi-demo: enter\n");
     let pid = getpid();
+    write_all(1, b"abi-demo: m1 pid\n");
     if pid == 0 || pid > 0x7fff_ffff {
         fail(b"getpid");
     }
