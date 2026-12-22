@@ -214,6 +214,10 @@ fn openat_smoke() -> u32 {
     if cpus != 0 {
         return 0x4350_0000 | cpus;
     }
+    let managed = path_smoke();
+    if managed != 0 {
+        return 0x5041_0000 | managed;
+    }
     let booted = uefi_smoke();
     if booted != 0 {
         return 0x5545_0000 | booted;
@@ -1543,6 +1547,156 @@ fn seed_numbers(prefix: &[u8], values: &[usize]) -> u32 {
     let written = bk_syscall!(WRITE, fd as usize, line.as_ptr() as usize, len) as isize;
     let _ = bk_syscall!(CLOSE, fd as usize);
     if written != len as isize {
+        return 2;
+    }
+    0
+}
+
+/// Path management proof: a program can create, delete and test paths.
+///
+/// The Linux ABI could open, read and write files before this, but a program
+/// built for Linux still could not make a directory or delete a file: `mkdirat`,
+/// `unlinkat` and `faccessat` answered `ENOSYS`. That is the difference between
+/// "can read its own config" and "can unpack an archive", so the shape of the
+/// test is the whole lifecycle — create a directory, create a file inside it,
+/// prove both exist, delete the file, prove it is gone, delete the directory,
+/// prove it is gone — plus the two answers Linux gives that a naive
+/// implementation gets wrong: `mkdirat` on an existing name is `-EEXIST`, not
+/// success, and `unlinkat` with an unknown flag bit is `-EINVAL`, not a
+/// best-effort delete.
+///
+/// The paths live under `/`, which the initramfs unpacks into the tmpfs root, so
+/// every runner that boots an image can run this.
+///
+/// `0` means pass; the caller folds a failure into `0x5041_0000 | code`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn path_smoke() -> u32 {
+    /// `mkdirat(2)`, `unlinkat(2)`, `faccessat(2)`, `openat(2)`, `close(2)`.
+    const MKDIRAT: usize = 34;
+    const UNLINKAT: usize = 35;
+    const FACESSAT: usize = 48;
+    const OPENAT: usize = 56;
+    const CLOSE: usize = 57;
+    /// The read and write calls the round trip needs.
+    const READ: usize = 63;
+    const WRITE: usize = 64;
+    /// `O_CREAT | O_RDWR` and `O_EXCL`, in the Linux numbering a program on
+    /// this ABI passes; the kernel translates them.
+    const O_CREAT_RDWR: usize = 0o102;
+    const LINUX_O_EXCL: usize = 0o200;
+    const O_RDONLY: usize = 0;
+    /// What gets written and read back.
+    const PAYLOAD: &[u8; 2] = b"bl";
+    /// `AT_FDCWD`, `AT_REMOVEDIR`, `F_OK`.
+    const AT_FDCWD: isize = -100;
+    const AT_REMOVEDIR: usize = 0x200;
+    const F_OK: usize = 0;
+
+    let dir = b"/bl-path-test\0";
+    let file = b"/bl-path-test/f\0";
+
+    // 1. Creating the directory is what `mkdir -p` starts with.
+    if bk_syscall!(MKDIRAT, AT_FDCWD, dir.as_ptr(), 0o755) as isize != 0 {
+        return 1;
+    }
+    // 2. The name is taken now, and Linux says so instead of pretending.
+    let again = bk_syscall!(MKDIRAT, AT_FDCWD, dir.as_ptr(), 0o755) as isize;
+    if again != -17 {
+        seed_numbers(b"paths again ", &[2, (-again) as usize]);
+        return 2 | (((-again) as u32 & 0xff) << 8);
+    }
+    // 3. It exists for `test -d`.
+    if bk_syscall!(FACESSAT, AT_FDCWD, dir.as_ptr(), F_OK, 0usize) as isize != 0 {
+        return 3;
+    }
+    // 4. A file inside it, created through the descriptor call the shell uses.
+    let fd = bk_syscall!(OPENAT, AT_FDCWD, file.as_ptr(), O_CREAT_RDWR, 0o644usize) as isize;
+    if fd < 0 {
+        seed_numbers(b"paths create ", &[4, (-fd) as usize]);
+        return 4 | (((-fd) as u32 & 0xff) << 8);
+    }
+    // 4b. The descriptor is only useful if it names a file that can hold bytes:
+    //     write them, read them back through a second descriptor.
+    let written =
+        bk_syscall!(WRITE, fd as usize, PAYLOAD.as_ptr() as usize, PAYLOAD.len()) as isize;
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    if written != PAYLOAD.len() as isize {
+        return 10 | (((-written) as u32 & 0xff) << 8);
+    }
+    let rd = openat_with(file, O_RDONLY);
+    if rd < 0 {
+        return 11 | (((-rd) as u32 & 0xff) << 8);
+    }
+    let mut back = [0u8; 2];
+    let got = bk_syscall!(READ, rd as usize, back.as_mut_ptr() as usize, back.len()) as isize;
+    let _ = bk_syscall!(CLOSE, rd as usize);
+    if got != PAYLOAD.len() as isize || back != *PAYLOAD {
+        return 12;
+    }
+    // 4c. `O_EXCL` on a name that is taken is `-EEXIST`: the flag arrived, so
+    //     the VFS refused instead of handing the file over.
+    let dup = bk_syscall!(
+        OPENAT,
+        AT_FDCWD,
+        file.as_ptr(),
+        O_CREAT_RDWR | LINUX_O_EXCL,
+        0o644usize
+    ) as isize;
+    if dup != -17 {
+        return 13 | (((-dup) as u32 & 0xff) << 8);
+    }
+    // 5. Removing the file by name, the way `rm` does.
+    if bk_syscall!(UNLINKAT, AT_FDCWD, file.as_ptr(), 0usize) as isize != 0 {
+        return 5;
+    }
+    // 6. And now it is gone, which is the only proof the removal took effect.
+    let gone = bk_syscall!(FACESSAT, AT_FDCWD, file.as_ptr(), F_OK, 0usize) as isize;
+    if gone != -2 {
+        return 6 | (((-gone) as u32 & 0xff) << 8);
+    }
+    // 7. `AT_REMOVEDIR` is how `rm -r` removes a directory; a plain `unlink`
+    //    would report the directory as a file and change nothing.
+    if bk_syscall!(UNLINKAT, AT_FDCWD, dir.as_ptr(), AT_REMOVEDIR) as isize != 0 {
+        return 7;
+    }
+    let root_gone = bk_syscall!(FACESSAT, AT_FDCWD, dir.as_ptr(), F_OK, 0usize) as isize;
+    if root_gone != -2 {
+        return 8 | (((-root_gone) as u32 & 0xff) << 8);
+    }
+    // 8. A flag this kernel does not implement must be refused rather than
+    //    silently treated as a plain unlink.
+    let bogus = bk_syscall!(UNLINKAT, AT_FDCWD, dir.as_ptr(), 0x400usize) as isize;
+    if bogus != -22 {
+        return 9 | (((-bogus) as u32 & 0xff) << 8);
+    }
+    seed_path_marker()
+}
+
+/// Print `paths ok` on the serial console.
+///
+/// The exit code already proves the lifecycle worked; this line makes the check
+/// visible in the log next to the others, and tells a reader which step of the
+/// boot produced it. A runner without a serial console skips the marker rather
+/// than failing.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn seed_path_marker() -> u32 {
+    /// `write(2)` and `close(2)`.
+    const WRITE: usize = 64;
+    const CLOSE: usize = 57;
+    /// `O_RDWR`: the console is only written to here.
+    const O_RDWR: usize = 2;
+
+    let fd = openat_with(b"/dev/ttyS0\0", O_RDWR);
+    if fd == -2 {
+        return 0;
+    }
+    if fd < 0 {
+        return 1;
+    }
+    let line = b"paths ok\n";
+    let written = bk_syscall!(WRITE, fd as usize, line.as_ptr() as usize, line.len()) as isize;
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    if written != line.len() as isize {
         return 2;
     }
     0
