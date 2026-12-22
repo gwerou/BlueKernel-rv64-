@@ -886,13 +886,13 @@ const O_CREAT: usize = 512;
 
 #[repr(C)]
 struct MqAttr {
-    // BlueOS libc uses a 32-bit `long` even on rv64, so the kernel's
-    // `mq_attr` mirrors POSIX with 4-byte fields (32 bytes total).
-    mq_flags: i32,
-    mq_maxmsg: i32,
-    mq_msgsize: i32,
-    mq_curmsgs: i32,
-    pad: [i32; 4],
+    // RV64 BlueOS uses the LP64 C ABI: `long` is 64-bit, so the kernel's
+    // `mq_attr` mirrors POSIX with 8-byte fields (64 bytes total).
+    mq_flags: i64,
+    mq_maxmsg: i64,
+    mq_msgsize: i64,
+    mq_curmsgs: i64,
+    pad: [i64; 4],
 }
 
 fn test_mqueue_staging() {
@@ -977,12 +977,12 @@ fn test_mqueue_staging() {
     write_all(1, b"abi-demo: mqueue ok\n");
 }
 
-/// `struct rlimit` as this toolchain's C ABI defines it: `rlim_t` is
-/// 32-bit `unsigned long`, so the struct is two words.
+/// `struct rlimit` as this toolchain's C ABI defines it: on RV64 LP64
+/// `rlim_t` is 64-bit `unsigned long`, so the struct is two 64-bit words.
 #[repr(C)]
 struct Rlimit {
-    rlim_cur: u32,
-    rlim_max: u32,
+    rlim_cur: u64,
+    rlim_max: u64,
 }
 
 /// `sysconf(3)` name numbers (`_SC_*`).
@@ -1050,7 +1050,7 @@ fn test_limits_and_sysconf() {
     if getrlimit(RLIMIT_NOFILE, &mut rl) != 0 {
         fail(b"getrlimit nofile");
     }
-    if rl.rlim_cur != open_max as u32 || rl.rlim_max != open_max as u32 {
+    if rl.rlim_cur != open_max as u64 || rl.rlim_max != open_max as u64 {
         fail(b"getrlimit nofile value");
     }
     if getrlimit(99, &mut rl) != -22 {
@@ -1059,7 +1059,7 @@ fn test_limits_and_sysconf() {
     // Tightening within the hard limit succeeds and is reported back.
     let lowered = Rlimit {
         rlim_cur: 64,
-        rlim_max: open_max as u32,
+        rlim_max: open_max as u64,
     };
     if setrlimit(RLIMIT_NOFILE, &lowered) != 0 {
         fail(b"setrlimit lower");
@@ -1070,7 +1070,7 @@ fn test_limits_and_sysconf() {
     // Raising the hard limit needs privilege this kernel does not model.
     let raised = Rlimit {
         rlim_cur: 64,
-        rlim_max: open_max as u32 + 1,
+        rlim_max: open_max as u64 + 1,
     };
     if setrlimit(RLIMIT_NOFILE, &raised) != -1 {
         fail(b"setrlimit raise");
@@ -1455,6 +1455,27 @@ fn test_pread_pwrite() {
     let ro = ro as usize;
     if pwrite_syscall(ro, b"Z".as_ptr(), 1, 0) != -13 {
         fail(b"pwrite read-only");
+    }
+    // On LP64 `off_t`/`lseek` are 64-bit: a 4 GiB seek must round-trip
+    // through the return register and the shared file offset instead of
+    // being truncated to the low 32 bits.
+    #[cfg(target_pointer_width = "64")]
+    {
+        const SEEK_SET: usize = 0;
+        const LARGE: usize = 1usize << 32;
+        let moved = unsafe { raw_syscall(NR::Lseek as usize, fd, LARGE, SEEK_SET) } as isize;
+        if moved < 0 || moved as usize != LARGE {
+            fail_code(b"lseek lp64 set", moved);
+        }
+        let cur = unsafe { raw_syscall(NR::Lseek as usize, fd, 0, SEEK_CUR) } as isize;
+        if cur < 0 || cur as usize != LARGE {
+            fail_code(b"lseek lp64 cur", cur);
+        }
+        let restored =
+            unsafe { raw_syscall(NR::Lseek as usize, fd, data.len(), SEEK_SET) } as isize;
+        if restored != data.len() as isize {
+            fail_code(b"lseek lp64 restore", restored);
+        }
     }
     unsafe {
         raw_syscall(NR::Close as usize, ro, 0, 0);

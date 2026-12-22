@@ -33,9 +33,10 @@ use super::vfs_syscalls;
 use crate::mm::user_access;
 use libc::c_int;
 
-/// `fb_fix_screeninfo` is 80 bytes on BlueOS' 32-bit `c_ulong`.
+/// `fb_fix_screeninfo` is 80 bytes on BlueOS' LP64 userland as well as the
+/// 32-bit targets (whose explicit tail padding keeps the same size).
 pub const FBIOGET_FSCREENINFO: u32 = 0x4602;
-/// `fb_var_screeninfo` is 160 bytes on BlueOS' 32-bit `c_ulong`.
+/// `fb_var_screeninfo` is 160 bytes.
 pub const FBIOGET_VSCREENINFO: u32 = 0x4600;
 pub const FBIOPUT_VSCREENINFO: u32 = 0x4601;
 pub const FBIOPAN_DISPLAY: u32 = 0x4606;

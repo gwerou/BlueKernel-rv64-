@@ -1079,7 +1079,10 @@ fn do_atomic_wait(root: usize, addr: usize, val: usize, timeout: usize) -> c_lon
         }
         // SAFETY: `zeroed` plus a complete copy initializes every field.
         let ts = unsafe { ts.assume_init() };
-        Tick::from_millis((ts.tv_sec * 1000 + (ts.tv_nsec as i64) / 1_000_000) as u64)
+        // Low 32 bits: valid ns fit, and pre-LP64 std leaves padding in the
+        // upper half of the widened field.
+        let tv_nsec = ts.tv_nsec as i32 as i64;
+        Tick::from_millis((ts.tv_sec * 1000 + tv_nsec / 1_000_000) as u64)
     };
     futex::atomic_wait(atom, val, timeout).map_or_else(|e| e.to_errno() as c_long, |_| 0)
 }
@@ -1593,7 +1596,7 @@ fn do_sigqueueinfo(root: usize, tid: c_int, sig: c_int, info: usize) -> c_long {
         }
         staged.as_ptr()
     };
-    super::posix_signals::sigqueueinfo(tid, sig, info_ptr)
+    super::posix_signals::sigqueueinfo(tid, sig, info_ptr) as c_long
 }
 
 fn do_sigsuspend(root: usize, set: usize) -> c_long {

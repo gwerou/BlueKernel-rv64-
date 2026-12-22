@@ -78,7 +78,10 @@ fn to_ticks(timeout: *const timespec) -> Option<Tick> {
         return None;
     }
     let ts = unsafe { &*timeout };
-    let ms = ts.tv_sec * 1000 + (ts.tv_nsec as i64) / 1_000_000;
+    // Low 32 bits: valid ns fit, and pre-LP64 std leaves padding in the
+    // upper half of the widened field.
+    let tv_nsec = ts.tv_nsec as i32 as i64;
+    let ms = ts.tv_sec * 1000 + tv_nsec / 1_000_000;
     if ms < 0 {
         return Some(Tick(0));
     }

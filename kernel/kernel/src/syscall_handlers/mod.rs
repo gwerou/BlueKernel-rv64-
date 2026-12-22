@@ -257,6 +257,7 @@ pub struct siginfo_t {
 
 /// copy from librs/signal/mod.rs
 #[allow(non_camel_case_types)]
+#[repr(C)]
 pub struct sigaction {
     pub sa_handler: Option<extern "C" fn(c_int)>,
     pub sa_flags: c_ulong,
@@ -486,7 +487,10 @@ atomic_wait(addr: usize, val: usize, timeout: *const timespec) -> c_long {
         Tick::MAX
     } else {
         let timeout = unsafe { &*timeout };
-        time::Tick::from_millis((timeout.tv_sec * 1000 + (timeout.tv_nsec as i64) / 1000000) as u64)
+        // Low 32 bits: valid ns fit, and pre-LP64 std leaves padding in the
+        // upper half of the widened field.
+        let tv_nsec = timeout.tv_nsec as i32 as i64;
+        time::Tick::from_millis((timeout.tv_sec * 1000 + tv_nsec / 1000000) as u64)
     };
     let ptr = addr as *const AtomicUsize;
     let atom = unsafe { &*ptr };
@@ -644,8 +648,10 @@ define_syscall_handler!(
 );
 
 define_syscall_handler!(
-    lseek(fildes: c_int, offset: usize, whence: c_int) -> c_int {
-        vfs_syscalls::lseek(fildes, offset as i64, whence) as c_int
+    lseek(fildes: c_int, offset: usize, whence: c_int) -> c_long {
+        // Widening/truncating cast is a no-op on LP64 and preserves the old
+        // 32-bit return on ILP32 targets.
+        vfs_syscalls::lseek(fildes, offset as i64, whence) as c_long
     }
 );
 
@@ -1481,8 +1487,8 @@ define_syscall_handler!(
 
 define_syscall_handler!(
     sysconf(name: c_int) -> c_long {
-        // `sysconf` answers in the C `long` the ABI defines (32-bit here);
-        // widen it into the word the syscall return register carries.
+        // `sysconf` answers in the C `long` the ABI defines (64-bit on
+        // LP64, 32-bit on 32-bit targets).
         posix_limits::sysconf(name) as c_long
     }
 );

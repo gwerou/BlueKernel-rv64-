@@ -231,7 +231,10 @@ fn map_framebuffer(
     // through the pointer it is given, and this one never leaves the stack.
     let mut fixed = FramebufferFixedInfo::default();
     if ops
-        .ioctl(libc::FBIOGET_FSCREENINFO, &mut fixed as *mut _ as usize)
+        .ioctl(
+            libc::FBIOGET_FSCREENINFO as u32,
+            &mut fixed as *mut _ as usize,
+        )
         .is_err()
     {
         return error::code::EINVAL.to_errno() as isize;

@@ -354,20 +354,16 @@ fn c_str_eq(arg: *const c_char, expected: &[u8]) -> bool {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Timespec {
+    // RV64 BlueOS userland is LP64: time_t and c_long are both 64-bit, so
+    // the native timespec is two 8-byte fields.
     tv_sec: i64,
-    // BlueOS keeps `c_long` at 32 bits on rv64 for ABI compatibility with the
-    // C toolchain, so the native timespec is 8-byte seconds + 4-byte nanos +
-    // 4 bytes tail padding. Declaring tv_nsec as i64 here read the padding
-    // as part of nanoseconds, making clock_gettime appear to fail or jump.
-    tv_nsec: i32,
-    _pad: i32,
+    tv_nsec: i64,
 }
 
 fn now_ms() -> u64 {
     let mut ts = Timespec {
         tv_sec: 0,
         tv_nsec: 0,
-        _pad: 0,
     };
     let ret = unsafe {
         raw_syscall(
@@ -387,8 +383,7 @@ fn now_ms() -> u64 {
 fn sleep_ms(ms: usize) {
     let request = Timespec {
         tv_sec: (ms / 1000) as i64,
-        tv_nsec: ((ms % 1000) * 1_000_000) as i32,
-        _pad: 0,
+        tv_nsec: ((ms % 1000) * 1_000_000) as i64,
     };
     let _ = unsafe {
         raw_syscall6(

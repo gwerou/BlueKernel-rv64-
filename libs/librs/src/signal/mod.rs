@@ -58,6 +58,7 @@ pub struct siginfo_t {
 }
 
 #[allow(non_camel_case_types)]
+#[repr(C)]
 pub struct sigaction {
     pub sa_handler: Option<extern "C" fn(c_int)>,
     pub sa_flags: c_ulong,

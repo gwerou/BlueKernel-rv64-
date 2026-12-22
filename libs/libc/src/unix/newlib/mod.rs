@@ -42,6 +42,9 @@ pub type pthread_t = c_ulong;
 #[cfg(target_pointer_width = "64")]
 pub type pthread_t = c_ulonglong;
 pub type pthread_key_t = c_uint;
+#[cfg(all(target_os = "blueos", target_pointer_width = "64"))]
+pub type rlim_t = c_ulong;
+#[cfg(not(all(target_os = "blueos", target_pointer_width = "64")))]
 pub type rlim_t = u32;
 
 cfg_if! {
@@ -54,6 +57,9 @@ cfg_if! {
 
 pub type socklen_t = u32;
 pub type speed_t = u32;
+#[cfg(all(target_os = "blueos", target_pointer_width = "64"))]
+pub type suseconds_t = c_long;
+#[cfg(not(all(target_os = "blueos", target_pointer_width = "64")))]
 pub type suseconds_t = i32;
 cfg_if! {
     if #[cfg(target_os = "espidf")] {
@@ -347,7 +353,16 @@ s! {
         size: [u8; crate::__SIZEOF_PTHREAD_COND_T],
     }
 
-    #[repr(align(4))]
+    // LP64 BlueOS: `clockid_t` is 64-bit, so the librs `CondAttr` pair
+    // (clockid_t + int) is 16 bytes with 8-byte alignment.
+    #[cfg_attr(
+        all(target_os = "blueos", target_pointer_width = "64"),
+        repr(align(8))
+    )]
+    #[cfg_attr(
+        not(all(target_os = "blueos", target_pointer_width = "64")),
+        repr(align(4))
+    )]
     pub struct pthread_condattr_t {
         // Unverified
         size: [u8; crate::__SIZEOF_PTHREAD_CONDATTR_T],
@@ -419,7 +434,10 @@ cfg_if! {
         pub const __SIZEOF_PTHREAD_COND_T: usize = 4;
         #[cfg(target_pointer_width = "64")]
         pub const __SIZEOF_PTHREAD_COND_T: usize = 16;
+        #[cfg(target_pointer_width = "32")]
         pub const __SIZEOF_PTHREAD_CONDATTR_T: usize = 8;
+        #[cfg(target_pointer_width = "64")]
+        pub const __SIZEOF_PTHREAD_CONDATTR_T: usize = 16;
         // Now only librs implementation for blueos, for consistency
         pub const __SIZEOF_PTHREAD_RWLOCK_T: usize = 4;
         pub const __SIZEOF_PTHREAD_RWLOCKATTR_T: usize = 1;
@@ -454,7 +472,7 @@ cfg_if! {
     }
 }
 // intentionally not public, only used for fd_set
-const ULONG_SIZE: usize = 32;
+const ULONG_SIZE: usize = core::mem::size_of::<c_ulong>() * 8;
 
 // Other constants
 pub const EPERM: c_int = 1;
