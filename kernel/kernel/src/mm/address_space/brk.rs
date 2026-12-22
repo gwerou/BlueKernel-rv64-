@@ -38,7 +38,11 @@
 use core::cmp::Ordering;
 
 use super::AddressSpace;
-use crate::{arch::page::PageEntry, error, mm::MemFlags};
+use crate::{
+    arch::page::PageEntry,
+    error,
+    mm::{paging::PageFormat, MemFlags},
+};
 
 /// Program-break bookkeeping for one address space.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -166,7 +170,11 @@ impl AddressSpace {
 #[cfg(test)]
 mod tests {
     use super::AddressSpace;
-    use crate::{arch::page::PageEntry, error, mm::MemFlags};
+    use crate::{
+        arch::page::PageEntry,
+        error,
+        mm::{paging::PageFormat, MemFlags},
+    };
     use blueos_test_macro::test;
 
     const PAGE: usize = PageEntry::PAGE_SIZE;
