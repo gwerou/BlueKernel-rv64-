@@ -210,6 +210,10 @@ fn openat_smoke() -> u32 {
     if listed != 0 {
         return 0x4445_0000 | listed;
     }
+    let cpus = cpuinfo_smoke();
+    if cpus != 0 {
+        return 0x4350_0000 | cpus;
+    }
     let booted = uefi_smoke();
     if booted != 0 {
         return 0x5545_0000 | booted;
@@ -991,12 +995,24 @@ fn isa_smoke() -> u32 {
 }
 
 /// Write the size of `/proc/isa` to the console as `isa ok <n>B`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn seed_isa_marker(len: usize) -> u32 {
+    seed_marker(b"isa ok ", len)
+}
+
+/// Write the size of `/proc/cpuinfo` to the console as `cpuinfo ok <n>B`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn seed_cpuinfo_marker(len: usize) -> u32 {
+    seed_marker(b"cpuinfo ok ", len)
+}
+
+/// Print `<label><n>B` on the serial console.
 ///
 /// This is what puts a real number in the CI log: the exit code says the file
 /// was readable and well-formed, this says how much of it there was. A runner
 /// without a serial console skips the marker rather than failing.
 #[cfg(all(target_arch = "riscv64", linux_abi_payload))]
-fn seed_isa_marker(len: usize) -> u32 {
+fn seed_marker(label: &[u8], len: usize) -> u32 {
     /// `write(2)` and `close(2)`.
     const WRITE: usize = 64;
     const CLOSE: usize = 57;
@@ -1010,9 +1026,9 @@ fn seed_isa_marker(len: usize) -> u32 {
     if fd < 0 {
         return 1;
     }
-    let mut line = [0u8; 32];
+    let mut line = [0u8; 48];
     let mut written_len = 0;
-    for byte in b"isa ok " {
+    for byte in label {
         line[written_len] = *byte;
         written_len += 1;
     }
@@ -1042,6 +1058,71 @@ fn seed_isa_marker(len: usize) -> u32 {
         return 2;
     }
     0
+}
+
+/// `/proc/cpuinfo` proof: a program can ask how many CPUs there are.
+///
+/// `nproc`, `lscpu` and every parallel build tool start here, so the file has
+/// to exist and be parseable the Linux way — one `processor` line per CPU, the
+/// kernel's logical index rather than a hart id, and stanzas a parser can split.
+/// The count is also printed so a runner that ends up with one CPU instead of
+/// four is visible in the log instead of being a mystery later.
+///
+/// `0` means pass; the caller folds a failure into `0x4350_0000 | code`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn cpuinfo_smoke() -> u32 {
+    /// `read(2)` and `close(2)`.
+    const READ: usize = 63;
+    const CLOSE: usize = 57;
+
+    let fd = openat(b"/proc/cpuinfo\0");
+    if fd < 0 {
+        return 1 | (((-fd) as u32 & 0xff) << 8);
+    }
+    // One stanza per CPU, and the device tree's ISA string is the long line in
+    // each of them, so this is bigger than `/proc/isa` needs.
+    let mut buffer = [0u8; 2048];
+    let mut filled = 0;
+    loop {
+        let left = buffer.len() - filled;
+        if left == 0 {
+            break;
+        }
+        let read = bk_syscall!(
+            READ,
+            fd as usize,
+            buffer[filled..].as_mut_ptr() as usize,
+            left
+        ) as isize;
+        if read < 0 {
+            let _ = bk_syscall!(CLOSE, fd as usize);
+            return 2 | (((-read) as u32 & 0xff) << 8);
+        }
+        if read == 0 {
+            break;
+        }
+        filled += read as usize;
+    }
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    if filled == 0 {
+        return 3;
+    }
+    let content = &buffer[..filled];
+    if !has_prefix(content, b"processor\t: 0") {
+        return 4;
+    }
+    // Every field a consumer reads, not just the count.
+    for field in [b"isa".as_slice(), b"hart".as_slice(), b"mmu".as_slice()] {
+        if !contains(content, field) {
+            return 5;
+        }
+    }
+    // Stanza separator: without it the file is one long blob and `lscpu` sees
+    // a single CPU no matter how many `processor` lines there are.
+    if !contains(content, b"\n\n") {
+        return 6;
+    }
+    seed_cpuinfo_marker(filled)
 }
 
 /// `/proc/uefi` proof: the boot path is a fact user space can read.
