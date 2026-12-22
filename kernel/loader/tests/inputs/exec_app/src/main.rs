@@ -202,6 +202,10 @@ fn openat_smoke() -> u32 {
     if timed != 0 {
         return 0x5449_0000 | timed;
     }
+    let described_isa = isa_smoke();
+    if described_isa != 0 {
+        return 0x4953_0000 | described_isa;
+    }
 
     let fb = openat(b"/dev/fb0\0");
     if fb >= 0 {
@@ -802,6 +806,132 @@ fn seed_clock_marker(elapsed_ns: i64) -> u32 {
         return 14;
     }
     0
+}
+
+/// `/proc/isa` proof: the ISA profile verdicts are readable from user space.
+///
+/// A Linux-like system answers "what does this machine implement?" as a file
+/// read. The kernel knows the answer because it read `riscv,isa` from the device
+/// tree at boot; user space cannot — `misa` is an M-mode CSR — so the file is
+/// the only bridge. This step is that bridge being used: open it, read it, and
+/// require the two lines that carry the answer to actually be there.
+///
+/// `0` means pass; the caller folds a failure into `0x4953_0000 | code`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn isa_smoke() -> u32 {
+    /// `read(2)` and `close(2)`.
+    const READ: usize = 63;
+    const CLOSE: usize = 57;
+
+    let fd = openat(b"/proc/isa\0");
+    if fd < 0 {
+        return 1 | (((-fd) as u32 & 0xff) << 8);
+    }
+    // Enough for the whole file: the string is one line per fact and the device
+    // tree's own copy is the longest of them.
+    let mut buffer = [0u8; 512];
+    let read = bk_syscall!(
+        READ,
+        fd as usize,
+        buffer.as_mut_ptr() as usize,
+        buffer.len()
+    ) as isize;
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    if read <= 0 {
+        return 2 | (((-read) as u32 & 0xff) << 8);
+    }
+    let content = &buffer[..read as usize];
+
+    // The base line: a `misa` read, so it must name a 64-bit hart on this board.
+    if !has_prefix(content, b"isa: rv64") {
+        return 3;
+    }
+    // The device tree's own view, and the three verdicts. A file that only
+    // echoed `misa` would pass the line above and fail here.
+    if !contains(content, b"dtb-isa: ") {
+        return 4;
+    }
+    let mut checked = 0;
+    let verdicts: [&[u8]; 3] = [b"rva20u64: ", b"rva22u64: ", b"rva23u64: "];
+    for name in verdicts {
+        if !contains(content, name) {
+            return 5;
+        }
+        checked += 1;
+    }
+    debug_assert!(checked == 3);
+    seed_isa_marker(read as usize)
+}
+
+/// Write the size of `/proc/isa` to the console as `isa ok <n>B`.
+///
+/// This is what puts a real number in the CI log: the exit code says the file
+/// was readable and well-formed, this says how much of it there was. A runner
+/// without a serial console skips the marker rather than failing.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn seed_isa_marker(len: usize) -> u32 {
+    /// `write(2)` and `close(2)`.
+    const WRITE: usize = 64;
+    const CLOSE: usize = 57;
+    /// `O_RDWR`: the console is only written to here.
+    const O_RDWR: usize = 2;
+
+    let fd = openat_with(b"/dev/ttyS0\0", O_RDWR);
+    if fd == -2 {
+        return 0;
+    }
+    if fd < 0 {
+        return 1;
+    }
+    let mut line = [0u8; 32];
+    let mut written_len = 0;
+    for byte in b"isa ok " {
+        line[written_len] = *byte;
+        written_len += 1;
+    }
+    let mut remaining = len as u64;
+    let mut digits = [0u8; 20];
+    let mut count = 0;
+    if remaining == 0 {
+        digits[0] = b'0';
+        count = 1;
+    }
+    while remaining > 0 {
+        digits[count] = b'0' + (remaining % 10) as u8;
+        remaining /= 10;
+        count += 1;
+    }
+    while count > 0 {
+        count -= 1;
+        line[written_len] = digits[count];
+        written_len += 1;
+    }
+    line[written_len] = b'B';
+    line[written_len + 1] = b'\n';
+    written_len += 2;
+    let written = bk_syscall!(WRITE, fd as usize, line.as_ptr() as usize, written_len) as isize;
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    if written != written_len as isize {
+        return 2;
+    }
+    0
+}
+
+/// Whether `haystack` contains `needle`, written out for the same reason as
+/// [`has_prefix`]: this payload has no libc to call `memmem` on.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let mut start = 0;
+    while start + needle.len() <= haystack.len() {
+        if has_prefix(&haystack[start..], needle) {
+            return true;
+        }
+        start += 1;
+    }
+    false
 }
 
 /// Little-endian word readers for the payload's byte buffers.
