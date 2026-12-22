@@ -218,6 +218,27 @@ fn report_boot_dtb() {
 fn report_isa() {
     let isa = crate::arch::riscv::isa::Isa::read();
     crate::kearly_println!("[board] isa: {}", isa);
+    // `misa` cannot report multi-letter extensions, so the hart's own string in
+    // the device tree is the only place they can come from. Recording it here —
+    // once, while the tree is known to be valid — is what lets both this line
+    // and `/proc/isa` answer "which application profile is this hart?".
+    #[cfg(target_arch = "riscv64")]
+    {
+        let recorded = crate::arch::riscv::isa::record_dtb_isa();
+        let multi = crate::arch::riscv::isa::dtb_multi_set();
+        crate::kearly_println!(
+            "[board] isa: {} ({}, dtb isa {})",
+            crate::arch::riscv::isa::profile_brief(isa, multi),
+            if recorded {
+                "from dtb"
+            } else {
+                "no dtb string"
+            },
+            crate::arch::riscv::isa::dtb_isa_string()
+                .as_deref()
+                .unwrap_or("-")
+        );
+    }
     if !isa.is_64_bit() {
         crate::kearly_println!(
             "[board] warning: a 64-bit kernel is running on a hart whose misa reports mxl={}",
