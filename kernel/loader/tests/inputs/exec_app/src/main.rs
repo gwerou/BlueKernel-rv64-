@@ -827,20 +827,37 @@ fn isa_smoke() -> u32 {
     if fd < 0 {
         return 1 | (((-fd) as u32 & 0xff) << 8);
     }
-    // Enough for the whole file: the string is one line per fact and the device
-    // tree's own copy is the longest of them.
-    let mut buffer = [0u8; 512];
-    let read = bk_syscall!(
-        READ,
-        fd as usize,
-        buffer.as_mut_ptr() as usize,
-        buffer.len()
-    ) as isize;
-    let _ = bk_syscall!(CLOSE, fd as usize);
-    if read <= 0 {
-        return 2 | (((-read) as u32 & 0xff) << 8);
+    // Enough for the whole file: one line per fact, and the device tree's own
+    // copy of the ISA string is the longest of them. Read until EOF rather than
+    // assuming one `read(2)` returns everything — a short read is legal, and
+    // this file is generated on demand.
+    let mut buffer = [0u8; 1024];
+    let mut filled = 0;
+    loop {
+        let left = buffer.len() - filled;
+        if left == 0 {
+            break;
+        }
+        let read = bk_syscall!(
+            READ,
+            fd as usize,
+            buffer[filled..].as_mut_ptr() as usize,
+            left
+        ) as isize;
+        if read < 0 {
+            let _ = bk_syscall!(CLOSE, fd as usize);
+            return 2 | (((-read) as u32 & 0xff) << 8);
+        }
+        if read == 0 {
+            break;
+        }
+        filled += read as usize;
     }
-    let content = &buffer[..read as usize];
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    if filled == 0 {
+        return 2;
+    }
+    let content = &buffer[..filled];
 
     // The base line: a `misa` read, so it must name a 64-bit hart on this board.
     if !has_prefix(content, b"isa: rv64") {
@@ -860,7 +877,7 @@ fn isa_smoke() -> u32 {
         checked += 1;
     }
     debug_assert!(checked == 3);
-    seed_isa_marker(read as usize)
+    seed_isa_marker(filled)
 }
 
 /// Write the size of `/proc/isa` to the console as `isa ok <n>B`.
