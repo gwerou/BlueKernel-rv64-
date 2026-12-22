@@ -626,6 +626,12 @@ define_syscall_handler!(
 );
 
 define_syscall_handler!(
+    pipe2(fds: *mut c_int, flags: c_int) -> c_int {
+        vfs_syscalls::pipe2(fds, flags)
+    }
+);
+
+define_syscall_handler!(
     lseek(fildes: c_int, offset: usize, whence: c_int) -> c_int {
         vfs_syscalls::lseek(fildes, offset as i64, whence) as c_int
     }
@@ -1603,6 +1609,7 @@ syscall_table! {
     (Munmap, munmap),
     (Pread, pread),
     (Pwrite, pwrite),
+    (Pipe2, pipe2),
 }
 
 #[cfg(all(enable_syscall, syscall_mode = "linux_abi"))]

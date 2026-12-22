@@ -130,6 +130,9 @@ pub mod syscalls {
         // offset without moving the shared file offset.
         Pread,
         Pwrite,
+        // Create an anonymous pipe (`pipe2(2)`): fills `fds` with the read
+        // and write descriptors.
+        Pipe2,
         LastNR,
     }
 }

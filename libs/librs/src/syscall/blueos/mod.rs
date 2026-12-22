@@ -22,9 +22,9 @@ use blueos_header::syscalls::NR::{
     Accept, Bind, Chdir, ClockGetTime, ClockNanoSleep, ClockSetTime, Close, Connect, Dup2, FStat,
     FStatfs, Fcntl, FreeAddrinfo, Ftruncate, GetAddrinfo, GetDents, GetPid, GetPpid, Getcwd,
     Getsockopt, Ioctl, Link, Listen, Lseek, Mkdir, Mmap, MqClose, MqGetSetAttr, MqOpen,
-    MqTimedReceive, MqTimedSend, MqUnlink, Munmap, Open, Pread, Pwrite, Read, Recv, Recvfrom,
-    Recvmsg, Rename, Rmdir, RtSigProcmask, RtSigSuspend, SchedYield, Send, Sendmsg, Sendto,
-    Setsockopt, Shutdown, Socket, Statfs, Unlink, Write,
+    MqTimedReceive, MqTimedSend, MqUnlink, Munmap, Open, Pipe2, Pread, Pwrite, Read, Recv,
+    Recvfrom, Recvmsg, Rename, Rmdir, RtSigProcmask, RtSigSuspend, SchedYield, Send, Sendmsg,
+    Sendto, Setsockopt, Shutdown, Socket, Statfs, Unlink, Write,
 };
 use blueos_scal::bk_syscall;
 use libc::{
@@ -429,8 +429,11 @@ impl Syscall for Sys {
     fn sched_get_priority_max(_policy: c_int) -> c_int {
         31
     }
-    fn pipe2(_fds: &mut [c_int], _flags: c_int) -> Result<()> {
-        Err(Errno(libc::ENOSYS))
+    fn pipe2(fds: &mut [c_int], flags: c_int) -> Result<()> {
+        if fds.len() < 2 {
+            return Err(Errno(libc::EINVAL));
+        }
+        to_result(bk_syscall!(Pipe2, fds.as_mut_ptr(), flags) as usize).map(|_| ())
     }
     fn pread(fildes: c_int, buf: &mut [u8], off: off_t) -> Result<usize> {
         to_result(bk_syscall!(

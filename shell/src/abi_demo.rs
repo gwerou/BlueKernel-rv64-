@@ -1430,6 +1430,123 @@ fn test_pread_pwrite() {
     write_all(1, b"abi-demo: pread/pwrite ok\n");
 }
 
+fn pipe2_syscall(fds: &mut [i32; 2], flags: usize) -> isize {
+    (unsafe { raw_syscall(NR::Pipe2 as usize, fds.as_mut_ptr() as usize, flags, 0) }) as isize
+}
+
+fn test_pipe() {
+    const O_NONBLOCK: usize = 16384;
+    const EBADF: isize = 9;
+    const EFAULT: isize = 14;
+    const ESPIPE: isize = 29;
+    const EPIPE: isize = 32;
+
+    let mut fds = [-1i32; 2];
+    if pipe2_syscall(&mut fds, 0) != 0 || fds[0] < 3 || fds[1] < 3 || fds[0] == fds[1] {
+        fail(b"pipe2 create");
+    }
+    let (read_fd, write_fd) = (fds[0] as usize, fds[1] as usize);
+    // Only O_CLOEXEC / O_NONBLOCK are accepted; a null output pointer is EFAULT.
+    if pipe2_syscall(&mut fds, 0x1) != -EINVAL {
+        fail(b"pipe2 bad flags");
+    }
+    if (unsafe { raw_syscall(NR::Pipe2 as usize, 0, 0, 0) }) as isize != -EFAULT {
+        fail(b"pipe2 null fds");
+    }
+    let msg = b"hello";
+    if (unsafe {
+        raw_syscall(
+            NR::Write as usize,
+            write_fd,
+            msg.as_ptr() as usize,
+            msg.len(),
+        )
+    }) as isize
+        != 5
+    {
+        fail(b"pipe write");
+    }
+    let mut buf = [0u8; 8];
+    if (unsafe { raw_syscall(NR::Read as usize, read_fd, buf.as_mut_ptr() as usize, 5) }) as isize
+        != 5
+        || &buf[..5] != msg
+    {
+        fail(b"pipe read");
+    }
+    // The wrong end for an operation is EBADF; pipes are not seekable.
+    if (unsafe { raw_syscall(NR::Read as usize, write_fd, buf.as_mut_ptr() as usize, 1) }) as isize
+        != -EBADF
+    {
+        fail(b"pipe read write-end");
+    }
+    if (unsafe { raw_syscall(NR::Write as usize, read_fd, b"x".as_ptr() as usize, 1) }) as isize
+        != -EBADF
+    {
+        fail(b"pipe write read-end");
+    }
+    if (unsafe { raw_syscall(NR::Lseek as usize, read_fd, 0, 0) }) as isize != -ESPIPE {
+        fail(b"pipe lseek");
+    }
+    // Closing the last write end makes a drained pipe report end of file.
+    if (unsafe { raw_syscall(NR::Write as usize, write_fd, b"!".as_ptr() as usize, 1) }) as isize
+        != 1
+    {
+        fail(b"pipe trailing write");
+    }
+    if (unsafe { raw_syscall(NR::Close as usize, write_fd, 0, 0) }) as isize != 0 {
+        fail(b"pipe close write");
+    }
+    if (unsafe { raw_syscall(NR::Read as usize, read_fd, buf.as_mut_ptr() as usize, 8) }) as isize
+        != 1
+        || buf[0] != b'!'
+    {
+        fail(b"pipe trailing read");
+    }
+    if (unsafe { raw_syscall(NR::Read as usize, read_fd, buf.as_mut_ptr() as usize, 8) }) as isize
+        != 0
+    {
+        fail(b"pipe eof");
+    }
+    if (unsafe { raw_syscall(NR::Close as usize, read_fd, 0, 0) }) as isize != 0 {
+        fail(b"pipe close read");
+    }
+
+    // Non-blocking pipe: empty read is EAGAIN and a write with no readers is EPIPE.
+    let mut nb = [-1i32; 2];
+    if pipe2_syscall(&mut nb, O_NONBLOCK) != 0 {
+        fail(b"pipe2 nonblock");
+    }
+    let (nb_read, nb_write) = (nb[0] as usize, nb[1] as usize);
+    if (unsafe { raw_syscall(NR::Read as usize, nb_read, buf.as_mut_ptr() as usize, 1) }) as isize
+        != -EAGAIN
+    {
+        fail(b"pipe nonblock eagain");
+    }
+    if (unsafe { raw_syscall(NR::Write as usize, nb_write, b"xy".as_ptr() as usize, 2) }) as isize
+        != 2
+    {
+        fail(b"pipe nonblock write");
+    }
+    if (unsafe { raw_syscall(NR::Read as usize, nb_read, buf.as_mut_ptr() as usize, 8) }) as isize
+        != 2
+        || &buf[..2] != b"xy"
+    {
+        fail(b"pipe nonblock read");
+    }
+    if (unsafe { raw_syscall(NR::Close as usize, nb_read, 0, 0) }) as isize != 0 {
+        fail(b"pipe nonblock close read");
+    }
+    if (unsafe { raw_syscall(NR::Write as usize, nb_write, b"z".as_ptr() as usize, 1) }) as isize
+        != -EPIPE
+    {
+        fail(b"pipe epipe");
+    }
+    if (unsafe { raw_syscall(NR::Close as usize, nb_write, 0, 0) }) as isize != 0 {
+        fail(b"pipe nonblock close write");
+    }
+    write_all(1, b"abi-demo: pipe ok\n");
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn abi_demo_main() -> ! {
     let pid = getpid();
@@ -1445,6 +1562,7 @@ unsafe extern "C" fn abi_demo_main() -> ! {
     test_mprotect();
     test_munmap();
     test_pread_pwrite();
+    test_pipe();
     test_wait4();
     // Runs last: it lowers this process's descriptor limit for good.
     test_limits_and_sysconf();

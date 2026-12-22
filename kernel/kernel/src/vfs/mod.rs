@@ -38,6 +38,7 @@ mod inode;
 pub(crate) mod inode_mode;
 mod mount;
 pub mod path;
+pub mod pipe;
 #[cfg(procfs)]
 mod procfs;
 #[cfg(procfs)]
