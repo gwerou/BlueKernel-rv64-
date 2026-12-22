@@ -950,9 +950,51 @@ fn seed_isa_marker(len: usize) -> u32 {
 /// its records are padded to 8 from offset 20, and the name would land one byte
 /// late for every entry.
 ///
+/// It also lists `/proc` a second time with a buffer that holds two records, so
+/// the kernel has to paginate. That half is not decoration: every earlier run
+/// asked for 256 bytes, the whole listing fitted in one batch, and a bug in the
+/// offset bookkeeping between batches therefore could not be seen.
+///
 /// `0` means pass; the caller folds a failure into `0x4445_0000 | code`.
 #[cfg(all(target_arch = "riscv64", linux_abi_payload))]
-fn dir_smoke() -> u32 {
+struct Listing {
+    records: u32,
+    bytes: usize,
+    batches: usize,
+    dot: bool,
+    dotdot: bool,
+    isa: bool,
+    version: bool,
+    isa_type: u8,
+    /// Non-zero when the pass could not finish; carries the step code the
+    /// single-shot version used to return.
+    abort: u32,
+}
+
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+impl Listing {
+    const fn new() -> Self {
+        Self {
+            records: 0,
+            bytes: 0,
+            batches: 0,
+            dot: false,
+            dotdot: false,
+            isa: false,
+            version: false,
+            isa_type: 0xff,
+            abort: 0,
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.records > 0 && self.dot && self.dotdot && self.isa && self.version
+    }
+}
+
+/// List `/proc` once, asking for at most `count` bytes per `getdents64(2)`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn dir_pass(count: usize) -> Listing {
     /// `getdents64(2)` and `close(2)`.
     const GETDENTS64: usize = 61;
     const CLOSE: usize = 57;
@@ -960,48 +1002,38 @@ fn dir_smoke() -> u32 {
     const OFF_RECLEN: usize = 16;
     const OFF_TYPE: usize = 18;
     const NAME_OFFSET: usize = 19;
-    /// `DT_REG`.
-    const DT_REG: u8 = 8;
     /// Batches before the listing is declared runaway.
-    const MAX_BATCHES: usize = 16;
+    const MAX_BATCHES: usize = 64;
 
+    let mut listing = Listing::new();
     let fd = openat(b"/proc\0");
     if fd < 0 {
-        return 1 | (((-fd) as u32 & 0xff) << 8);
+        listing.abort = 1 | (((-fd) as u32 & 0xff) << 8);
+        return listing;
     }
 
     let mut buffer = [0u8; 256];
-    let mut records = 0u32;
-    let mut batches = 0usize;
-    let mut saw_dot = false;
-    let mut saw_dotdot = false;
-    let mut saw_isa = false;
-    let mut saw_version = false;
-    let mut isa_type = 0xffu8;
+    let cap = count.min(buffer.len()).max(NAME_OFFSET + 2);
     let mut last_cookie = i64::MIN;
-    let mut total_bytes = 0usize;
 
     loop {
-        let n = bk_syscall!(
-            GETDENTS64,
-            fd as usize,
-            buffer.as_mut_ptr() as usize,
-            buffer.len()
-        ) as isize;
+        let n = bk_syscall!(GETDENTS64, fd as usize, buffer.as_mut_ptr() as usize, cap) as isize;
         if n < 0 {
             let _ = bk_syscall!(CLOSE, fd as usize);
-            return 2 | (((-n) as u32 & 0xff) << 8);
+            listing.abort = 2 | (((-n) as u32 & 0xff) << 8);
+            return listing;
         }
         if n == 0 {
             break;
         }
-        batches += 1;
-        if batches > MAX_BATCHES {
+        listing.batches += 1;
+        if listing.batches > MAX_BATCHES {
             let _ = bk_syscall!(CLOSE, fd as usize);
-            return 3;
+            listing.abort = 3;
+            return listing;
         }
         let n = n as usize;
-        total_bytes += n;
+        listing.bytes += n;
         let mut pos = 0;
         while pos + NAME_OFFSET <= n {
             let reclen =
@@ -1011,12 +1043,14 @@ fn dir_smoke() -> u32 {
             // and every record starts eight-byte aligned.
             if reclen < NAME_OFFSET + 2 || reclen % 8 != 0 || pos + reclen > n {
                 let _ = bk_syscall!(CLOSE, fd as usize);
-                return 4;
+                listing.abort = 4;
+                return listing;
             }
             let cookie = i64_at(&buffer, pos + 8);
             if cookie <= last_cookie {
                 let _ = bk_syscall!(CLOSE, fd as usize);
-                return 5;
+                listing.abort = 5;
+                return listing;
             }
             last_cookie = cookie;
 
@@ -1027,41 +1061,141 @@ fn dir_smoke() -> u32 {
             if end == pos + reclen {
                 // No terminator inside the record: the tail is not a C string.
                 let _ = bk_syscall!(CLOSE, fd as usize);
-                return 6;
+                listing.abort = 6;
+                return listing;
             }
             let name = &buffer[pos + NAME_OFFSET..end];
             if name.is_empty() {
                 let _ = bk_syscall!(CLOSE, fd as usize);
-                return 7;
+                listing.abort = 7;
+                return listing;
             }
             if eq_bytes(name, b".") {
-                saw_dot = true;
+                listing.dot = true;
             } else if eq_bytes(name, b"..") {
-                saw_dotdot = true;
+                listing.dotdot = true;
             } else if eq_bytes(name, b"isa") {
-                saw_isa = true;
-                isa_type = buffer[pos + OFF_TYPE];
+                listing.isa = true;
+                listing.isa_type = buffer[pos + OFF_TYPE];
             } else if eq_bytes(name, b"version") {
-                saw_version = true;
+                listing.version = true;
             }
-            records += 1;
+            listing.records += 1;
             pos += reclen;
         }
     }
     let _ = bk_syscall!(CLOSE, fd as usize);
+    listing
+}
 
-    if records == 0 || !saw_dot || !saw_dotdot || !saw_isa || !saw_version {
+/// Print a listing's counters, for the run that fails.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn seed_dir_probe(prefix: &[u8], listing: &Listing) -> u32 {
+    let values = [
+        listing.records as usize,
+        listing.bytes,
+        listing.batches,
+        listing.dot as usize,
+        listing.dotdot as usize,
+        listing.isa as usize,
+        listing.version as usize,
+        listing.isa_type as usize,
+        listing.abort as usize,
+    ];
+    seed_numbers(prefix, &values)
+}
+
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn dir_smoke() -> u32 {
+    /// `DT_REG`.
+    const DT_REG: u8 = 8;
+
+    let first = dir_pass(256);
+    if first.abort != 0 {
+        return first.abort;
+    }
+    if !first.complete() {
+        seed_dir_probe(b"dents short: ", &first);
         return 8;
     }
-    if isa_type != DT_REG {
+    if first.isa_type != DT_REG {
         // `/proc/isa` is a regular file; a directory bit here would mean the
         // type byte was read from the wrong offset.
         return 9;
     }
-    if total_bytes == 0 {
+    if first.bytes == 0 {
         return 10;
     }
-    seed_dents_marker(records)
+    // Two records per request at most, so the kernel has to paginate and every
+    // entry has to survive the boundary.
+    let paged = dir_pass(64);
+    if paged.abort != 0 {
+        return 11 | (paged.abort << 16);
+    }
+    if !paged.complete() || paged.records != first.records {
+        seed_dir_probe(b"dents paged short: ", &paged);
+        return 12;
+    }
+    seed_dents_marker(first.records)
+}
+
+/// Write `prefix` and then the decimal `values`, space separated, on the console.
+///
+/// The failure paths of the listing checks use this to say *what* the kernel
+/// answered instead of only that it was wrong; a runner without a serial
+/// console skips the marker rather than failing.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn seed_numbers(prefix: &[u8], values: &[usize]) -> u32 {
+    /// `write(2)` and `close(2)`.
+    const WRITE: usize = 64;
+    const CLOSE: usize = 57;
+    /// `O_RDWR`: the console is only written to here.
+    const O_RDWR: usize = 2;
+
+    let fd = openat_with(b"/dev/ttyS0\0", O_RDWR);
+    if fd == -2 {
+        return 0;
+    }
+    if fd < 0 {
+        return 1;
+    }
+    let mut line = [0u8; 256];
+    let mut len = 0;
+    for byte in prefix {
+        line[len] = *byte;
+        len += 1;
+    }
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            line[len] = b' ';
+            len += 1;
+        }
+        let mut remaining = *value;
+        let mut digits = [0u8; 20];
+        let mut count = 0;
+        if remaining == 0 {
+            digits[0] = b'0';
+            count = 1;
+        }
+        while remaining > 0 {
+            digits[count] = b'0' + (remaining % 10) as u8;
+            remaining /= 10;
+            count += 1;
+        }
+        while count > 0 {
+            count -= 1;
+            line[len] = digits[count];
+            len += 1;
+        }
+    }
+    line[len] = b'\n';
+    len += 1;
+    let written = bk_syscall!(WRITE, fd as usize, line.as_ptr() as usize, len) as isize;
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    if written != len as isize {
+        return 2;
+    }
+    0
 }
 
 /// Write the number of entries seen to the console as `dents ok <n>`.
