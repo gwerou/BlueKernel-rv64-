@@ -787,7 +787,16 @@ pub fn getdents_batch(fd: i32, buf: *mut u8, buf_len: usize, start: &mut usize) 
         // `File::getdents` reports how many *entries* it wrote; every caller of
         // this function reads the return value as a *byte count*, which is what
         // the reader accumulated.
-        Ok(_) => reader.recv_len() as c_int,
+        Ok(entries) => {
+            log::warn!(
+                "[dents] start={} entries={} bytes={} end={}",
+                *start,
+                entries,
+                reader.recv_len(),
+                file.offset()
+            );
+            reader.recv_len() as c_int
+        }
         Err(e) => e.to_errno(),
     }
 }
