@@ -81,10 +81,7 @@ qemu_machine = "virt"
 # transports they are given; the block device pins the last one on purpose.
 _qemu_cpu_args = []
 if (qemu_cpu != "") {
-  _qemu_cpu_args = [
-    "-cpu",
-    qemu_cpu,
-  ]
+  _qemu_cpu_args = [ "-cpu", qemu_cpu ]
 }
 
 qemu_extra_args = [

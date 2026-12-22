@@ -257,7 +257,7 @@ fn report_isa() {
 #[cfg(target_arch = "riscv64")]
 fn report_uefi() {
     let text = crate::arch::riscv::uefi::record_dtb_uefi();
-    crate::kearly_println!("[board] boot: {text}");
+    crate::kearly_println!("[board] boot: {}", text);
 }
 
 extern "C" fn init() {
