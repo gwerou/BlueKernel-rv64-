@@ -614,6 +614,18 @@ define_syscall_handler!(
 );
 
 define_syscall_handler!(
+    pread(fd: c_int, buf: *mut c_void, count: size_t, offset: off_t) -> isize {
+        vfs_syscalls::pread(fd, buf as *mut u8, count as usize, offset as i64)
+    }
+);
+
+define_syscall_handler!(
+    pwrite(fd: c_int, buf: *const c_void, count: size_t, offset: off_t) -> isize {
+        vfs_syscalls::pwrite(fd, buf as *const u8, count as usize, offset as i64)
+    }
+);
+
+define_syscall_handler!(
     lseek(fildes: c_int, offset: usize, whence: c_int) -> c_int {
         vfs_syscalls::lseek(fildes, offset as i64, whence) as c_int
     }
@@ -1589,6 +1601,8 @@ syscall_table! {
     (Kill, kill),
     (Mprotect, mprotect),
     (Munmap, munmap),
+    (Pread, pread),
+    (Pwrite, pwrite),
 }
 
 #[cfg(all(enable_syscall, syscall_mode = "linux_abi"))]

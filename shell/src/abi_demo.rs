@@ -1308,6 +1308,128 @@ fn test_wait4() {
     write_all(1, b"abi-demo: wait4 ok\n");
 }
 
+fn pread_syscall(fd: usize, buf: *mut u8, len: usize, off: i64) -> isize {
+    (unsafe {
+        raw_syscall6(
+            NR::Pread as usize,
+            fd,
+            buf as usize,
+            len,
+            off as usize,
+            0,
+            0,
+        )
+    }) as isize
+}
+
+fn pwrite_syscall(fd: usize, buf: *const u8, len: usize, off: i64) -> isize {
+    (unsafe {
+        raw_syscall6(
+            NR::Pwrite as usize,
+            fd,
+            buf as usize,
+            len,
+            off as usize,
+            0,
+            0,
+        )
+    }) as isize
+}
+
+fn test_pread_pwrite() {
+    const O_RDWR: usize = 2;
+    const O_CREAT: usize = 512;
+    const O_TRUNC: usize = 1024;
+    const EBADF: isize = 9;
+    const SEEK_CUR: usize = 1;
+    let path = b"/abi_demo_pread\0";
+    let fd = unsafe {
+        raw_syscall6(
+            NR::Open as usize,
+            path.as_ptr() as usize,
+            O_CREAT | O_RDWR | O_TRUNC,
+            0o600,
+            0,
+            0,
+            0,
+        ) as isize
+    };
+    if fd < 0 {
+        fail_code(b"pread open", fd);
+    }
+    let fd = fd as usize;
+    let data = b"abcdef";
+    if (unsafe { raw_syscall(NR::Write as usize, fd, data.as_ptr() as usize, data.len()) }) as isize
+        != 6
+    {
+        fail(b"pread write");
+    }
+    let cur = (unsafe { raw_syscall(NR::Lseek as usize, fd, 0, SEEK_CUR) }) as isize;
+    if cur != 6 {
+        fail_code(b"pread write offset", cur);
+    }
+    let mut buf = [0u8; 8];
+    let n = pread_syscall(fd, buf.as_mut_ptr(), 4, 2);
+    if n != 4 || &buf[..4] != b"cdef" {
+        fail_code(b"pread content", n);
+    }
+    let cur = (unsafe { raw_syscall(NR::Lseek as usize, fd, 0, SEEK_CUR) }) as isize;
+    if cur != 6 {
+        fail_code(b"pread moved offset", cur);
+    }
+    let n = pwrite_syscall(fd, b"XY".as_ptr(), 2, 3);
+    if n != 2 {
+        fail_code(b"pwrite len", n);
+    }
+    let cur = (unsafe { raw_syscall(NR::Lseek as usize, fd, 0, SEEK_CUR) }) as isize;
+    if cur != 6 {
+        fail_code(b"pwrite moved offset", cur);
+    }
+    let n = pread_syscall(fd, buf.as_mut_ptr(), 8, 0);
+    if n != 6 || &buf[..6] != b"abcXYf" {
+        fail_code(b"pwrite content", n);
+    }
+    if pread_syscall(fd, buf.as_mut_ptr(), 8, 6) != 0 {
+        fail(b"pread eof");
+    }
+    if pread_syscall(fd, buf.as_mut_ptr(), 8, 4) != 2 || &buf[..2] != b"Yf" {
+        fail(b"pread short tail");
+    }
+    if pread_syscall(fd, buf.as_mut_ptr(), 8, -1) != -EINVAL
+        || pwrite_syscall(fd, b"Z".as_ptr(), 1, -1) != -EINVAL
+    {
+        fail(b"pread negative offset");
+    }
+    if pread_syscall(9999, buf.as_mut_ptr(), 1, 0) != -EBADF
+        || pwrite_syscall(9999, b"Z".as_ptr(), 1, 0) != -EBADF
+    {
+        fail(b"pread bad fd");
+    }
+    if pread_syscall(fd, buf.as_mut_ptr(), 0, 0) != 0
+        || pwrite_syscall(fd, b"Z".as_ptr(), 0, 0) != 0
+    {
+        fail(b"pread zero count");
+    }
+    let ro =
+        unsafe { raw_syscall6(NR::Open as usize, path.as_ptr() as usize, 0, 0, 0, 0, 0) as isize };
+    if ro < 0 {
+        fail_code(b"pread open ro", ro);
+    }
+    let ro = ro as usize;
+    if pwrite_syscall(ro, b"Z".as_ptr(), 1, 0) != -13 {
+        fail(b"pwrite read-only");
+    }
+    unsafe {
+        raw_syscall(NR::Close as usize, ro, 0, 0);
+        raw_syscall(NR::Close as usize, fd, 0, 0);
+        let unlinked = (raw_syscall(NR::Unlink as usize, path.as_ptr() as usize, 0, 0)) as isize;
+        if unlinked != 0 {
+            fail_code(b"pread unlink", unlinked);
+        }
+    }
+    write_all(1, b"abi-demo: pread/pwrite ok\n");
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn abi_demo_main() -> ! {
     let pid = getpid();
@@ -1322,6 +1444,7 @@ unsafe extern "C" fn abi_demo_main() -> ! {
     test_mqueue_staging();
     test_mprotect();
     test_munmap();
+    test_pread_pwrite();
     test_wait4();
     // Runs last: it lowers this process's descriptor limit for good.
     test_limits_and_sysconf();

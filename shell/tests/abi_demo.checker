@@ -17,6 +17,7 @@
 // COUNT: abi-demo: mqueue ok == 1
 // COUNT: abi-demo: mprotect ok == 1
 // COUNT: abi-demo: munmap ok == 1
+// COUNT: abi-demo: pread/pwrite ok == 1
 // COUNT: abi-demo: wait4 ok == 1
 // COUNT: abi-demo: sysconf ok == 1
 // COUNT: abi-demo: limits ok == 1

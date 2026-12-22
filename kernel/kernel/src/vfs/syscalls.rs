@@ -299,6 +299,63 @@ pub fn write(fd: i32, buf: *const u8, count: usize) -> isize {
     }
 }
 
+/// Positional read (`pread(2)`): read at `offset` without moving the shared
+/// file offset. A negative offset or null buffer is `EINVAL`; descriptors that
+/// cannot seek report `ESPIPE`.
+pub fn pread(fd: i32, buf: *mut u8, count: usize, offset: i64) -> isize {
+    if offset < 0 {
+        return -libc::EINVAL as isize;
+    }
+    if count == 0 {
+        return 0;
+    }
+    if buf.is_null() {
+        return -libc::EINVAL as isize;
+    }
+
+    let file_ops = {
+        current_fd!(fd_manager, err: -libc::EBADF as isize);
+        match fd_manager.get_file_ops(fd) {
+            Some(ops) => ops,
+            None => return -libc::EBADF as isize,
+        }
+    };
+
+    let slice = unsafe { slice::from_raw_parts_mut(buf, count) };
+    match file_ops.read_at(offset as u64, slice) {
+        Ok(n) => n as isize,
+        Err(e) => e.to_errno() as isize,
+    }
+}
+
+/// Positional write (`pwrite(2)`): write at `offset` without moving the shared
+/// file offset. `O_APPEND` is ignored, as POSIX requires for `pwrite`.
+pub fn pwrite(fd: i32, buf: *const u8, count: usize, offset: i64) -> isize {
+    if offset < 0 {
+        return -libc::EINVAL as isize;
+    }
+    if count == 0 {
+        return 0;
+    }
+    if buf.is_null() {
+        return -libc::EINVAL as isize;
+    }
+
+    let file_ops = {
+        current_fd!(fd_manager, err: -libc::EBADF as isize);
+        match fd_manager.get_file_ops(fd) {
+            Some(ops) => ops,
+            None => return -libc::EBADF as isize,
+        }
+    };
+
+    let slice = unsafe { slice::from_raw_parts(buf, count) };
+    match file_ops.write_at(offset as u64, slice) {
+        Ok(n) => n as isize,
+        Err(e) => e.to_errno() as isize,
+    }
+}
+
 pub fn ioctl(fd: c_int, request: c_ulong, arg: *mut c_void) -> c_int {
     let file_ops = {
         current_fd!(fd_manager, err: -libc::EBADF);
@@ -1482,6 +1539,77 @@ mod tests {
         // Cleanup
         let result = rmdir(TEST_DIR);
         assert_eq!(result, code::EOK.to_errno());
+    }
+
+    #[test]
+    fn test_pread_pwrite_leave_offset_unchanged() {
+        let result = mkdir(TEST_DIR, 0o755);
+        assert_eq!(result, code::EOK.to_errno());
+
+        let fd = open(TEST_PATH, libc::O_CREAT | libc::O_RDWR, 0o644);
+        assert!(fd > 0);
+
+        let data = b"abcdef";
+        let written = write(fd, data.as_ptr(), data.len());
+        assert_eq!(written, data.len() as isize);
+        // The sequential write leaves the shared offset at end of file.
+        assert_eq!(lseek(fd, 0, libc::SEEK_CUR), 6);
+
+        // pread reads at an explicit offset and does not move the cursor.
+        let mut buf = [0u8; 4];
+        let n = pread(fd, buf.as_mut_ptr(), 4, 2);
+        assert_eq!(n, 4);
+        assert_eq!(&buf, b"cdef");
+        assert_eq!(lseek(fd, 0, libc::SEEK_CUR), 6);
+
+        // pwrite writes at an explicit offset and does not move the cursor.
+        let n = pwrite(fd, b"XY".as_ptr(), 2, 3);
+        assert_eq!(n, 2);
+        assert_eq!(lseek(fd, 0, libc::SEEK_CUR), 6);
+
+        let mut all = [0u8; 8];
+        let n = pread(fd, all.as_mut_ptr(), 8, 0);
+        assert_eq!(n, 6);
+        assert_eq!(&all[..6], b"abcXYf");
+        // A read that starts at or past EOF returns 0.
+        assert_eq!(pread(fd, all.as_mut_ptr(), 8, 6), 0);
+        assert_eq!(pread(fd, all.as_mut_ptr(), 8, 100), 0);
+        // Short read at the tail returns only the available bytes.
+        let mut tail = [0u8; 8];
+        assert_eq!(pread(fd, tail.as_mut_ptr(), 8, 4), 2);
+        assert_eq!(&tail[..2], b"Yf");
+
+        // Argument validation.
+        assert_eq!(pread(fd, all.as_mut_ptr(), 8, -1), -libc::EINVAL as isize);
+        assert_eq!(pwrite(fd, b"Z".as_ptr(), 1, -1), -libc::EINVAL as isize);
+        assert_eq!(
+            pread(fd, core::ptr::null_mut(), 1, 0),
+            -libc::EINVAL as isize
+        );
+        assert_eq!(pwrite(fd, core::ptr::null(), 1, 0), -libc::EINVAL as isize);
+        assert_eq!(pread(fd, all.as_mut_ptr(), 0, 0), 0);
+        assert_eq!(pwrite(fd, b"Z".as_ptr(), 0, 0), 0);
+        assert_eq!(
+            pread(1000, all.as_mut_ptr(), 1, 0),
+            code::EBADF.to_errno() as isize
+        );
+        assert_eq!(
+            pwrite(1000, b"Z".as_ptr(), 1, 0),
+            code::EBADF.to_errno() as isize
+        );
+
+        // A read-only descriptor cannot be pwrite'd.
+        let ro_fd = open(TEST_PATH, libc::O_RDONLY, 0o644);
+        assert!(ro_fd > 0);
+        assert_eq!(
+            pwrite(ro_fd, b"Z".as_ptr(), 1, 0),
+            code::EACCES.to_errno() as isize
+        );
+        assert_eq!(close(ro_fd), code::EOK.to_errno());
+
+        assert_eq!(close(fd), code::EOK.to_errno());
+        assert_eq!(unlink(TEST_PATH), code::EOK.to_errno());
+        assert_eq!(rmdir(TEST_DIR), code::EOK.to_errno());
     }
 
     #[test]

@@ -22,9 +22,9 @@ use blueos_header::syscalls::NR::{
     Accept, Bind, Chdir, ClockGetTime, ClockNanoSleep, ClockSetTime, Close, Connect, Dup2, FStat,
     FStatfs, Fcntl, FreeAddrinfo, Ftruncate, GetAddrinfo, GetDents, GetPid, GetPpid, Getcwd,
     Getsockopt, Ioctl, Link, Listen, Lseek, Mkdir, Mmap, MqClose, MqGetSetAttr, MqOpen,
-    MqTimedReceive, MqTimedSend, MqUnlink, Munmap, Open, Read, Recv, Recvfrom, Recvmsg, Rename,
-    Rmdir, RtSigProcmask, RtSigSuspend, SchedYield, Send, Sendmsg, Sendto, Setsockopt, Shutdown,
-    Socket, Statfs, Unlink, Write,
+    MqTimedReceive, MqTimedSend, MqUnlink, Munmap, Open, Pread, Pwrite, Read, Recv, Recvfrom,
+    Recvmsg, Rename, Rmdir, RtSigProcmask, RtSigSuspend, SchedYield, Send, Sendmsg, Sendto,
+    Setsockopt, Shutdown, Socket, Statfs, Unlink, Write,
 };
 use blueos_scal::bk_syscall;
 use libc::{
@@ -432,11 +432,11 @@ impl Syscall for Sys {
     fn pipe2(_fds: &mut [c_int], _flags: c_int) -> Result<()> {
         Err(Errno(libc::ENOSYS))
     }
-    fn pread(_fildes: c_int, _buf: &mut [u8], _off: off_t) -> Result<usize> {
-        Err(Errno(libc::ENOSYS))
+    fn pread(fildes: c_int, buf: &mut [u8], off: off_t) -> Result<usize> {
+        to_result(bk_syscall!(Pread, fildes, buf.as_mut_ptr(), buf.len(), off) as usize)
     }
-    fn pwrite(_fildes: c_int, _buf: &[u8], _off: off_t) -> Result<usize> {
-        Err(Errno(libc::ENOSYS))
+    fn pwrite(fildes: c_int, buf: &[u8], off: off_t) -> Result<usize> {
+        to_result(bk_syscall!(Pwrite, fildes, buf.as_ptr(), buf.len(), off) as usize)
     }
 
     unsafe fn socket(domain: c_int, type_: c_int, protocol: c_int) -> Result<c_int> {
