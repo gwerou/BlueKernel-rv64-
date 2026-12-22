@@ -124,7 +124,8 @@ fn repack(stage: &[u8], start: usize, out: &mut [u8]) -> usize {
         let (ino, bsd_len, type_, name_at, name_len) = {
             let record = unsafe { Dirent::from_buf_ref(&stage[read_pos..bytes]) };
             let bsd_len = record.reclen() as usize;
-            if bsd_len < Dirent::NAME_OFFSET + 1 || read_pos + bsd_len > bytes {
+            // A record must hold the header plus at least one name byte.
+            if bsd_len <= Dirent::NAME_OFFSET || read_pos + bsd_len > bytes {
                 break;
             }
             let Ok(name) = record.name() else { break };
@@ -272,7 +273,7 @@ mod tests {
         for name_len in 0..40usize {
             let len = record_len(name_len);
             assert_eq!(len % 8, 0);
-            assert!(len >= LINUX_NAME_OFFSET + name_len + 1);
+            assert!(len > LINUX_NAME_OFFSET + name_len);
             // Tight: no more than seven bytes of padding.
             assert!(len - (LINUX_NAME_OFFSET + name_len + 1) < 8);
         }
