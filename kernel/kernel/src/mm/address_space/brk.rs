@@ -222,8 +222,8 @@ mod tests {
         aspace.brk(BASE + 2 * PAGE + 1).unwrap();
         assert_eq!(aspace.find_containing(BASE).unwrap().end(), BASE + 3 * PAGE);
         aspace.brk(BASE + PAGE).unwrap();
-        assert_eq!(aspace.find_containing(BASE).unwrap().end(), BASE + 2 * PAGE);
-        assert!(aspace.find_containing(BASE + 2 * PAGE).is_none());
+        assert_eq!(aspace.find_containing(BASE).unwrap().end(), BASE + PAGE);
+        assert!(aspace.find_containing(BASE + PAGE).is_none());
 
         // All the way back to the base drops the reservation entirely, and the
         // next growth has to create it again.
