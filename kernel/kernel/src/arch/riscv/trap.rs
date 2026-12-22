@@ -508,7 +508,18 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
         #[cfg(has_mtime)]
         TIMER_INT => {
             crate::time::handle_clock_interrupt();
-            might_switch_context(ctx, cont)
+            let result = might_switch_context(ctx, cont);
+            // A signal can arrive from another CPU/process while this thread
+            // runs in U-mode without making any syscall (a pure compute loop
+            // never reaches the ecall arm). Check pending signals when the
+            // tick returns to the same context, mirroring the ecall arm. If
+            // the tick switched us out `result` names another thread's saved
+            // stack, so inject nothing into it.
+            if result == sp {
+                arm_after_user_arm(ctx, result)
+            } else {
+                result
+            }
         }
         // Cause 11 (M-mode) and cause 8 (U-mode) are both `ecall`; a user
         // process raising a syscall arrives as the latter.
