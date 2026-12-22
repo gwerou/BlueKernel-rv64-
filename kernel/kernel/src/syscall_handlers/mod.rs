@@ -1693,6 +1693,11 @@ syscall_table! {
     (Writev, sys_writev),
     (Newfstatat, sys_newfstatat),
     (Fstat, sys_fstat),
+    (ClockGettime, sys_clock_gettime),
+    (ClockGetres, sys_clock_getres),
+    (ClockNanosleep, sys_clock_nanosleep),
+    (Nanosleep, sys_nanosleep),
+    (Gettimeofday, sys_gettimeofday),
 }
 
 #[cfg(not(enable_syscall))]
