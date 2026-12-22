@@ -178,6 +178,10 @@ fn openat_smoke() -> u32 {
     if raw != 0 {
         return 0x4352_0000 | raw;
     }
+    let heap = brk_smoke();
+    if heap != 0 {
+        return 0x4252_0000 | heap;
+    }
 
     let fb = openat(b"/dev/fb0\0");
     if fb >= 0 {
@@ -411,6 +415,79 @@ fn anon_place_smoke() -> u32 {
         if read_back != 0x414e_0000 | step as u32 {
             return 4 + step as u32;
         }
+    }
+    0
+}
+
+/// `brk(2)` proof: grow, touch, shrink, and grow again.
+///
+/// The sequence is chosen so a cheat cannot pass it:
+///
+/// * the first store into each new page must fault and be repaired with a
+///   zeroed anonymous frame — a reservation without a working growth path
+///   faults into the kernel instead;
+/// * the shrink then has to *release* the second frame, which the re-grow
+///   proves: a stale mapping that only trimmed metadata would still hold the
+///   `0x4252_4b02` the test wrote, so expecting zero there catches it;
+/// * the surviving page must keep its contents, so the shrink cannot simply
+///   drop the whole heap and start over;
+/// * moving the break below its initial value has to be refused, exactly as
+///   Linux refuses to hand out the image.
+///
+/// `0` means pass; the caller folds a failure into `0x4252_0000 | code` so the
+/// boot checker's expected status stays the plain "OK".
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn brk_smoke() -> u32 {
+    /// `brk(2)` on the RISC-V / asm-generic table.
+    const BRK: usize = 214;
+    const PAGE: usize = 4096;
+    const EINVAL: isize = -22;
+
+    fn brk(at: usize) -> isize {
+        bk_syscall!(BRK, at) as isize
+    }
+
+    let base = brk(0);
+    if base <= 0 {
+        return 1;
+    }
+    let base = base as usize;
+    if base % PAGE != 0 {
+        return 2;
+    }
+    // Grow by two pages and fault both of them in.
+    let two = base + 2 * PAGE;
+    if brk(two) != two as isize {
+        return 3;
+    }
+    // SAFETY: the break now covers both pages, and each write is one aligned
+    // word inside a page the kernel just reserved read/write.
+    unsafe {
+        (base as *mut u32).write_volatile(0x4252_4b01);
+        ((base + PAGE) as *mut u32).write_volatile(0x4252_4b02);
+    }
+    // Shrink back to a single page: the second frame must be handed back.
+    if brk(base + PAGE) != (base + PAGE) as isize {
+        return 4;
+    }
+    // SAFETY: the first page is still inside the break and was written above.
+    if unsafe { (base as *const u32).read_volatile() } != 0x4252_4b01 {
+        return 5;
+    }
+    // Re-grow: the released page comes back as a fresh zeroed frame.
+    if brk(two) != two as isize {
+        return 6;
+    }
+    // SAFETY: `[base, two)` is the break again; this word is inside it.
+    if unsafe { ((base + PAGE) as *const u32).read_volatile() } != 0 {
+        return 7;
+    }
+    // Below the initial break is the image: refused, not remapped.
+    if brk(base - PAGE) != EINVAL {
+        return 8;
+    }
+    if brk(0) != two as isize {
+        return 9;
     }
     0
 }
