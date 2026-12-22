@@ -126,6 +126,10 @@ pub mod syscalls {
         Mprotect,
         // Release a mapped range and its backing pages (`munmap(2)`).
         Munmap,
+        // Positional read/write (`pread(2)` / `pwrite(2)`): act at an explicit
+        // offset without moving the shared file offset.
+        Pread,
+        Pwrite,
         LastNR,
     }
 }

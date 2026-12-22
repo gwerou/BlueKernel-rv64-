@@ -166,6 +166,17 @@ pub trait FileOps: Send + Sync + Any {
         warn!("write is not implemented");
         Err(code::EINVAL)
     }
+    /// Positional read (`pread(2)`): read at `offset` without changing the
+    /// shared file offset. Descriptors that cannot seek (pipes, sockets,
+    /// devices) keep the `ESPIPE` default.
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, Error> {
+        Err(code::ESPIPE)
+    }
+    /// Positional write (`pwrite(2)`): write at `offset` without changing the
+    /// shared file offset.
+    fn write_at(&self, _offset: u64, _buf: &[u8]) -> Result<usize, Error> {
+        Err(code::ESPIPE)
+    }
     fn seek(&self, seek_from: SeekFrom) -> Result<usize, Error> {
         warn!("seek is not implemented");
         Err(code::ESPIPE)
@@ -284,6 +295,18 @@ impl File {
         self.dcache.inode().read_at(offset, dst, self.is_nonblock())
     }
 
+    /// Positional write that leaves the shared file offset unchanged.
+    /// `O_APPEND` does not apply here, matching POSIX `pwrite(2)`.
+    pub fn write_at(&self, offset: u64, src: &[u8]) -> Result<usize, Error> {
+        if !self.access_mode().is_writable() {
+            return Err(code::EACCES);
+        }
+        let offset = usize::try_from(offset).map_err(|_| code::EOVERFLOW)?;
+        self.dcache
+            .inode()
+            .write_at(offset, src, self.is_nonblock())
+    }
+
     /// Fill `dst` with positional reads, without changing the shared offset.
     pub fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), Error> {
         if !self.access_mode().is_readable() {
@@ -310,6 +333,14 @@ impl File {
 }
 
 impl FileOps for File {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        File::read_at(self, offset, buf)
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, Error> {
+        File::write_at(self, offset, buf)
+    }
+
     fn read(&self, buf: &mut [u8]) -> Result<usize, Error> {
         if !self.access_mode().is_readable() {
             return Err(code::EACCES);
