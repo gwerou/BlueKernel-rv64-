@@ -453,16 +453,23 @@ impl Profile {
     /// verdict.
     pub fn missing_for(self, isa: Isa, multi: MultiSet) -> alloc::string::String {
         let mut out = alloc::string::String::new();
+        let mut letters = alloc::string::String::new();
         if !isa.is_64_bit() {
-            out.push_str("rv64 ");
+            // A 32-bit hart fails every U64 profile on width alone.
+            out.push_str("rv64");
         }
         for extension in self.singles() {
             if !isa.has(*extension) {
-                if !out.is_empty() {
-                    out.push(' ');
-                }
-                out.push(extension.letter());
+                letters.push(extension.letter());
             }
+        }
+        // Letters read as one word (`imafdc`), the way the ISA is written;
+        // multi-letter names are separate words because they carry `_`.
+        if !letters.is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&letters);
         }
         for extension in self.multis() {
             if !multi.contains(*extension) {
