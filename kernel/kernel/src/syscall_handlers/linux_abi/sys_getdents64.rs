@@ -211,7 +211,7 @@ mod tests {
         len
     }
 
-    fn linux_name<'a>(out: &'a [u8], at: usize) -> &'a [u8] {
+    fn linux_name(out: &[u8], at: usize) -> &[u8] {
         let mut end = at + LINUX_NAME_OFFSET;
         while out[end] != 0 {
             end += 1;
