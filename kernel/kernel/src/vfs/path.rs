@@ -22,7 +22,7 @@ use crate::{
         root::get_root_dir,
     },
 };
-use alloc::{string::String, sync::Arc};
+use alloc::{format, string::String, sync::Arc};
 use spin::{Mutex as SpinMutex, Once};
 
 // FIXME: move WORKING_DIR to FsEnv
@@ -66,6 +66,66 @@ pub fn lookup_path(path: &str) -> Option<Arc<Dcache>> {
     }
 }
 
+/// Resolve `path` without following a symbolic link in its final component.
+/// Parent directory components are still followed, matching `O_NOFOLLOW`.
+pub fn lookup_path_nofollow(path: &str) -> Option<Arc<Dcache>> {
+    let (parent, name) = find_parent_and_name(path)?;
+    parent.lookup(name).ok()
+}
+
+/// Longest chain of symbolic links one lookup will follow.
+const MAX_SYMLINK_DEPTH: usize = 32;
+
+fn read_link_target(dcache: &Arc<Dcache>) -> Option<String> {
+    let mut buf = [0u8; 256];
+    let n = dcache.inode().readlink(&mut buf).ok()?;
+    core::str::from_utf8(&buf[..n]).ok().map(String::from)
+}
+
+fn resolve_path(base: Arc<Dcache>, path: &str, depth: usize) -> Option<Arc<Dcache>> {
+    if depth > MAX_SYMLINK_DEPTH {
+        return None;
+    }
+    let mut current = base;
+    let mut cur_path = path;
+    while !cur_path.is_empty() {
+        let (name, rest) = match cur_path.split_once('/') {
+            Some((name, rest)) => (name, rest.trim_start_matches('/')),
+            None => (cur_path, ""),
+        };
+        if name.is_empty() {
+            cur_path = rest;
+            continue;
+        }
+        let next = current.lookup(name).ok()?;
+        if next.type_() == InodeFileType::SymLink {
+            let target = read_link_target(&next)?;
+            let combined = if rest.is_empty() {
+                target
+            } else {
+                format!("{}/{}", target, rest)
+            };
+            if combined.starts_with('/') {
+                return resolve_path(
+                    get_root_dir().clone(),
+                    combined.trim_start_matches('/'),
+                    depth + 1,
+                );
+            }
+            return resolve_path(current, &combined, depth + 1);
+        }
+        if rest.is_empty() {
+            return Some(next);
+        }
+        if next.type_() != InodeFileType::Directory {
+            return None;
+        }
+        current = next;
+        cur_path = rest;
+    }
+    Some(current)
+}
+
 pub fn find_parent_and_name(path: &str) -> Option<(Arc<Dcache>, &str)> {
     match FilePath::new(path) {
         FilePath::Relative(path) => {
@@ -87,7 +147,11 @@ pub fn open_path(path: &str, flags: i32, mode: mode_t) -> Result<File, Error> {
     // TODO: add support for symlink
     let open_flags = OpenFlags::from_bits_truncate(flags);
     let access_mode = AccessMode::from(flags);
-    let dcache = match lookup_path(path) {
+    let dcache = match if open_flags.contains(OpenFlags::O_NOFOLLOW) {
+        lookup_path_nofollow(path)
+    } else {
+        lookup_path(path)
+    } {
         Some(dcache) => {
             if open_flags.contains(OpenFlags::O_NOFOLLOW)
                 && dcache.type_() == InodeFileType::SymLink
@@ -271,32 +335,7 @@ pub fn is_valid_path(path: &str) -> bool {
 }
 
 fn lookup_in_dir(dir: &Arc<Dcache>, path: &str) -> Option<Arc<Dcache>> {
-    // TODO: add support for symlink
-    let mut current = dir.clone();
-    let mut cur_path = path;
-
-    while !cur_path.is_empty() {
-        match cur_path.split_once('/') {
-            Some((next_name, next_path)) => {
-                let next_path = next_path.trim_start_matches('/');
-                let next = current.lookup(next_name).ok()?;
-                if next.type_() == InodeFileType::Directory {
-                    current = next;
-                    cur_path = next_path;
-                } else {
-                    // not a directory
-                    return None;
-                }
-            }
-            None => {
-                // end of path, just find in cur dir
-                current = current.lookup(cur_path).ok()?;
-                break;
-            }
-        };
-    }
-
-    Some(current)
+    resolve_path(dir.clone(), path, 0)
 }
 
 #[cfg(test)]

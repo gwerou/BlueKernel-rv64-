@@ -159,6 +159,17 @@ pub trait InodeOps: Any + Sync + Send {
         warn!("link is not implemented");
         Err(code::ENOTDIR)
     }
+    /// Create a symbolic link named `name` holding `target` in this directory.
+    fn create_symlink(&self, _name: &str, _target: &str) -> Result<Arc<dyn InodeOps>, Error> {
+        warn!("create_symlink is not implemented");
+        Err(code::EINVAL)
+    }
+    /// Copy the target path of a symbolic link into `buf`; returns the number
+    /// of bytes stored (the target is truncated if `buf` is smaller).
+    fn readlink(&self, _buf: &mut [u8]) -> Result<usize, Error> {
+        warn!("readlink is not implemented");
+        Err(code::EINVAL)
+    }
     fn unlink(&self, name: &str) -> Result<(), Error> {
         warn!("unlink is not implemented");
         Err(code::ENOTDIR)

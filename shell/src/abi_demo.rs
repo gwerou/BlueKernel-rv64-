@@ -1584,6 +1584,147 @@ fn test_pipe() {
     write_all(1, b"abi-demo: pipe ok\n");
 }
 
+fn readlink_syscall(path: &[u8], buf: &mut [u8]) -> isize {
+    (unsafe {
+        raw_syscall(
+            NR::Readlink as usize,
+            path.as_ptr() as usize,
+            buf.as_mut_ptr() as usize,
+            buf.len(),
+        )
+    }) as isize
+}
+
+fn test_symlink() {
+    const O_RDWR: usize = 2;
+    const O_CREAT: usize = 512;
+    const O_TRUNC: usize = 1024;
+    const ENOENT: isize = 2;
+    const EEXIST: isize = 17;
+    const EINVAL: isize = 22;
+
+    let target = b"/abi_demo_sym_target\0";
+    let link = b"/abi_demo_sym_link\0";
+    unsafe {
+        raw_syscall(NR::Unlink as usize, target.as_ptr() as usize, 0, 0);
+        raw_syscall(NR::Unlink as usize, link.as_ptr() as usize, 0, 0);
+    }
+
+    let created = (unsafe {
+        raw_syscall(
+            NR::Symlink as usize,
+            target.as_ptr() as usize,
+            link.as_ptr() as usize,
+            0,
+        )
+    }) as isize;
+    if created != 0 {
+        fail_code(b"symlink create", created);
+    }
+
+    let mut buf = [0u8; 64];
+    let n = readlink_syscall(link, &mut buf);
+    let want = &target[..target.len() - 1];
+    if n != want.len() as isize || &buf[..want.len()] != want {
+        fail_code(b"symlink readlink", n);
+    }
+    let mut small = [0u8; 4];
+    if readlink_syscall(link, &mut small) != 4 || &small != b"/abi" {
+        fail(b"symlink truncation");
+    }
+    let again = (unsafe {
+        raw_syscall(
+            NR::Symlink as usize,
+            target.as_ptr() as usize,
+            link.as_ptr() as usize,
+            0,
+        )
+    }) as isize;
+    if again != -EEXIST {
+        fail_code(b"symlink exists", again);
+    }
+    // A dangling link reports ENOENT until its target exists.
+    let dangling = unsafe {
+        raw_syscall6(
+            NR::Open as usize,
+            link.as_ptr() as usize,
+            O_RDWR,
+            0,
+            0,
+            0,
+            0,
+        ) as isize
+    };
+    if dangling != -ENOENT {
+        fail_code(b"symlink dangling", dangling);
+    }
+    // Creating through the link creates the target, which is then visible by
+    // its own name.
+    let fd = unsafe {
+        raw_syscall6(
+            NR::Open as usize,
+            link.as_ptr() as usize,
+            O_CREAT | O_RDWR | O_TRUNC,
+            0o600,
+            0,
+            0,
+            0,
+        ) as isize
+    };
+    if fd < 0 {
+        fail_code(b"symlink follow open", fd);
+    }
+    let fd = fd as usize;
+    if (unsafe { raw_syscall(NR::Write as usize, fd, b"sym".as_ptr() as usize, 3) }) as isize != 3 {
+        fail(b"symlink write");
+    }
+    unsafe { raw_syscall(NR::Close as usize, fd, 0, 0) };
+    let direct = unsafe {
+        raw_syscall6(
+            NR::Open as usize,
+            target.as_ptr() as usize,
+            O_RDWR,
+            0,
+            0,
+            0,
+            0,
+        ) as isize
+    };
+    if direct < 0 {
+        fail_code(b"symlink target open", direct);
+    }
+    let direct = direct as usize;
+    let mut got = [0u8; 4];
+    if (unsafe { raw_syscall(NR::Read as usize, direct, got.as_mut_ptr() as usize, 3) }) as isize
+        != 3
+        || &got[..3] != b"sym"
+    {
+        fail(b"symlink target content");
+    }
+    unsafe { raw_syscall(NR::Close as usize, direct, 0, 0) };
+    if readlink_syscall(target, &mut buf) != -EINVAL {
+        fail(b"readlink regular");
+    }
+    if readlink_syscall(link, &mut []) != -EINVAL {
+        fail(b"readlink zero size");
+    }
+    if readlink_syscall(b"/abi_demo_missing\0", &mut buf) != -ENOENT {
+        fail(b"readlink missing");
+    }
+    unsafe {
+        if (raw_syscall(NR::Unlink as usize, link.as_ptr() as usize, 0, 0)) as isize != 0 {
+            fail(b"symlink unlink link");
+        }
+        if (raw_syscall(NR::Unlink as usize, target.as_ptr() as usize, 0, 0)) as isize != 0 {
+            fail(b"symlink unlink target");
+        }
+    }
+    if readlink_syscall(link, &mut buf) != -ENOENT {
+        fail(b"readlink after unlink");
+    }
+    write_all(1, b"abi-demo: symlink ok\n");
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn abi_demo_main() -> ! {
     let pid = getpid();
@@ -1600,6 +1741,7 @@ unsafe extern "C" fn abi_demo_main() -> ! {
     test_munmap();
     test_pread_pwrite();
     test_pipe();
+    test_symlink();
     test_wait4();
     // Runs last: it lowers this process's descriptor limit for good.
     test_limits_and_sysconf();

@@ -108,6 +108,25 @@ impl Dcache {
         Ok(child)
     }
 
+    pub fn create_symlink(&self, name: &str, target: &str) -> Result<Arc<Self>, Error> {
+        if self.inode.type_() != InodeFileType::Directory {
+            return Err(code::ENOTDIR);
+        }
+        if name == "." || name == ".." {
+            return Err(code::EEXIST);
+        }
+        let mut children = self.children.write();
+        if children.contains_key(name) {
+            return Err(code::EEXIST);
+        }
+        let inode = self.inode.create_symlink(name, target)?;
+        let child = Self::new(inode, String::from(name), self.get_weak_ref());
+        if child.is_dcacheable() {
+            children.insert(String::from(name), child.clone());
+        }
+        Ok(child)
+    }
+
     pub fn create_device(
         &self,
         name: &str,

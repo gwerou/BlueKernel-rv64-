@@ -22,9 +22,9 @@ use blueos_header::syscalls::NR::{
     Accept, Bind, Chdir, ClockGetTime, ClockNanoSleep, ClockSetTime, Close, Connect, Dup2, FStat,
     FStatfs, Fcntl, FreeAddrinfo, Ftruncate, GetAddrinfo, GetDents, GetPid, GetPpid, Getcwd,
     Getsockopt, Ioctl, Link, Listen, Lseek, Mkdir, Mmap, MqClose, MqGetSetAttr, MqOpen,
-    MqTimedReceive, MqTimedSend, MqUnlink, Munmap, Open, Pipe2, Pread, Pwrite, Read, Recv,
-    Recvfrom, Recvmsg, Rename, Rmdir, RtSigProcmask, RtSigSuspend, SchedYield, Send, Sendmsg,
-    Sendto, Setsockopt, Shutdown, Socket, Statfs, Unlink, Write,
+    MqTimedReceive, MqTimedSend, MqUnlink, Munmap, Open, Pipe2, Pread, Pwrite, Read, Readlink,
+    Recv, Recvfrom, Recvmsg, Rename, Rmdir, RtSigProcmask, RtSigSuspend, SchedYield, Send, Sendmsg,
+    Sendto, Setsockopt, Shutdown, Socket, Statfs, Symlink, Unlink, Write,
 };
 use blueos_scal::bk_syscall;
 use libc::{
@@ -336,8 +336,8 @@ impl Syscall for Sys {
     fn nice(_inc: c_int) -> Result<c_int> {
         Err(Errno(libc::ENOSYS))
     }
-    fn readlink(_path: CStr, _buf: &mut [u8]) -> Result<usize> {
-        Err(Errno(libc::ENOSYS))
+    fn readlink(path: CStr, buf: &mut [u8]) -> Result<usize> {
+        to_result(bk_syscall!(Readlink, path.as_ptr(), buf.as_mut_ptr(), buf.len()) as usize)
     }
     fn lseek(fildes: c_int, offset: off_t, whence: c_int) -> off_t {
         // blueos is not valid for this syscall now
@@ -350,8 +350,8 @@ impl Syscall for Sys {
         // blueos is not valid for this syscall now
         to_result(bk_syscall!(Unlink, _path.as_ptr()) as usize).map(|_| ())
     }
-    fn symlink(_path1: CStr, _path2: CStr) -> Result<()> {
-        Err(Errno(libc::ENOSYS))
+    fn symlink(path1: CStr, path2: CStr) -> Result<()> {
+        to_result(bk_syscall!(Symlink, path1.as_ptr(), path2.as_ptr()) as usize).map(|_| ())
     }
     fn sync() -> Result<()> {
         // blueos is not valid for this syscall now

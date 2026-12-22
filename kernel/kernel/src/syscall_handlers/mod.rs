@@ -632,6 +632,18 @@ define_syscall_handler!(
 );
 
 define_syscall_handler!(
+    symlink(target: *const c_char, linkpath: *const c_char) -> c_int {
+        vfs_syscalls::symlink(target, linkpath)
+    }
+);
+
+define_syscall_handler!(
+    readlink(path: *const c_char, buf: *mut c_void, bufsiz: size_t) -> isize {
+        vfs_syscalls::readlink(path, buf as *mut u8, bufsiz as usize)
+    }
+);
+
+define_syscall_handler!(
     lseek(fildes: c_int, offset: usize, whence: c_int) -> c_int {
         vfs_syscalls::lseek(fildes, offset as i64, whence) as c_int
     }
@@ -1610,6 +1622,8 @@ syscall_table! {
     (Pread, pread),
     (Pwrite, pwrite),
     (Pipe2, pipe2),
+    (Symlink, symlink),
+    (Readlink, readlink),
 }
 
 #[cfg(all(enable_syscall, syscall_mode = "linux_abi"))]
