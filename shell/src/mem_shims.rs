@@ -16,8 +16,9 @@
 //!
 //! These programs link no libc: the shell forks them out of an image that
 //! carries only their own code. LLVM still lowers struct initialization to
-//! `memset`, copies to `memcpy`/`memmove`, and NUL scans to `strlen`, so the
-//! image has to define all four or the link fails.
+//! `memset`, copies to `memcpy`/`memmove`, slice comparisons to `memcmp`, and
+//! NUL scans to `strlen`, so the image has to define all five or the link
+//! fails.
 
 use core::ffi::c_char;
 
@@ -74,4 +75,22 @@ pub unsafe extern "C" fn strlen(s: *const c_char) -> usize {
         len += 1;
     }
     len
+}
+
+/// `memcmp(3)`: compare `len` bytes of `lhs` and `rhs` as unsigned chars.
+///
+/// Returns a negative/zero/positive value according to the first differing
+/// byte pair, like the C library.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memcmp(lhs: *const u8, rhs: *const u8, len: usize) -> core::ffi::c_int {
+    let mut index = 0usize;
+    while index < len {
+        // SAFETY: both ranges are valid for `len` bytes.
+        let (a, b) = unsafe { (*lhs.add(index), *rhs.add(index)) };
+        if a != b {
+            return a as core::ffi::c_int - b as core::ffi::c_int;
+        }
+        index += 1;
+    }
+    0
 }
