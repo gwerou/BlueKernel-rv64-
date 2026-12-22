@@ -27,4 +27,4 @@ pub(super) mod sys_writev;
 // Four identity calls share one module because they answer from one piece of
 // state; the table wants one entry point per number, so the inner modules are
 // what it names.
-pub(super) use sys_identity::{sys_getpid, sys_gettid, sys_set_robust_list, sys_set_tid_address};
+pub(crate) use sys_identity::{sys_getpid, sys_gettid, sys_set_robust_list, sys_set_tid_address};

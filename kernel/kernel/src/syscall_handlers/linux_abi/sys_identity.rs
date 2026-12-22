@@ -65,7 +65,7 @@ pub(super) fn thread_id() -> isize {
 // `pub mod getpid` of its own, and a glob import that collides with a locally
 // defined item is silently shadowed by it. Distinct names keep the two tables'
 // entry points from ever resolving to each other.
-pub(super) mod sys_getpid {
+pub(crate) mod sys_getpid {
     use crate::syscall_handlers::Context;
 
     pub fn handle_context(_ctx: &Context) -> usize {
@@ -73,7 +73,7 @@ pub(super) mod sys_getpid {
     }
 }
 
-pub(super) mod sys_gettid {
+pub(crate) mod sys_gettid {
     use crate::syscall_handlers::Context;
 
     pub fn handle_context(_ctx: &Context) -> usize {
@@ -81,7 +81,7 @@ pub(super) mod sys_gettid {
     }
 }
 
-pub(super) mod sys_set_tid_address {
+pub(crate) mod sys_set_tid_address {
     use crate::syscall_handlers::Context;
 
     /// Returns the calling thread's id, which is what Linux returns here; the
@@ -91,7 +91,7 @@ pub(super) mod sys_set_tid_address {
     }
 }
 
-pub(super) mod sys_set_robust_list {
+pub(crate) mod sys_set_robust_list {
     use crate::syscall_handlers::Context;
 
     /// Accepts the registration. `len` is not validated because nothing will
