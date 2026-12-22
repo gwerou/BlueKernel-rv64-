@@ -22,7 +22,11 @@ use crate::{
         root::get_root_dir,
     },
 };
-use alloc::{format, string::String, sync::Arc};
+use alloc::{
+    format,
+    string::{String, ToString},
+    sync::Arc,
+};
 use spin::{Mutex as SpinMutex, Once};
 
 // FIXME: move WORKING_DIR to FsEnv
