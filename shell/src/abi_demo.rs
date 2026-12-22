@@ -33,6 +33,7 @@ const SIG_SETMASK: usize = 2;
 const SS_ONSTACK: i32 = 1;
 const SS_DISABLE: i32 = 2;
 const SIG_IGN: usize = 1;
+const SIGCHLD: i32 = 17;
 const SIGUSR1: i32 = 10;
 const SIGUSR2: i32 = 12;
 const SIGALRM: i32 = 14;
@@ -189,11 +190,18 @@ struct AlignedStack([u8; 8192]);
 static mut ALT_STACK: AlignedStack = AlignedStack([0; 8192]);
 
 static USR1_HITS: AtomicUsize = AtomicUsize::new(0);
+static CHLD_HITS: AtomicUsize = AtomicUsize::new(0);
+static CHLD_SIGNO: AtomicUsize = AtomicUsize::new(0);
 static USR2_HITS: AtomicUsize = AtomicUsize::new(0);
 static ALRM_HITS: AtomicUsize = AtomicUsize::new(0);
 static ALT_SP: AtomicUsize = AtomicUsize::new(0);
 static ALT_ONSTACK: AtomicUsize = AtomicUsize::new(0);
 static ALT_SET_RET: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn chld_handler(sig: i32) {
+    CHLD_SIGNO.store(sig as usize, Ordering::SeqCst);
+    CHLD_HITS.fetch_add(1, Ordering::SeqCst);
+}
 
 extern "C" fn usr1_handler(sig: i32) {
     if sig == SIGUSR1 {
@@ -1286,6 +1294,127 @@ fn wait4_syscall(pid: isize, status: *mut i32, options: usize) -> isize {
     }) as isize
 }
 
+/// `SIGCHLD` notification: delivered once per child exit to a parent that
+/// asked for it, and never to one that did not.
+///
+/// The default disposition of `SIGCHLD` is "ignore", so the kernel must not
+/// queue anything for a parent with no handler — a stale pending bit would turn
+/// an unrelated blocking `wait4` into `-EINTR`. Once a handler is installed, the
+/// notification rides the same queue as `kill`, so it both interrupts a parked
+/// `wait4` and wakes `sigsuspend` before the parent ever reaps.
+fn test_sigchld() {
+    let mut status: i32 = 0;
+
+    // (1) Default disposition: the exit is silent.
+    let quiet = unsafe { raw_syscall(NR::Fork as usize, 0, 0, 0) } as isize;
+    if quiet < 0 {
+        fail(b"sigchld fork quiet child");
+    }
+    if quiet == 0 {
+        exit(5);
+    }
+    if wait4_syscall(quiet, &mut status, 0) != quiet || status != 5 << 8 {
+        fail(b"sigchld quiet reap");
+    }
+
+    // (2) With a handler the parent is notified. The notification is queued at
+    // the zombie transition, which can happen either before this `wait4` starts
+    // (handler already ran) or while it is parked (it comes back -EINTR), so
+    // retry until the reap itself succeeds — exactly what a libc loop does.
+    CHLD_HITS.store(0, Ordering::SeqCst);
+    CHLD_SIGNO.store(0, Ordering::SeqCst);
+    let act = SigAction {
+        handler: chld_handler as *const () as usize,
+        flags: 0,
+        restorer: restorer(),
+        mask: 0,
+    };
+    if sigaction_install(SIGCHLD, &act, None) != 0
+        || sigprocmask_how(SIG_SETMASK, Some(0), None) != 0
+    {
+        fail(b"sigchld install handler");
+    }
+    let child = unsafe { raw_syscall(NR::Fork as usize, 0, 0, 0) } as isize;
+    if child < 0 {
+        fail(b"sigchld fork child");
+    }
+    if child == 0 {
+        exit(6);
+    }
+    unsafe { core::ptr::write_volatile(&mut status, 0) };
+    let mut waited = wait4_syscall(child, &mut status, 0);
+    while waited == -EINTR {
+        waited = wait4_syscall(child, &mut status, 0);
+    }
+    if waited != child || status != 6 << 8 {
+        fail_code(b"sigchld reap with handler", waited);
+    }
+    if CHLD_HITS.load(Ordering::SeqCst) != 1
+        || CHLD_SIGNO.load(Ordering::SeqCst) != SIGCHLD as usize
+    {
+        fail_code(
+            b"sigchld delivered once",
+            CHLD_HITS.load(Ordering::SeqCst) as isize,
+        );
+    }
+
+    // (3) The notification wakes a parent parked in sigsuspend, before any
+    // wait4 call: this is the "wait for any child" idiom.
+    CHLD_HITS.store(0, Ordering::SeqCst);
+    let parked = unsafe { raw_syscall(NR::Fork as usize, 0, 0, 0) } as isize;
+    if parked < 0 {
+        fail(b"sigchld fork parked child");
+    }
+    if parked == 0 {
+        sleep_ms(50);
+        exit(8);
+    }
+    let r = sigsuspend(0);
+    if r != -EINTR || CHLD_HITS.load(Ordering::SeqCst) != 1 {
+        fail_code(b"sigchld wakes sigsuspend", r);
+    }
+    if wait4_syscall(parked, &mut status, 0) != parked || status != 8 << 8 {
+        fail(b"sigchld reap parked");
+    }
+
+    // (4) SIG_IGN means "do not tell me": no hit, no pending bit, no wake.
+    CHLD_HITS.store(0, Ordering::SeqCst);
+    let ign = SigAction {
+        handler: SIG_IGN,
+        flags: 0,
+        restorer: restorer(),
+        mask: 0,
+    };
+    if sigaction_install(SIGCHLD, &ign, None) != 0 {
+        fail(b"sigchld install ign");
+    }
+    let ignored = unsafe { raw_syscall(NR::Fork as usize, 0, 0, 0) } as isize;
+    if ignored < 0 {
+        fail(b"sigchld fork ignored child");
+    }
+    if ignored == 0 {
+        exit(9);
+    }
+    if wait4_syscall(ignored, &mut status, 0) != ignored
+        || status != 9 << 8
+        || CHLD_HITS.load(Ordering::SeqCst) != 0
+    {
+        fail(b"sigchld ignored silently");
+    }
+
+    // Leave no handler behind for the tests that follow.
+    let dfl = SigAction {
+        handler: 0,
+        flags: 0,
+        restorer: restorer(),
+        mask: 0,
+    };
+    if sigaction_install(SIGCHLD, &dfl, None) != 0 {
+        fail(b"sigchld restore default");
+    }
+    write_all(1, b"abi-demo: sigchld ok\n");
+}
+
 fn test_wait4() {
     let mut status: i32 = 0;
     // No children yet (or none matching): every selector reports ECHILD;
@@ -1811,6 +1940,7 @@ unsafe extern "C" fn abi_demo_main() -> ! {
     test_pipe();
     test_symlink();
     test_wait4();
+    test_sigchld();
     // Runs last: it lowers this process's descriptor limit for good.
     test_limits_and_sysconf();
     write_all(1, b"abi-demo: all ok\n");
