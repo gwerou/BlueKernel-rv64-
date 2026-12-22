@@ -1734,12 +1734,12 @@ mod tests {
         // Release the keeper so the Zombie child finalizes and reaps.
         release.wait();
         let mut spins = 0u32;
-        while root.child(zombie_pid).is_some() {
+        while zombie_child.state() != ProcessState::Dead {
             crate::scheduler::yield_me();
             spins += 1;
             assert!(spins < 100_000, "zombie child never reaped");
         }
-        assert_eq!(zombie_child.state(), ProcessState::Dead);
+        assert!(root.child(zombie_pid).is_none());
 
         // --- Dead case ---------------------------------------------------
         // A Dead process is even lower-leverage: `add_thread` must reject it
