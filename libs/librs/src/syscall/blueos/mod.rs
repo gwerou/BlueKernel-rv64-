@@ -433,10 +433,22 @@ impl Syscall for Sys {
         Err(Errno(libc::ENOSYS))
     }
     fn pread(fildes: c_int, buf: &mut [u8], off: off_t) -> Result<usize> {
-        to_result(bk_syscall!(Pread, fildes, buf.as_mut_ptr(), buf.len(), off) as usize)
+        to_result(bk_syscall!(
+            Pread,
+            fildes,
+            buf.as_mut_ptr() as *mut c_void,
+            buf.len(),
+            off
+        ) as usize)
     }
     fn pwrite(fildes: c_int, buf: &[u8], off: off_t) -> Result<usize> {
-        to_result(bk_syscall!(Pwrite, fildes, buf.as_ptr(), buf.len(), off) as usize)
+        to_result(bk_syscall!(
+            Pwrite,
+            fildes,
+            buf.as_ptr() as *const c_void,
+            buf.len(),
+            off
+        ) as usize)
     }
 
     unsafe fn socket(domain: c_int, type_: c_int, protocol: c_int) -> Result<c_int> {
