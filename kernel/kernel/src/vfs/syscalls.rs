@@ -812,6 +812,9 @@ pub struct Stat {
     pub st_gid: libc::gid_t,
     pub st_rdev: libc::dev_t,
     pub st_size: libc::off_t,
+    // On LP64 `st_size` fills the 4 bytes the 32-bit layout spent on padding,
+    // keeping every later field at the same offset.
+    #[cfg(target_pointer_width = "32")]
     __st_size_padding: libc::c_int,
     pub st_atim: Timespec,
     pub st_mtim: Timespec,
@@ -832,6 +835,7 @@ impl From<FileAttr> for Stat {
             st_gid: attr.gid as libc::gid_t,
             st_rdev: attr.rdev as libc::dev_t,
             st_size: attr.size as libc::off_t,
+            #[cfg(target_pointer_width = "32")]
             __st_size_padding: 0,
             st_blksize: attr.blk_size as libc::blksize_t,
             st_blocks: (attr.blocks * (attr.blk_size / 512)) as libc::blkcnt_t,

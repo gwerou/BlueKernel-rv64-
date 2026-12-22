@@ -60,7 +60,12 @@ s! {
 
     pub struct dirent {
         pub d_ino: crate::ino_t,
-        pub d_off: crate::off_t,
+        // Keep the getdents record layout frozen at its 32-bit form on LP64:
+        // the prebuilt Rust std for riscv64-vivo-blueos was compiled against
+        // the old `libc::dirent` and reads `d_name` at this offset. `d_off` is
+        // still a 32-bit entry index, so widening it would only break the
+        // existing ABI without enabling larger directories.
+        pub d_off: c_int,
         pub d_reclen: c_ushort,
         pub d_type: c_uchar,
         pub d_namlen: c_ushort,
@@ -129,6 +134,9 @@ s! {
         pub st_gid: crate::gid_t,
         pub st_rdev: crate::dev_t,
         pub st_size: crate::off_t,
+        // On LP64 `off_t` is 64-bit and occupies the bytes the old explicit
+        // padding reserved, so all following field offsets stay unchanged.
+        #[cfg(target_pointer_width = "32")]
         __st_size_padding: c_int,
         pub st_atim: crate::timespec,
         pub st_mtim: crate::timespec,
@@ -175,6 +183,10 @@ s! {
         pub accel: u32,
         pub capabilities: u16,
         pub reserved: [u16; 2],
+        // On LP64 the two `unsigned long` fields make the natural C layout
+        // 80 bytes (matching Linux rv64 fbdev). 32-bit BlueOS keeps the old
+        // explicit tail so `FBIOGET_FSCREENINFO` stays an 80-byte transfer.
+        #[cfg(target_pointer_width = "32")]
         __reserved: [u8; 12],
     }
 
@@ -561,10 +573,22 @@ const _: [(); 0x4601] = [(); FBIOPUT_VSCREENINFO as usize];
 const _: [(); 0x4602] = [(); FBIOGET_FSCREENINFO as usize];
 const _: [(); 0x4606] = [(); FBIOPAN_DISPLAY as usize];
 const _: [(); 12] = [(); mem::size_of::<fb_bitfield>()];
-// BlueOS uses 32-bit `c_ulong` on all targets, so `fb_fix_screeninfo` is
-// always 80 bytes regardless of pointer width.
+// `fb_fix_screeninfo` is 80 bytes on LP64 (natural alignment of the two
+// `c_ulong` addresses) and kept at 80 bytes on 32-bit BlueOS by the explicit
+// tail padding above.
 const _: [(); 80] = [(); mem::size_of::<fb_fix_screeninfo>()];
 const _: [(); 160] = [(); mem::size_of::<fb_var_screeninfo>()];
+const _: [(); 88] = [(); mem::size_of::<stat>()];
+const _: [(); 272] = [(); mem::size_of::<dirent>()];
+const _: [(); 16] = [(); mem::size_of::<timespec>()];
+#[cfg(all(target_os = "blueos", target_pointer_width = "64"))]
+const _: [(); 8] = [(); mem::size_of::<c_long>()];
+#[cfg(all(target_os = "blueos", target_pointer_width = "64"))]
+const _: [(); 8] = [(); mem::size_of::<c_ulong>()];
+#[cfg(all(target_os = "blueos", target_pointer_width = "64"))]
+const _: [(); 8] = [(); mem::size_of::<crate::off_t>()];
+#[cfg(all(target_os = "blueos", target_pointer_width = "64"))]
+const _: [(); 8] = [(); mem::size_of::<crate::clockid_t>()];
 
 extern "C" {
     pub fn futimens(fd: c_int, times: *const timespec) -> c_int;

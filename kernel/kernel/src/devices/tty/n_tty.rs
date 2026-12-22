@@ -371,7 +371,9 @@ impl Device for Tty {
     }
 
     fn ioctl(&self, request: u32, arg: usize) -> Result<(), ErrorKind> {
-        match request {
+        // `TC*` constants are `c_ulong` (64-bit on LP64); widen the request
+        // instead of narrowing the constants so this stays 32-bit safe too.
+        match request as libc::c_ulong {
             TCGETS => {
                 let termios = *self.termios.lock();
                 unsafe { store_user_termios(arg as *mut Termios, &termios) }
@@ -397,7 +399,7 @@ impl Device for Tty {
                 self.dev.handle_tcxonc(arg as c_int, cc)
             }
             TCSBRK => self.dev.handle_tcsbrk(arg as c_int),
-            req => match DeviceRequest::from(req) {
+            req => match DeviceRequest::from(req as u32) {
                 DeviceRequest::Config => Ok(()),
                 DeviceRequest::Close => Ok(()),
                 _ => Err(ErrorKind::InvalidData),

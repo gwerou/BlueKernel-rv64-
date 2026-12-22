@@ -42,8 +42,9 @@ pub struct FramebufferBitfield {
 pub struct FramebufferFixedInfo {
     /// Identification string.
     pub id: [libc::c_char; 16],
-    /// Start of framebuffer memory, represented as BlueOS `c_ulong` (`u32`).
-    pub smem_start: u32,
+    /// Start of framebuffer memory as BlueOS `c_ulong` (`u64` on LP64,
+    /// `u32` on 32-bit targets).
+    pub smem_start: libc::c_ulong,
     /// Framebuffer memory length in bytes.
     pub smem_len: u32,
     /// Framebuffer type.
@@ -60,8 +61,9 @@ pub struct FramebufferFixedInfo {
     pub ywrapstep: u16,
     /// Bytes per line.
     pub line_length: u32,
-    /// Start of memory-mapped I/O, represented as BlueOS `c_ulong` (`u32`).
-    pub mmio_start: u32,
+    /// Start of memory-mapped I/O as BlueOS `c_ulong` (`u64` on LP64,
+    /// `u32` on 32-bit targets).
+    pub mmio_start: libc::c_ulong,
     /// Memory-mapped I/O length in bytes.
     pub mmio_len: u32,
     /// Accelerator identifier.
@@ -70,9 +72,16 @@ pub struct FramebufferFixedInfo {
     pub capabilities: u16,
     /// Reserved for ABI compatibility.
     pub reserved: [u16; 2],
-    /// Tail padding reserved for ABI compatibility.
+    /// Tail padding that keeps the 32-bit layout at 80 bytes. On LP64 the
+    /// two `c_ulong` addresses make the natural layout 80 bytes, matching
+    /// Linux's rv64 `struct fb_fix_screeninfo`.
+    #[cfg(target_pointer_width = "32")]
     pub reserved_tail: [u8; 12],
 }
+
+// The fbdev ioctl staging buffer is fixed at 80 bytes; both pointer widths
+// (32-bit with reserved_tail, LP64 with widened c_ulong addresses) must match.
+crate::static_assert!(core::mem::size_of::<FramebufferFixedInfo>() == 80);
 
 /// Kernel representation of Linux `struct fb_var_screeninfo`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -370,17 +379,17 @@ impl<T: FramebufferOps + 'static> Device for FramebufferDevice<T> {
 
     fn ioctl(&self, request: u32, arg: usize) -> Result<(), ErrorKind> {
         match request {
-            req if req == FBIOGET_FSCREENINFO => {
+            req if req == FBIOGET_FSCREENINFO as u32 => {
                 let fixed_info = self.ops.read().fixed_info()?;
                 unsafe { store_user_fixed_info(arg as *mut FramebufferFixedInfo, &fixed_info) }
             }
-            req if req == FBIOGET_VSCREENINFO => {
+            req if req == FBIOGET_VSCREENINFO as u32 => {
                 let variable_info = self.ops.read().variable_info()?;
                 unsafe {
                     store_user_variable_info(arg as *mut FramebufferVariableInfo, &variable_info)
                 }
             }
-            req if req == BKFBIO_FLUSH_RECT => {
+            req if req == BKFBIO_FLUSH_RECT as u32 => {
                 if arg == 0 {
                     return Err(ErrorKind::InvalidInput);
                 }
@@ -392,7 +401,7 @@ impl<T: FramebufferOps + 'static> Device for FramebufferDevice<T> {
                     .write()
                     .flush_rect(rect.x, rect.y, rect.width, rect.height)
             }
-            req if req == FBIOPAN_DISPLAY => {
+            req if req == FBIOPAN_DISPLAY as u32 => {
                 // The argument is an `fb_var_screeninfo` whose `yoffset` picks
                 // the frame to show; the caller may have drawn straight into
                 // mapped pages, so this has to be `pan`, not `flush` (a mapped
@@ -402,7 +411,7 @@ impl<T: FramebufferOps + 'static> Device for FramebufferDevice<T> {
                     unsafe { load_user_variable_info(arg as *const FramebufferVariableInfo)? };
                 self.ops.write().pan(requested_info.yoffset)
             }
-            req if req == FBIOPUT_VSCREENINFO => {
+            req if req == FBIOPUT_VSCREENINFO as u32 => {
                 let requested_info =
                     unsafe { load_user_variable_info(arg as *const FramebufferVariableInfo)? };
                 let effective_info = self.ops.write().set_variable_info(&requested_info)?;

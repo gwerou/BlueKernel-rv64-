@@ -56,9 +56,12 @@ cfg_if! {
 }
 
 cfg_if! {
-    // BlueOS uses 32-bit `long` on all targets (including 64-bit), matching the
-    // C code compiled with the BlueOS toolchain.
-    if #[cfg(target_os = "blueos")] {
+    // BlueOS 64-bit targets use the LP64 C ABI: `long` is 64 bits, matching
+    // C code compiled for riscv64/aarch64. 32-bit BlueOS targets keep ILP32.
+    if #[cfg(all(target_os = "blueos", target_pointer_width = "64"))] {
+        pub type c_long = i64;
+        pub type c_ulong = u64;
+    } else if #[cfg(target_os = "blueos")] {
         pub type c_long = i32;
         pub type c_ulong = u32;
     } else if #[cfg(all(target_pointer_width = "64", not(windows)))] {

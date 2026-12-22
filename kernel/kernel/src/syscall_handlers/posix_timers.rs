@@ -146,11 +146,16 @@ fn ns_to_timespec(total_ns: i64) -> timespec {
 }
 
 pub(crate) fn timespec_to_ns(ts: &timespec) -> Result<i64, c_long> {
-    if ts.tv_nsec < 0 || ts.tv_nsec as i64 >= NS_PER_SEC {
+    // Valid nanoseconds fit in 31 bits. Reading the low 32 bits keeps binaries
+    // built against the old pre-LP64 Rust std (whose `timespec.tv_nsec` was a
+    // 32-bit field followed by padding) working: the old struct's 16-byte slot
+    // is otherwise identical to the LP64 layout.
+    let tv_nsec = ts.tv_nsec as i32;
+    if tv_nsec < 0 || tv_nsec as i64 >= NS_PER_SEC {
         return Err(-EINVAL as c_long);
     }
     let seconds = ts.tv_sec as i64;
-    let nanos = ts.tv_nsec as i64;
+    let nanos = tv_nsec as i64;
     seconds
         .checked_mul(NS_PER_SEC)
         .and_then(|base| base.checked_add(nanos))

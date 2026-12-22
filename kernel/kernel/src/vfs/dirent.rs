@@ -77,7 +77,10 @@ impl From<u8> for DirentType {
 #[repr(C)]
 pub struct Dirent {
     d_ino: libc::ino_t,
-    d_off: libc::off_t,
+    // Frozen at 32 bits on LP64 to match `libc::dirent` (the prebuilt Rust
+    // std reads `d_name` at that ABI's offset). The value is an entry index,
+    // not a byte offset, so 32 bits is ample.
+    d_off: libc::c_int,
     /// The length of the dirent
     d_reclen: libc::c_ushort,
     /// The type of the file
@@ -101,7 +104,7 @@ impl Dirent {
     /// Create a new Dirent instance
     pub const fn new(
         ino: libc::ino_t,
-        off: libc::off_t,
+        off: libc::c_int,
         type_: DirentType,
         namlen: libc::c_ushort,
         reclen: libc::c_ushort,
@@ -122,7 +125,7 @@ impl Dirent {
     }
 
     /// Get the offset
-    pub fn off(&self) -> libc::off_t {
+    pub fn off(&self) -> libc::c_int {
         self.d_off
     }
 
@@ -184,7 +187,7 @@ impl<'a> DirBufferReader<'a> {
         // write dirent
         let dir = Dirent::new(
             ino as libc::ino_t,
-            off as libc::off_t,
+            off as libc::c_int,
             DirentType::from(type_),
             name_len as libc::c_ushort,
             dirent_size as libc::c_ushort,
