@@ -969,6 +969,10 @@ struct Listing {
     /// Non-zero when the pass could not finish; carries the step code the
     /// single-shot version used to return.
     abort: u32,
+    /// The names this pass saw, space separated and truncated, for the log a
+    /// failure leaves behind.
+    names: [u8; 160],
+    names_len: usize,
 }
 
 #[cfg(all(target_arch = "riscv64", linux_abi_payload))]
@@ -984,6 +988,8 @@ impl Listing {
             version: false,
             isa_type: 0xff,
             abort: 0,
+            names: [0; 160],
+            names_len: 0,
         }
     }
 
@@ -1080,6 +1086,15 @@ fn dir_pass(count: usize) -> Listing {
             } else if eq_bytes(name, b"version") {
                 listing.version = true;
             }
+            // Keep the name for the log; a truncated list still says which
+            // entries made it and where the listing stopped.
+            if listing.names_len + name.len() + 1 <= listing.names.len() {
+                listing.names[listing.names_len..listing.names_len + name.len()]
+                    .copy_from_slice(name);
+                listing.names_len += name.len();
+                listing.names[listing.names_len] = b' ';
+                listing.names_len += 1;
+            }
             listing.records += 1;
             pos += reclen;
         }
@@ -1103,6 +1118,40 @@ fn seed_dir_probe(prefix: &[u8], listing: &Listing) -> u32 {
         listing.abort as usize,
     ];
     seed_numbers(prefix, &values)
+}
+
+/// Write the names a listing saw, verbatim, on the console.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn seed_names(prefix: &[u8], listing: &Listing) -> u32 {
+    /// `write(2)` and `close(2)`.
+    const WRITE: usize = 64;
+    const CLOSE: usize = 57;
+    /// `O_RDWR`: the console is only written to here.
+    const O_RDWR: usize = 2;
+
+    let fd = openat_with(b"/dev/ttyS0\0", O_RDWR);
+    if fd == -2 {
+        return 0;
+    }
+    if fd < 0 {
+        return 1;
+    }
+    let mut line = [0u8; 200];
+    let mut len = 0;
+    for byte in prefix {
+        line[len] = *byte;
+        len += 1;
+    }
+    line[len..len + listing.names_len].copy_from_slice(&listing.names[..listing.names_len]);
+    len += listing.names_len;
+    line[len] = b'\n';
+    len += 1;
+    let written = bk_syscall!(WRITE, fd as usize, line.as_ptr() as usize, len) as isize;
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    if written != len as isize {
+        return 2;
+    }
+    0
 }
 
 #[cfg(all(target_arch = "riscv64", linux_abi_payload))]
@@ -1134,6 +1183,9 @@ fn dir_smoke() -> u32 {
     }
     if !paged.complete() || paged.records != first.records {
         seed_dir_probe(b"dents paged short: ", &paged);
+        seed_dir_probe(b"dents whole: ", &first);
+        seed_names(b"names whole: ", &first);
+        seed_names(b"names paged: ", &paged);
         return 12;
     }
     seed_dents_marker(first.records)
