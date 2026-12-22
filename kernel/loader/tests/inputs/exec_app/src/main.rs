@@ -206,6 +206,10 @@ fn openat_smoke() -> u32 {
     if described_isa != 0 {
         return 0x4953_0000 | described_isa;
     }
+    let listed = dir_smoke();
+    if listed != 0 {
+        return 0x4445_0000 | listed;
+    }
 
     let fb = openat(b"/dev/fb0\0");
     if fb >= 0 {
@@ -932,6 +936,194 @@ fn seed_isa_marker(len: usize) -> u32 {
         return 2;
     }
     0
+}
+
+/// `getdents64(2)` proof: a directory listing arrives as Linux records.
+///
+/// `/proc` is the target because this runner always mounts it and its contents
+/// are known: `.`, `..`, and the files this kernel creates. The assertions are
+/// about the *record layout* rather than the names alone — `d_reclen` eight
+/// aligned and long enough to hold the name, a NUL-terminated tail, `d_type`
+/// naming a regular file, and a `d_off` that strictly moves forward so a caller
+/// could seek back to any entry it saw. A kernel that answered with its own
+/// BSD-shaped `struct dirent` would fail on the missing `d_namlen` arithmetic:
+/// its records are padded to 8 from offset 20, and the name would land one byte
+/// late for every entry.
+///
+/// `0` means pass; the caller folds a failure into `0x4445_0000 | code`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn dir_smoke() -> u32 {
+    /// `getdents64(2)` and `close(2)`.
+    const GETDENTS64: usize = 61;
+    const CLOSE: usize = 57;
+    /// Where `getdents64` records keep their fields.
+    const OFF_RECLEN: usize = 16;
+    const OFF_TYPE: usize = 18;
+    const NAME_OFFSET: usize = 19;
+    /// `DT_REG`.
+    const DT_REG: u8 = 8;
+    /// Batches before the listing is declared runaway.
+    const MAX_BATCHES: usize = 16;
+
+    let fd = openat(b"/proc\0");
+    if fd < 0 {
+        return 1 | (((-fd) as u32 & 0xff) << 8);
+    }
+
+    let mut buffer = [0u8; 256];
+    let mut records = 0u32;
+    let mut batches = 0usize;
+    let mut saw_dot = false;
+    let mut saw_dotdot = false;
+    let mut saw_isa = false;
+    let mut saw_version = false;
+    let mut isa_type = 0xffu8;
+    let mut last_cookie = i64::MIN;
+    let mut total_bytes = 0usize;
+
+    loop {
+        let n = bk_syscall!(
+            GETDENTS64,
+            fd as usize,
+            buffer.as_mut_ptr() as usize,
+            buffer.len()
+        ) as isize;
+        if n < 0 {
+            let _ = bk_syscall!(CLOSE, fd as usize);
+            return 2 | (((-n) as u32 & 0xff) << 8);
+        }
+        if n == 0 {
+            break;
+        }
+        batches += 1;
+        if batches > MAX_BATCHES {
+            let _ = bk_syscall!(CLOSE, fd as usize);
+            return 3;
+        }
+        let n = n as usize;
+        total_bytes += n;
+        let mut pos = 0;
+        while pos + NAME_OFFSET <= n {
+            let reclen =
+                u16::from_le_bytes([buffer[pos + OFF_RECLEN], buffer[pos + OFF_RECLEN + 1]])
+                    as usize;
+            // A record must hold the header, one name byte and its terminator,
+            // and every record starts eight-byte aligned.
+            if reclen < NAME_OFFSET + 2 || reclen % 8 != 0 || pos + reclen > n {
+                let _ = bk_syscall!(CLOSE, fd as usize);
+                return 4;
+            }
+            let cookie = i64_at(&buffer, pos + 8);
+            if cookie <= last_cookie {
+                let _ = bk_syscall!(CLOSE, fd as usize);
+                return 5;
+            }
+            last_cookie = cookie;
+
+            let mut end = pos + NAME_OFFSET;
+            while end < pos + reclen && buffer[end] != 0 {
+                end += 1;
+            }
+            if end == pos + reclen {
+                // No terminator inside the record: the tail is not a C string.
+                let _ = bk_syscall!(CLOSE, fd as usize);
+                return 6;
+            }
+            let name = &buffer[pos + NAME_OFFSET..end];
+            if name.is_empty() {
+                let _ = bk_syscall!(CLOSE, fd as usize);
+                return 7;
+            }
+            if eq_bytes(name, b".") {
+                saw_dot = true;
+            } else if eq_bytes(name, b"..") {
+                saw_dotdot = true;
+            } else if eq_bytes(name, b"isa") {
+                saw_isa = true;
+                isa_type = buffer[pos + OFF_TYPE];
+            } else if eq_bytes(name, b"version") {
+                saw_version = true;
+            }
+            records += 1;
+            pos += reclen;
+        }
+    }
+    let _ = bk_syscall!(CLOSE, fd as usize);
+
+    if records == 0 || !saw_dot || !saw_dotdot || !saw_isa || !saw_version {
+        return 8;
+    }
+    if isa_type != DT_REG {
+        // `/proc/isa` is a regular file; a directory bit here would mean the
+        // type byte was read from the wrong offset.
+        return 9;
+    }
+    if total_bytes == 0 {
+        return 10;
+    }
+    seed_dents_marker(records)
+}
+
+/// Write the number of entries seen to the console as `dents ok <n>`.
+///
+/// The exit code says the layout was right; this says how many records proved
+/// it, which is the number worth having in a CI log. A runner without a serial
+/// console skips the marker rather than failing.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn seed_dents_marker(records: u32) -> u32 {
+    /// `write(2)` and `close(2)`.
+    const WRITE: usize = 64;
+    const CLOSE: usize = 57;
+    /// `O_RDWR`: the console is only written to here.
+    const O_RDWR: usize = 2;
+
+    let fd = openat_with(b"/dev/ttyS0\0", O_RDWR);
+    if fd == -2 {
+        return 0;
+    }
+    if fd < 0 {
+        return 1;
+    }
+    let mut line = [0u8; 32];
+    let mut len = 0;
+    for byte in b"dents ok " {
+        line[len] = *byte;
+        len += 1;
+    }
+    let mut remaining = records as u64;
+    let mut digits = [0u8; 20];
+    let mut count = 0;
+    if remaining == 0 {
+        digits[0] = b'0';
+        count = 1;
+    }
+    while remaining > 0 {
+        digits[count] = b'0' + (remaining % 10) as u8;
+        remaining /= 10;
+        count += 1;
+    }
+    while count > 0 {
+        count -= 1;
+        line[len] = digits[count];
+        len += 1;
+    }
+    line[len] = b'\n';
+    len += 1;
+    let written = bk_syscall!(WRITE, fd as usize, line.as_ptr() as usize, len) as isize;
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    if written != len as isize {
+        return 2;
+    }
+    0
+}
+
+/// Byte-for-byte equality, written out for the same reason as [`has_prefix`].
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn eq_bytes(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    has_prefix(left, right)
 }
 
 /// Whether `haystack` contains `needle`, written out for the same reason as

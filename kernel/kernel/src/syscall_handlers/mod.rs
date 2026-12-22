@@ -1698,6 +1698,7 @@ syscall_table! {
     (ClockNanosleep, sys_clock_nanosleep),
     (Nanosleep, sys_nanosleep),
     (Gettimeofday, sys_gettimeofday),
+    (Getdents64, sys_getdents64),
 }
 
 #[cfg(not(enable_syscall))]
