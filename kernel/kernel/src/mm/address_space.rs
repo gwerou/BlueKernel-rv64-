@@ -14,6 +14,10 @@
 
 extern crate alloc;
 
+#[cfg(all(paging, target_arch = "riscv64"))]
+mod brk;
+#[cfg(all(paging, target_arch = "riscv64"))]
+use brk::Brk;
 #[cfg(paging)]
 mod user_stack;
 #[cfg(paging)]
@@ -245,6 +249,11 @@ type ActiveFrameAllocator = BuddyPagingAlloc;
 pub struct AddressSpace {
     state: SpinLock<State>,
     mmap_min: usize,
+    /// Where this space's `brk` heap starts and how far it currently reaches.
+    /// Kept beside the tree it describes so `fork` copies it with the mappings;
+    /// see the `brk` submodule for why it is sticky.
+    #[cfg(all(paging, target_arch = "riscv64"))]
+    brk: SpinLock<Brk>,
 }
 
 impl AddressSpace {
@@ -274,6 +283,8 @@ impl AddressSpace {
         Ok(Self {
             state: SpinLock::new(AddressSpaceState::new(allocator)?),
             mmap_min: MMAP_MIN_DEFAULT,
+            #[cfg(all(paging, target_arch = "riscv64"))]
+            brk: SpinLock::new(Brk::UNSET),
         })
     }
 
@@ -1038,6 +1049,15 @@ impl AddressSpace {
 
     #[cfg(paging)]
     pub fn duplicate_from(&self, parent: &AddressSpace) -> Result<(), error::Error> {
+        // The child inherits the parent's break verbatim: a forked program can
+        // keep calling `brk` at the address it had, and neither side may
+        // re-derive the base from a tree that now contains the heap.
+        // Copied before the tree lock is taken so the lock order stays
+        // `brk` -> `state` everywhere.
+        #[cfg(all(paging, target_arch = "riscv64"))]
+        {
+            *self.brk.irqsave_lock() = *parent.brk.irqsave_lock();
+        }
         let parent_state = parent.state.irqsave_lock();
         let parent_mapper = &parent_state.mapper;
         let parent_stack = parent_state.user_stack;
