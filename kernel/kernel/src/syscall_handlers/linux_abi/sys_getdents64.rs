@@ -81,11 +81,13 @@ pub fn do_getdents64(fd: i32, buf: usize, count: usize) -> isize {
     // record rendered fits the destination.
     let want = count.min(DIR_MAX);
     let mut stage = Stage([0u8; DIR_MAX]);
-    let (bytes, start) =
-        match super::super::vfs_syscalls::getdents_batch(fd, stage.0.as_mut_ptr(), want) {
-            Ok(pair) => pair,
-            Err(errno) => return errno as isize,
-        };
+    let mut start = 0usize;
+    let bytes =
+        super::super::vfs_syscalls::getdents_batch(fd, stage.0.as_mut_ptr(), want, &mut start);
+    if bytes < 0 {
+        return bytes as isize;
+    }
+    let bytes = bytes as usize;
     if bytes == 0 {
         return 0;
     }
