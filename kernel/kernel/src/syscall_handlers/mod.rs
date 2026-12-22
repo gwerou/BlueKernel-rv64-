@@ -1685,6 +1685,12 @@ syscall_table! {
     (Read, sys_read),
     (Write, sys_write),
     (Ioctl, sys_ioctl),
+    (Getpid, sys_getpid),
+    (Gettid, sys_gettid),
+    (SetTidAddress, sys_set_tid_address),
+    (SetRobustList, sys_set_robust_list),
+    (Uname, sys_uname),
+    (Writev, sys_writev),
 }
 
 #[cfg(not(enable_syscall))]

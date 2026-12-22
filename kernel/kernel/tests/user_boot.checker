@@ -8,6 +8,7 @@
 // SEND-AFTER: init_user_app: spawned user process :: hi\r
 // SEND-AFTER: ^RAW :: k
 // COUNT: \[exit\] thread .* code 0x4f4b0000 == 1
+// COUNT: writev ok == 1
 //
 // Wait for the retirement line before checking the spawn count: ASSERT-SUCC
 // stops reading immediately, so asserting on the earlier spawn line would race

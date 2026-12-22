@@ -15,8 +15,16 @@
 pub(super) mod sys_brk;
 pub(super) mod sys_close;
 pub(super) mod sys_exit;
+pub(super) mod sys_identity;
 pub(super) mod sys_ioctl;
 pub(super) mod sys_munmap;
 pub(super) mod sys_openat;
 pub(super) mod sys_read;
+pub(super) mod sys_uname;
 pub(super) mod sys_write;
+pub(super) mod sys_writev;
+
+// Four identity calls share one module because they answer from one piece of
+// state; the table wants one entry point per number, so the inner modules are
+// what it names.
+pub(super) use sys_identity::{sys_getpid, sys_gettid, sys_set_robust_list, sys_set_tid_address};
