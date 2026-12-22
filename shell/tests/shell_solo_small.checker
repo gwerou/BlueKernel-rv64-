@@ -1,0 +1,39 @@
+// TOTAL-TIMEOUT: 180
+// NEWLINE-TIMEOUT: 90
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
+// ASSERT-FAIL: user .* — killing process
+// ASSERT-FAIL: execve: loader pipeline failed
+// ASSERT-FAIL: ^processor\t+: 2
+// COUNT: \[board\] dtb: 2 hart\(s\) == 1
+// COUNT: \[board\] dram: 0x80000000\.\.0x90000000 \(256 MiB\) == 1
+// COUNT: Hello, shell! == 1
+// COUNT: ^processor\t+: 0 == 1
+// COUNT: ^processor\t+: 1 == 1
+// SEND-AFTER: Hello, shell! :: cat /proc/cpuinfo\r
+// SEND-AFTER: ^processor\t+: 1 :: echo small-ok\r
+// COUNT: ^small-ok == 1
+//
+// The single-file image on a machine that is not the default one: `-smp 2
+// -m 256M` instead of the four-hart 512 MiB test machine. Every generality
+// claim the kernel makes is about reading the device tree rather than assuming,
+// and only a runner that disagrees with the default can catch the assumption
+// creeping back in.
+//
+// The assertions are the places an assumption would show up:
+//
+// * the hart count must come from the tree ("2 hart(s)"), so a compile-time
+//   four would print four here;
+// * the DRAM window must come from the tree (0x80000000..0x90000000), so a
+//   hard-coded 512 MiB heap would either print the wrong window or run off the
+//   end of RAM;
+// * `/proc/cpuinfo` must list exactly two processors — and `processor: 2`
+//   appearing at all is a failure, hence the ASSERT-FAIL line, which is the
+//   user-space side of the same fact;
+// * the shell still has to reach the prompt on the smaller machine, because a
+//   boot that only works with 512 MiB is not portable.
+//
+// `cat` is the shell's own builtin, so this needs no external program. The
+// patterns are unanchored at the end on purpose: the checker matches against
+// the raw serial line, which still carries its CR.

@@ -267,6 +267,38 @@ if (filter_include(board_features, [ "user_shell" ]) != [] &&
     checker = "tests/fb_paint.checker"
   }
 
+  # The same single-file image on a machine that is not the default one: two
+  # harts, 256 MiB. Everything the kernel claims about generality is about
+  # reading the device tree instead of assuming, and the only way to keep that
+  # true is to boot a *different* machine in CI — a four-hart default would let
+  # a hard-coded 4 or a fixed 512 MiB heap survive forever.
+  #
+  # `qemu_extra_args` is deliberately not reused: it carries the default
+  # `-smp 4 -m 512M`, which is exactly what this runner has to disagree with.
+  gen_qemu_runner("shell_solo_small_runner") {
+    img = "//kernel/kernel:kernel_image_initramfs"
+    qemu = "$qemu_exe"
+    machine = "$qemu_machine"
+    qemu_args = [
+      "-bios",
+      "none",
+      "-smp",
+      "2",
+      "-m",
+      "256M",
+      "-device",
+      "virtio-keyboard-device",
+      "-device",
+      "virtio-mouse-device",
+    ]
+    net_args = qemu_net_args
+  }
+
+  run_qemu_check("run_shell_solo_small_check") {
+    runner = ":shell_solo_small_runner"
+    checker = "tests/shell_solo_small.checker"
+  }
+
   # The same image again, driving `/bin/rng-demo`: a forked ELF that reads the
   # kernel's entropy directly. The user-mode getrandom path is only real if
   # something outside the shell can call it. The entropy transport is attached
