@@ -1155,16 +1155,53 @@ fn test_mprotect() {
         fail(b"mprotect tail rw");
     }
     unsafe { (base as *mut u64).add(untouched).write_volatile(7) };
-    // Errors: unaligned address/length and PROT_NONE are EINVAL; a range no
-    // VMA covers is ENOMEM.
+    // PROT_NONE retracts the leaves without losing the frames: it is
+    // accepted, idempotent, and a later PROT_READ|PROT_WRITE restores the same
+    // contents.
+    if mprotect_syscall(base + PAGE, 2 * PAGE, 0) != 0 {
+        fail(b"mprotect prot none");
+    }
+    if mprotect_syscall(base + PAGE, 2 * PAGE, 0) != 0 {
+        fail(b"mprotect prot none again");
+    }
+    if mprotect_syscall(base + PAGE, 2 * PAGE, PROT_RW) != 0 {
+        fail(b"mprotect prot none restore");
+    }
+    for i in PAGE / 8..3 * PAGE / 8 {
+        let expected = if i == PAGE / 8 + 1 {
+            0xdead_beef
+        } else {
+            pattern(i)
+        };
+        if unsafe { (base as *const u64).add(i).read_volatile() } != expected {
+            fail(b"mprotect prot none contents");
+        }
+    }
+    // An anonymous reservation made with PROT_NONE has no access until an
+    // mprotect grants one; the granted pages fault in zeroed.
+    let reserved = mmap_syscall(0, PAGE, 0, 0x22, -1, 0);
+    if reserved <= 0 || (reserved as usize) & (PAGE - 1) != 0 {
+        fail(b"mmap prot none");
+    }
+    let reserved = reserved as usize;
+    if mprotect_syscall(reserved, PAGE, PROT_RW) != 0 {
+        fail(b"mmap prot none mprotect");
+    }
+    let word = reserved as *mut u64;
+    unsafe { word.write_volatile(0x1234) };
+    if unsafe { word.read_volatile() } != 0x1234 {
+        fail(b"mmap prot none contents");
+    }
+    if munmap_syscall(reserved, PAGE) != 0 {
+        fail(b"mmap prot none munmap");
+    }
+    // Errors: unaligned address/length are EINVAL; a range no VMA covers is
+    // ENOMEM.
     if mprotect_syscall(base + 1, PAGE, PROT_READ) != -22 {
         fail(b"mprotect unaligned addr einval");
     }
     if mprotect_syscall(base, PAGE + 1, PROT_READ) != -22 {
         fail(b"mprotect unaligned len einval");
-    }
-    if mprotect_syscall(base, len, 0) != -22 {
-        fail(b"mprotect prot none einval");
     }
     // `mmap` hands out the lowest hole starting at one page, so the page
     // right past this mapping is free address space no VMA covers.

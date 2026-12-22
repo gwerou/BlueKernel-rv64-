@@ -842,6 +842,80 @@ fn root_leaf<P: PageFormat>(root_addr: usize, va: usize) -> Option<RootLeaf> {
     None
 }
 
+/// Last-level leaf slot for `va`, tolerating a *retracted* leaf: an entry
+/// whose valid bit is clear but which still holds a bare page-aligned PFN
+/// (the representation `PROT_NONE` leaves behind). Intermediate table entries
+/// must still be valid; a missing table path yields `None`.
+fn last_level_slot<P: PageFormat>(root_addr: usize, va: usize) -> Option<*mut usize> {
+    if !P::valid_va(va) {
+        return None;
+    }
+    let mut table = root_addr;
+    for level in 0..P::LEVELS {
+        let index = P::get_index(va, level);
+        if index >= P::PAGE_SIZE / size_of::<usize>() {
+            return None;
+        }
+        let ptr = kernel_phys_to_virt(PhysicalAddress::new(table)).into_raw() as *mut usize;
+        // SAFETY: `table` belongs to a live address space and `index` is in
+        // bounds for one table frame.
+        let slot = unsafe { ptr.add(index) };
+        if level == P::LEVELS - 1 {
+            return Some(slot);
+        }
+        // SAFETY: the table stays live while the address-space lock is held.
+        let entry = unsafe { slot.read() };
+        if !P::is_valid(entry) || P::is_leaf(entry) {
+            return None;
+        }
+        table = P::table_address(entry)?;
+    }
+    None
+}
+
+/// Rewrite one 4 KiB leaf, accepting both a present leaf and a retracted
+/// bare-PFN entry (so `PROT_NONE` can be entered and left without losing the
+/// frame). `flags` without READ/WRITE/EXECUTE retracts the leaf to its bare
+/// PFN. Returns `None` when the slot is empty (the page has never been
+/// faulted in), `Some(true)` on success and `Some(false)` when the entry
+/// cannot be interpreted or the descriptor could not be encoded.
+pub(crate) fn rewrite_leaf_root<P: PageFormat>(
+    root_addr: usize,
+    va: usize,
+    flags: MemFlags,
+) -> Option<bool> {
+    let slot = last_level_slot::<P>(root_addr, va)?;
+    // SAFETY: the caller holds the address-space lock; the table path is live.
+    let entry = unsafe { slot.read() };
+    if entry == 0 {
+        return None;
+    }
+    let pfn = if let Some(addr) = P::table_address(entry) {
+        addr & !(P::PAGE_SIZE - 1)
+    } else if entry & (P::PAGE_SIZE - 1) == 0 {
+        entry
+    } else {
+        return Some(false);
+    };
+    let desc = if flags.intersects(MemFlags::READ | MemFlags::WRITE | MemFlags::EXECUTE) {
+        let attrs = MemAttribute {
+            flags,
+            memory_type: MemType::Normal(CachePolicy::WriteBack),
+        };
+        P::get_translate(pfn, attrs, false)
+    } else {
+        // Retracted leaf: keep only the PFN so a later mprotect can restore
+        // the mapping in place; the hardware treats the slot as absent.
+        pfn
+    };
+    if desc == 0 {
+        return Some(false);
+    }
+    // SAFETY: the slot names the live last-level leaf of this address space.
+    unsafe { slot.write(desc) };
+    Some(true)
+}
+
 /// Whether `va` resolves to a replaceable 4 KiB leaf (not a block/megapage).
 pub(crate) fn has_last_level_leaf<P: PageFormat>(root_addr: usize, va: usize) -> bool {
     root_leaf::<P>(root_addr, va).is_some_and(|leaf| leaf.is_last_level::<P>())

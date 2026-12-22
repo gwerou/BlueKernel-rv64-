@@ -70,7 +70,9 @@ pub fn do_mmap(
     }
 
     // --- Translate `prot` into kernel `MemFlags`. ---
-    if prot == PROT_NONE {
+    // PROT_NONE is a valid reservation: no access is granted and no page is
+    // faulted in until an mprotect grants one.
+    if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
         return error::code::EINVAL.to_errno() as isize;
     }
     let mut kflags = MemFlags::ANONYMOUS;
@@ -274,10 +276,11 @@ fn map_framebuffer(
 /// Returns `0` on success or a negative errno. `addr` and `length` must be
 /// page-aligned multiples, the whole range must be covered by anonymous VMAs
 /// and must not touch the user stack or a device mapping. Unknown `prot` bits
-/// and `PROT_NONE` are rejected with `EINVAL`: Sv39 has no valid leaf without
-/// `R`/`W`/`X`, so a present page cannot be made inaccessible in place, and
-/// dropping its leaf would lose the backing frame. `PROT_WRITE`/`PROT_EXEC`
-/// imply `PROT_READ`, matching the hardware's WARL behaviour.
+/// are rejected with `EINVAL`. `PROT_NONE` retracts the leaves to bare PFNs so
+/// the frames and their contents survive for a later `mprotect` that restores
+/// access; a fault on the range is delivered as `SIGSEGV`.
+/// `PROT_WRITE`/`PROT_EXEC` imply `PROT_READ`, matching the hardware's WARL
+/// behaviour.
 #[cfg(not(all(paging, target_arch = "riscv64")))]
 pub fn do_mprotect(_addr: usize, _length: usize, _prot: libc::c_int) -> libc::c_int {
     crate::error::code::ENOSYS.to_errno()
@@ -303,10 +306,6 @@ pub fn do_mprotect(addr: usize, length: usize, prot: libc::c_int) -> libc::c_int
     }
     if prot & PROT_EXEC != 0 {
         kflags |= MemFlags::EXECUTE;
-    }
-    if kflags.is_empty() {
-        // PROT_NONE (or nothing at all): unsupported, see the doc comment.
-        return error::code::EINVAL.to_errno();
     }
     // Sv39 reserves W=1/R=0 and X=1/R=0; writable or executable mappings are
     // always readable too, as on Linux/RISC-V hardware.
