@@ -126,6 +126,71 @@ fn resolve_path(base: Arc<Dcache>, path: &str, depth: usize) -> Option<Arc<Dcach
     Some(current)
 }
 
+/// Resolve a path for `open(..., O_CREAT)` down to the directory that should
+/// receive the new entry and its final name, following symbolic links in
+/// every component — including a dangling *final* link, whose target is where
+/// the new file belongs (POSIX). Returns `EEXIST`-free results only for a
+/// missing final component (or a non-link final entry, which the caller's
+/// create then rejects as `EEXIST`).
+fn resolve_creation_parent(path: &str) -> Result<(Arc<Dcache>, String), Error> {
+    let (mut dir, mut rel) = match FilePath::new(path) {
+        FilePath::Absolute(p) => (
+            get_root_dir().clone(),
+            p.trim_start_matches('/').to_string(),
+        ),
+        FilePath::Relative(p) => (get_working_dir(), p.to_string()),
+    };
+    let mut depth = 0usize;
+    loop {
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(code::ELOOP);
+        }
+        let (comp, rest) = match rel.split_once('/') {
+            Some((comp, rest)) => (comp, rest.trim_start_matches('/')),
+            None => (rel.as_str(), ""),
+        };
+        if comp.is_empty() {
+            if rest.is_empty() {
+                return Err(code::ENOENT);
+            }
+            rel = rest.to_string();
+            continue;
+        }
+        if rest.is_empty() {
+            match dir.lookup(comp) {
+                Ok(entry) if entry.type_() == InodeFileType::SymLink => {
+                    let target = read_link_target(&entry).ok_or(code::ENOENT)?;
+                    if target.starts_with('/') {
+                        dir = get_root_dir().clone();
+                    }
+                    rel = target.trim_start_matches('/').to_string();
+                    depth += 1;
+                    continue;
+                }
+                // Missing (the usual creation case) or a non-link that raced
+                // into existence; the caller's `new_child` reports EEXIST for
+                // the latter.
+                _ => return Ok((dir, comp.to_string())),
+            }
+        }
+        let next = dir.lookup(comp).map_err(|_| code::ENOENT)?;
+        if next.type_() == InodeFileType::SymLink {
+            let target = read_link_target(&next).ok_or(code::ENOENT)?;
+            if target.starts_with('/') {
+                dir = get_root_dir().clone();
+            }
+            rel = format!("{}/{}", target.trim_start_matches('/'), rest);
+            depth += 1;
+            continue;
+        }
+        if next.type_() != InodeFileType::Directory {
+            return Err(code::ENOTDIR);
+        }
+        dir = next;
+        rel = rest.to_string();
+    }
+}
+
 pub fn find_parent_and_name(path: &str) -> Option<(Arc<Dcache>, &str)> {
     match FilePath::new(path) {
         FilePath::Relative(path) => {
@@ -173,14 +238,17 @@ pub fn open_path(path: &str, flags: i32, mode: mode_t) -> Result<File, Error> {
                 if open_flags.contains(OpenFlags::O_DIRECTORY) || path.ends_with('/') {
                     return Err(code::ENOTDIR);
                 }
-                let Some((parent, name)) = find_parent_and_name(path) else {
-                    return Err(code::ENOENT);
-                };
+                // Follow symlinks through to the creation site: a dangling
+                // final link whose target does not exist yet must create the
+                // *target*, not fail on the link's own name.
+                let (parent, name) = resolve_creation_parent(path)?;
                 if !parent.mode().is_writable() {
                     return Err(code::EACCES);
                 }
 
-                parent.new_child(name, InodeFileType::Regular, InodeMode::from(mode), || None)?
+                parent.new_child(&name, InodeFileType::Regular, InodeMode::from(mode), || {
+                    None
+                })?
             } else {
                 return Err(code::ENOENT);
             }
