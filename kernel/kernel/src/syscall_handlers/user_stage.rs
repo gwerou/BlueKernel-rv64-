@@ -103,6 +103,10 @@ pub(super) fn dispatch(ctx: &Context) -> Option<usize> {
             let root = current_root()?;
             do_pwrite(root, a[0] as c_int, a[1], a[2] as size_t, a[3] as i64)
         }
+        n if n == NR::Pipe2 as usize => {
+            let root = current_root()?;
+            do_pipe2(root, a[0], a[1] as c_int)
+        }
         n if n == NR::Open as usize => {
             let root = current_root()?;
             do_open(root, a[0], a[1] as c_int, a[2] as mode_t)
@@ -829,6 +833,29 @@ fn do_pwrite(root: usize, fd: c_int, buf: usize, size: usize, offset: i64) -> c_
         return neg(e);
     }
     vfs_syscalls::pwrite(fd, stage.as_ptr(), count, offset) as c_long
+}
+
+/// `pipe2`: let the VFS install both descriptors, then copy the pair out to
+/// the user `fds` array. If the copy-out fails the pair is closed again so a
+/// bad user pointer cannot leak descriptors.
+fn do_pipe2(root: usize, fds: usize, flags: c_int) -> c_long {
+    if fds == 0 {
+        return -(libc::EFAULT as c_long);
+    }
+    let mut pair = [-1 as c_int; 2];
+    let ret = vfs_syscalls::pipe2(pair.as_mut_ptr(), flags) as c_long;
+    if ret != 0 {
+        return ret;
+    }
+    let bytes =
+        unsafe { core::slice::from_raw_parts(pair.as_ptr().cast::<u8>(), size_of::<[c_int; 2]>()) };
+    if let Err(e) = user_access::copy_to_user(root, fds, bytes) {
+        for fd in pair {
+            let _ = vfs_syscalls::close(fd);
+        }
+        return neg(e);
+    }
+    0
 }
 
 fn do_getdents(root: usize, fd: c_int, buf: usize, size: usize) -> c_long {
