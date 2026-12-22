@@ -270,6 +270,15 @@ impl File {
         *self.offset.lock()
     }
 
+    /// Move the shared file position.
+    ///
+    /// A directory listing needs this: a batch that does not fit the caller's
+    /// buffer has already advanced the position past the entries it rendered,
+    /// and the only way not to lose them is to put it back.
+    pub fn set_offset(&self, offset: usize) {
+        *self.offset.lock() = offset;
+    }
+
     pub fn getdents(&self, reader: &mut DirBufferReader) -> Result<usize, Error> {
         let mut offset = self.offset.lock();
         let cnt = self.dcache.inode().getdents_at(*offset, reader)?;
