@@ -337,7 +337,12 @@ impl Syscall for Sys {
         Err(Errno(libc::ENOSYS))
     }
     fn readlink(path: CStr, buf: &mut [u8]) -> Result<usize> {
-        to_result(bk_syscall!(Readlink, path.as_ptr(), buf.as_mut_ptr(), buf.len()) as usize)
+        to_result(bk_syscall!(
+            Readlink,
+            path.as_ptr(),
+            buf.as_mut_ptr() as *mut c_void,
+            buf.len()
+        ) as usize)
     }
     fn lseek(fildes: c_int, offset: off_t, whence: c_int) -> off_t {
         // blueos is not valid for this syscall now
