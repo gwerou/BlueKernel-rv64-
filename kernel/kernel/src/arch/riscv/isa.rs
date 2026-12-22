@@ -596,7 +596,11 @@ pub fn summary() -> alloc::string::String {
     let names = multi.names();
     out.push_str(&alloc::format!(
         "multi: {}\n",
-        if names.is_empty() { "none" } else { names.as_str() }
+        if names.is_empty() {
+            "none"
+        } else {
+            names.as_str()
+        }
     ));
     for profile in [Profile::Rva20, Profile::Rva22, Profile::Rva23] {
         let missing = profile.missing_for(isa, multi);
