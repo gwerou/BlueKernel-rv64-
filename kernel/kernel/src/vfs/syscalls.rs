@@ -751,28 +751,43 @@ pub fn rmdir(path: *const c_char) -> c_int {
 }
 
 pub fn getdents(fd: i32, buf: *mut u8, buf_len: usize) -> c_int {
+    match getdents_batch(fd, buf, buf_len) {
+        Ok((bytes, _start)) => bytes as c_int,
+        Err(errno) => errno as c_int,
+    }
+}
+
+/// Read directory entries and also report the offset the batch started at.
+///
+/// An ABI that renders the kernel's own `struct dirent` needs only the byte
+/// count; one that renders a different layout has to translate the entries and
+/// still hand the caller a usable cookie, which means it needs to know where in
+/// the directory this batch began. Returning both from one lookup keeps the
+/// two callers on one code path.
+pub fn getdents_batch(fd: i32, buf: *mut u8, buf_len: usize) -> Result<(usize, usize), isize> {
     let file_ops = {
         current_fd!(fd_manager, err: -libc::EBADF);
         match fd_manager.get_file_ops(fd) {
             Some(ops) => ops,
-            None => return -libc::EBADF,
+            None => return Err(-libc::EBADF as isize),
         }
     };
 
     let file = match file_ops.downcast_ref::<File>() {
         Some(file) => file,
-        None => return -libc::EBADF,
+        None => return Err(-libc::EBADF as isize),
     };
     if file.type_() != InodeFileType::Directory {
-        return -libc::ENOTDIR;
+        return Err(-libc::ENOTDIR as isize);
     }
 
+    let start = file.offset();
     let buf = unsafe { slice::from_raw_parts_mut(buf, buf_len) };
     let mut reader = DirBufferReader::new(buf);
 
     match file.getdents(&mut reader) {
-        Ok(_) => reader.recv_len() as c_int,
-        Err(e) => e.to_errno(),
+        Ok(bytes) => Ok((bytes, start)),
+        Err(e) => Err(e.to_errno() as isize),
     }
 }
 

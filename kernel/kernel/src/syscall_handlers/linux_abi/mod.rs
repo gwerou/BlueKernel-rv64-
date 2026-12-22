@@ -15,6 +15,7 @@
 pub(super) mod sys_brk;
 pub(super) mod sys_close;
 pub(super) mod sys_exit;
+pub(super) mod sys_getdents64;
 pub(super) mod sys_identity;
 pub(super) mod sys_ioctl;
 pub(super) mod sys_munmap;
