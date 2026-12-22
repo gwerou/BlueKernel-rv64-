@@ -228,12 +228,13 @@ impl FileOps for PipeEnd {
     }
 
     fn stat(&self) -> FileAttr {
-        let mut attr = FileAttr::default();
-        attr.mode = (crate::vfs::inode_mode::InodeFileType::Fifo as u32) | 0o600;
-        attr.nlinks = 1;
-        attr.blk_size = 4096;
-        attr.size = self.inner.state.lock().buffer.len();
-        attr
+        FileAttr {
+            mode: (crate::vfs::inode_mode::InodeFileType::Fifo as u32) | 0o600,
+            nlinks: 1,
+            blk_size: 4096,
+            size: self.inner.state.lock().buffer.len(),
+            ..Default::default()
+        }
     }
 
     fn flags(&self) -> OpenFlags {
