@@ -155,6 +155,14 @@ pub(super) fn dispatch(ctx: &Context) -> Option<usize> {
             let root = current_root()?;
             do_pair(root, a[0], a[1], vfs_syscalls::rename)
         }
+        n if n == NR::Symlink as usize => {
+            let root = current_root()?;
+            do_pair(root, a[0], a[1], vfs_syscalls::symlink)
+        }
+        n if n == NR::Readlink as usize => {
+            let root = current_root()?;
+            do_readlink(root, a[0], a[1], a[2] as size_t)
+        }
         n if n == NR::Mount as usize => {
             let root = current_root()?;
             do_mount(root, a[0], a[1], a[2], a[3] as c_ulong)
@@ -856,6 +864,30 @@ fn do_pipe2(root: usize, fds: usize, flags: c_int) -> c_long {
         return neg(e);
     }
     0
+}
+
+/// `readlink`: stage the path in, read into a kernel buffer, copy the target
+/// bytes back out to the user buffer (truncated to `min(size, STAGE)`).
+fn do_readlink(root: usize, path: usize, buf: usize, size: size_t) -> c_long {
+    if size == 0 {
+        return -(libc::EINVAL as c_long);
+    }
+    let mut path_buf = [0u8; PATH_MAX];
+    let path = match stage_path(root, path, &mut path_buf) {
+        Ok(p) => p,
+        Err(e) => return neg(e),
+    };
+    let count = size.min(STAGE);
+    let mut stage = [0u8; STAGE];
+    let ret = vfs_syscalls::readlink(path, stage.as_mut_ptr(), count) as c_long;
+    if ret <= 0 {
+        return ret;
+    }
+    let got = (ret as usize).min(count);
+    if let Err(e) = user_access::copy_to_user(root, buf, &stage[..got]) {
+        return neg(e);
+    }
+    got as c_long
 }
 
 fn do_getdents(root: usize, fd: c_int, buf: usize, size: usize) -> c_long {

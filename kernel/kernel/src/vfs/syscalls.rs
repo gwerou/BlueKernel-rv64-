@@ -588,6 +588,58 @@ pub fn link(old_path: *const c_char, new_path: *const c_char) -> c_int {
     }
 }
 
+pub fn symlink(target: *const c_char, linkpath: *const c_char) -> c_int {
+    if target.is_null() || linkpath.is_null() {
+        return -libc::EINVAL;
+    }
+    let target = match unsafe { CStr::from_ptr(target).to_str() } {
+        Ok(s) => s,
+        Err(_) => return -libc::EINVAL,
+    };
+    let linkpath = match unsafe { CStr::from_ptr(linkpath).to_str() } {
+        Ok(s) => s,
+        Err(_) => return -libc::EINVAL,
+    };
+    if target.is_empty() {
+        return -libc::ENOENT;
+    }
+    if linkpath.ends_with('/') {
+        return -libc::ENOTDIR;
+    }
+    let Some((dir, name)) = path::find_parent_and_name(linkpath) else {
+        return -libc::ENOENT;
+    };
+    match dir.create_symlink(name, target) {
+        Ok(_) => 0,
+        Err(e) => e.to_errno(),
+    }
+}
+
+pub fn readlink(path: *const c_char, buf: *mut u8, bufsiz: usize) -> isize {
+    if path.is_null() || buf.is_null() || bufsiz == 0 {
+        return -libc::EINVAL as isize;
+    }
+    let path = match unsafe { CStr::from_ptr(path).to_str() } {
+        Ok(s) => s,
+        Err(_) => return -libc::EINVAL as isize,
+    };
+    let Some((dir, name)) = path::find_parent_and_name(path) else {
+        return -libc::ENOENT as isize;
+    };
+    let entry = match dir.lookup(name) {
+        Ok(entry) => entry,
+        Err(e) => return e.to_errno() as isize,
+    };
+    if entry.type_() != InodeFileType::SymLink {
+        return -libc::EINVAL as isize;
+    }
+    let slice = unsafe { slice::from_raw_parts_mut(buf, bufsiz) };
+    match entry.inode().readlink(slice) {
+        Ok(n) => n as isize,
+        Err(e) => e.to_errno() as isize,
+    }
+}
+
 pub fn rename(old_path: *const c_char, new_path: *const c_char) -> c_int {
     if old_path.is_null() || new_path.is_null() {
         return -libc::EINVAL;

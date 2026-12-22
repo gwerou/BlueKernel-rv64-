@@ -133,6 +133,11 @@ pub mod syscalls {
         // Create an anonymous pipe (`pipe2(2)`): fills `fds` with the read
         // and write descriptors.
         Pipe2,
+        // Create a symbolic link (`symlink(2)`): `target` becomes the content
+        // of the entry at `linkpath`.
+        Symlink,
+        // Read a symbolic link's target (`readlink(2)`) without following it.
+        Readlink,
         LastNR,
     }
 }
