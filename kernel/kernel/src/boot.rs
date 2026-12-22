@@ -247,6 +247,19 @@ fn report_isa() {
     }
 }
 
+/// Say whether the boot came through UEFI, and what memory it left behind.
+///
+/// Firmware that supports `EFI_BOOT_SERVICES` publishes the memory map it was
+/// using into `/chosen` before handing over; firmware that does not (QEMU
+/// `-kernel`, U-Boot's default path) leaves those properties absent. Printing
+/// which of the two happened — instead of assuming — is what makes the UEFI
+/// path debuggable once an EFI stub exists to reach it.
+#[cfg(target_arch = "riscv64")]
+fn report_uefi() {
+    let text = crate::arch::riscv::uefi::record_dtb_uefi();
+    crate::kearly_println!("[board] boot: {text}");
+}
+
 extern "C" fn init() {
     // The tree is the description source on RISC-V, and the board's device
     // setup below reads that description, so it has to be parsed first.
@@ -273,6 +286,8 @@ extern "C" fn init() {
     report_boot_dtb();
     #[cfg(target_arch = "riscv64")]
     report_isa();
+    #[cfg(target_arch = "riscv64")]
+    report_uefi();
 
     #[cfg(virtio)]
     {

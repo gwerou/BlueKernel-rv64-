@@ -146,9 +146,17 @@ jobs:
           - board: riscv64
             build_type: debug
             syscall_mode: linux_abi
+          # This profile boots the same image on a hart that meets RVA23
+          # instead of QEMU's RVA20 default. The kernel's profile verdict, its
+          # baseline assumptions and every user-space check then run on hardware
+          # with `V` and the `Zb*`/`Zv*` sets present, which is the only way "we
+          # support RVA23" becomes a measured statement rather than a claim.
+          # The other four profiles keep the default hart, so the baseline
+          # remains covered.
           - board: riscv64
             build_type: release
             syscall_mode: linux_abi
+            qemu_cpu: "rv64,v=true,zba=true,zbb=true,zbs=true,zicond=true,zfh=true,zvbb=true,zvbc=true,zvkb=true,zvknhb=true"
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -167,11 +175,13 @@ jobs:
           BOARD: ${{ matrix.board }}
           BUILD_TYPE: ${{ matrix.build_type }}
           SYSCALL_MODE: ${{ matrix.syscall_mode }}
+          QEMU_CPU: ${{ matrix.qemu_cpu }}
         run: |
           python3 tools/ci/run_profile.py \
             --board "$BOARD" \
             --build-type "$BUILD_TYPE" \
-            --syscall-mode "$SYSCALL_MODE"
+            --syscall-mode "$SYSCALL_MODE" \
+            --qemu-cpu "${QEMU_CPU:-}"
       - name: Upload kernel image
         # The release images are what people flash, so keep the one each
         # profile built even when a QEMU check failed.
