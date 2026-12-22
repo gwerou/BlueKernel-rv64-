@@ -198,6 +198,21 @@ static ALT_SP: AtomicUsize = AtomicUsize::new(0);
 static ALT_ONSTACK: AtomicUsize = AtomicUsize::new(0);
 static ALT_SET_RET: AtomicUsize = AtomicUsize::new(0);
 
+/// Spin (through syscalls, so every iteration gives the kernel a return-to-user
+/// path) until `counter` reaches `want`. Delivery is asynchronous: the handler
+/// runs on the first trap return after the notification is queued, which may be
+/// the `wait4` that reaped the child or the next unrelated syscall, so a test
+/// that reads the counter straight after the syscall is racing the injection.
+fn wait_for_hits(counter: &AtomicUsize, want: usize) -> bool {
+    for _ in 0..500 {
+        if counter.load(Ordering::SeqCst) >= want {
+            return true;
+        }
+        sleep_ms(1);
+    }
+    counter.load(Ordering::SeqCst) >= want
+}
+
 extern "C" fn chld_handler(sig: i32) {
     CHLD_SIGNO.store(sig as usize, Ordering::SeqCst);
     CHLD_HITS.fetch_add(1, Ordering::SeqCst);
@@ -1346,15 +1361,25 @@ fn test_sigchld() {
     while waited == -EINTR {
         waited = wait4_syscall(child, &mut status, 0);
     }
-    if waited != child || status != 6 << 8 {
-        fail_code(b"sigchld reap with handler", waited);
+    if waited != child {
+        fail_code(b"sigchld reap pid", waited);
     }
-    if CHLD_HITS.load(Ordering::SeqCst) != 1
-        || CHLD_SIGNO.load(Ordering::SeqCst) != SIGCHLD as usize
-    {
+    if status != 6 << 8 {
+        fail_code(b"sigchld reap status", status as isize);
+    }
+    if !wait_for_hits(&CHLD_HITS, 1) {
+        fail(b"sigchld not delivered");
+    }
+    if CHLD_HITS.load(Ordering::SeqCst) != 1 {
         fail_code(
-            b"sigchld delivered once",
+            b"sigchld duplicate delivery",
             CHLD_HITS.load(Ordering::SeqCst) as isize,
+        );
+    }
+    if CHLD_SIGNO.load(Ordering::SeqCst) != SIGCHLD as usize {
+        fail_code(
+            b"sigchld wrong signo",
+            CHLD_SIGNO.load(Ordering::SeqCst) as isize,
         );
     }
 
@@ -1370,11 +1395,17 @@ fn test_sigchld() {
         exit(8);
     }
     let r = sigsuspend(0);
-    if r != -EINTR || CHLD_HITS.load(Ordering::SeqCst) != 1 {
-        fail_code(b"sigchld wakes sigsuspend", r);
+    if r != -EINTR {
+        fail_code(b"sigchld sigsuspend return", r);
     }
-    if wait4_syscall(parked, &mut status, 0) != parked || status != 8 << 8 {
-        fail(b"sigchld reap parked");
+    if !wait_for_hits(&CHLD_HITS, 1) {
+        fail(b"sigchld lost while parked");
+    }
+    if wait4_syscall(parked, &mut status, 0) != parked {
+        fail(b"sigchld reap parked pid");
+    }
+    if status != 8 << 8 {
+        fail_code(b"sigchld reap parked status", status as isize);
     }
 
     // (4) SIG_IGN means "do not tell me": no hit, no pending bit, no wake.
@@ -1395,11 +1426,19 @@ fn test_sigchld() {
     if ignored == 0 {
         exit(9);
     }
-    if wait4_syscall(ignored, &mut status, 0) != ignored
-        || status != 9 << 8
-        || CHLD_HITS.load(Ordering::SeqCst) != 0
-    {
-        fail(b"sigchld ignored silently");
+    if wait4_syscall(ignored, &mut status, 0) != ignored {
+        fail(b"sigchld ignored reap pid");
+    }
+    if status != 9 << 8 {
+        fail_code(b"sigchld ignored reap status", status as isize);
+    }
+    // Give a would-be notification every chance to arrive; none may.
+    sleep_ms(20);
+    if CHLD_HITS.load(Ordering::SeqCst) != 0 {
+        fail_code(
+            b"sigchld ignored but delivered",
+            CHLD_HITS.load(Ordering::SeqCst) as isize,
+        );
     }
 
     // Leave no handler behind for the tests that follow.
