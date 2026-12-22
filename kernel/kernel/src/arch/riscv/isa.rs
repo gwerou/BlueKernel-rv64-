@@ -568,6 +568,20 @@ pub fn dtb_multi_set() -> MultiSet {
     }
 }
 
+/// Hand the extensions this hart really has to the accelerator layer.
+///
+/// The device tree is the only source that can name multi-letter extensions, so
+/// it is also the only honest source for "may I execute `orc.b` here?". Trusting
+/// it is the same bet Linux makes with `hwprobe`: firmware that lies about `Zbb`
+/// gets an illegal instruction, not a silent wrong answer.
+///
+/// Returns whether the accelerated bodies are now in use.
+pub fn enable_accel() -> bool {
+    let present = dtb_multi_set().contains(Multi::Zbb);
+    crate::accel::set_zbb(present);
+    present
+}
+
 /// A one-line profile verdict for the boot log: `rva20u64=yes rva22u64=no ...`.
 pub fn profile_brief(isa: Isa, multi: MultiSet) -> alloc::string::String {
     let mut out = alloc::string::String::new();
@@ -608,6 +622,12 @@ pub fn summary() -> alloc::string::String {
         } else {
             names.as_str()
         }
+    ));
+    // Which body the hot paths actually run. A profile verdict that is never
+    // acted on is a claim nobody can check, so say what is in use.
+    out.push_str(&alloc::format!(
+        "accel: zbb={}\n",
+        if crate::accel::zbb() { "on" } else { "off" }
     ));
     for profile in [Profile::Rva20, Profile::Rva22, Profile::Rva23] {
         let missing = profile.missing_for(isa, multi);

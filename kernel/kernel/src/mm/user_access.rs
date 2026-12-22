@@ -112,7 +112,7 @@ pub fn copy_string_from_user(
         // SAFETY: the leaf is user-readable, so the direct map covers this whole
         // page chunk; clamping to the page boundary keeps every byte mapped.
         let bytes = unsafe { core::slice::from_raw_parts(kaddr, chunk) };
-        if let Some(terminator) = bytes.iter().position(|&byte| byte == 0) {
+        if let Some(terminator) = crate::accel::first_zero(bytes) {
             dst[done..done + terminator].copy_from_slice(&bytes[..terminator]);
             return Ok(done + terminator);
         }
