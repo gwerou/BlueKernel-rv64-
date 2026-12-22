@@ -21,11 +21,17 @@
 //! earlier and every length is padded to eight.
 //!
 //! Rather than teach every file system a second renderer, the kernel's records
-//! are rendered into a staging buffer and re-packed here. That is sound because
-//! a Linux record is never longer than the BSD record for the same name
-//! (`19 + n + 1` rounded up to 8, against `20 + n + 1` rounded up to 8), so a
-//! batch that fitted the staging buffer always fits the caller's — no entry can
-//! be dropped after the directory offset has already moved past it.
+//! are rendered into a staging buffer and re-packed here. The two layouts pad
+//! differently — the kernel pads to `align_of::<Dirent>()` from its own
+//! `d_name` offset, Linux pads to eight from nineteen — so the re-packed batch
+//! can be *longer* than the staged one. Assuming otherwise is how a listing
+//! silently loses entries: the kernel would have already advanced the directory
+//! position past a record that never reached the caller.
+//!
+//! So a batch that does not fit is rewound rather than truncated:
+//! [`repack`] reports how many records it staged as well as how many it
+//! emitted, and the position is put back to `start + emitted` so the next call
+//! renders the rest. Every entry is returned exactly once, whatever the sizes.
 //!
 //! `d_off` is a cookie the caller may seek the directory back to. This kernel
 //! counts entries, not bytes, so the cookie is the index of the *next* entry:
@@ -93,7 +99,19 @@ pub fn do_getdents64(fd: i32, buf: usize, count: usize) -> isize {
     }
 
     let mut out = [0u8; DIR_MAX];
-    let write_pos = repack(&stage.0[..bytes], start, &mut out[..want]);
+    let repacked = repack(&stage.0[..bytes], start, &mut out[..want]);
+
+    if repacked.emitted < repacked.staged {
+        // The re-packed records for this batch did not all fit the caller's
+        // buffer, which is normal: the two layouts pad differently. Put the
+        // position back at the first record that was not described, so the next
+        // call renders it instead of stepping over it.
+        let resume = start + repacked.emitted;
+        if super::super::vfs_syscalls::setdents_offset(fd, resume) < 0 {
+            return error::code::EBADF.to_errno() as isize;
+        }
+    }
+    let write_pos = repacked.bytes;
 
     if write_pos == 0 {
         // Entries were found but none could be described: the buffer is smaller
@@ -106,17 +124,31 @@ pub fn do_getdents64(fd: i32, buf: usize, count: usize) -> isize {
     }
 }
 
+/// What one [`repack`] did with a staged batch.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+struct Repacked {
+    /// Bytes written to the caller's buffer.
+    bytes: usize,
+    /// Records described there.
+    emitted: usize,
+    /// Records the staged batch held, whether or not they fitted.
+    staged: usize,
+}
+
 /// Re-pack kernel `struct dirent` records into `struct linux_dirent64` records.
 ///
-/// Returns the number of bytes written, or `0` when not even one record fitted
-/// `out`. Kept free of user-memory and descriptor concerns so it can be tested
-/// against synthetic records — the byte layout is the part worth pinning.
-fn repack(stage: &[u8], start: usize, out: &mut [u8]) -> usize {
+/// `staged` counts the records the batch held and `emitted` the ones that fitted
+/// `out`; the difference is what the caller has to ask for again. Kept free of
+/// user-memory and descriptor concerns so it can be tested against synthetic
+/// records — the byte layout is the part worth pinning.
+fn repack(stage: &[u8], start: usize, out: &mut [u8]) -> Repacked {
     let bytes = stage.len();
     let want = out.len();
     let mut read_pos = 0;
     let mut write_pos = 0;
     let mut index = 0usize;
+    let mut emitted = 0usize;
+    let mut staged = 0usize;
     while read_pos + Dirent::NAME_OFFSET <= bytes {
         // Read the record's numbers while the borrow of `stage` lasts, then
         // release it: the name is copied straight from one buffer to the other,
@@ -141,10 +173,11 @@ fn repack(stage: &[u8], start: usize, out: &mut [u8]) -> usize {
                 name_len,
             )
         };
+        staged += 1;
         let len = record_len(name_len);
         if write_pos + len > want {
-            // Cannot happen for a batch that fitted `want`, but a partial write
-            // is still better than spilling into the caller's buffer.
+            // The Linux record is longer than the kernel's own for this name.
+            // Stop here; the caller rewinds to this record and asks again.
             break;
         }
 
@@ -168,11 +201,16 @@ fn repack(stage: &[u8], start: usize, out: &mut [u8]) -> usize {
         }
 
         write_pos += len;
+        emitted += 1;
         read_pos += bsd_len;
         index += 1;
     }
 
-    write_pos
+    Repacked {
+        bytes: write_pos,
+        emitted,
+        staged,
+    }
 }
 
 #[inline]
@@ -224,10 +262,11 @@ mod tests {
         let mut stage = [0u8; 64];
         let len = bsd_record(&mut stage, 0, 42, 0, "isa");
         let mut out = [0u8; 64];
-        let written = repack(&stage[..len], 0, &mut out);
+        let repacked = repack(&stage[..len], 0, &mut out);
         // `19 + 3 + 1` rounds up to 24: three bytes of padding, which a caller
         // uses to step to the next record.
-        assert_eq!(written, 24);
+        assert_eq!(repacked.bytes, 24);
+        assert_eq!((repacked.emitted, repacked.staged), (1, 1));
         assert_eq!(u16::from_le_bytes([out[16], out[17]]), 24);
         assert_eq!(out[18], DirentType::Reg as u8);
         assert_eq!(linux_name(&out, 0), b"isa");
@@ -241,9 +280,10 @@ mod tests {
         let first = bsd_record(&mut stage, 0, 1, 0, ".");
         let second = bsd_record(&mut stage, first, 2, 1, "interrupts");
         let mut out = [0u8; 128];
-        let written = repack(&stage[..first + second], 7, &mut out);
+        let repacked = repack(&stage[..first + second], 7, &mut out);
         // 19 + 10 + 1 = 30, padded to 32.
-        assert_eq!(written, 24 + 32);
+        assert_eq!(repacked.bytes, 24 + 32);
+        assert_eq!(repacked.emitted, 2);
         assert_eq!(linux_name(&out, 0), b".");
         assert_eq!(linux_name(&out, 24), b"interrupts");
         // A batch that began at entry 7 keeps counting from there.
@@ -256,7 +296,11 @@ mod tests {
         let mut stage = [0u8; 64];
         let len = bsd_record(&mut stage, 0, 42, 0, "isa");
         let mut out = [0u8; 16];
-        assert_eq!(repack(&stage[..len], 0, &mut out), 0);
+        let repacked = repack(&stage[..len], 0, &mut out);
+        assert_eq!(repacked.bytes, 0);
+        // Staged but not described: the caller must rewind rather than resume
+        // past the record it never returned.
+        assert_eq!((repacked.emitted, repacked.staged), (0, 1));
     }
 
     #[test]
@@ -265,7 +309,32 @@ mod tests {
         let len = bsd_record(&mut stage, 0, 42, 0, "version");
         // Hand over one byte less than the record claims: nothing to translate.
         let mut out = [0u8; 64];
-        assert_eq!(repack(&stage[..len - 1], 0, &mut out), 0);
+        let repacked = repack(&stage[..len - 1], 0, &mut out);
+        assert_eq!(repacked.bytes, 0);
+        // A record that cannot even be read is not "staged": there is nothing to
+        // ask for again, so no rewind is implied.
+        assert_eq!(repacked.staged, 0);
+    }
+
+    #[test]
+    fn a_batch_whose_records_grow_reports_what_it_left_for_the_next_call() {
+        // Three records the kernel staged in 80 bytes; Linux's padding makes
+        // them 80 bytes too, so 64 bytes of caller buffer hold two.
+        let mut stage = [0u8; 128];
+        let dot = bsd_record(&mut stage, 0, 1, 0, ".");
+        let dotdot = bsd_record(&mut stage, dot, 2, 1, "..");
+        let cmdline = bsd_record(&mut stage, dot + dotdot, 3, 2, "cmdline");
+        let mut out = [0u8; 64];
+        let repacked = repack(&stage[..dot + dotdot + cmdline], 0, &mut out);
+        assert_eq!(repacked.bytes, 48);
+        assert_eq!((repacked.emitted, repacked.staged), (2, 3));
+        // The caller rewinds to entry 2, so the next call starts at `cmdline`
+        // and its cookie still counts from the directory's start.
+        let mut rest = [0u8; 64];
+        let again = repack(&stage[dot + dotdot..], 2, &mut rest);
+        assert_eq!(again.emitted, 1);
+        assert_eq!(linux_name(&rest, 0), b"cmdline");
+        assert_eq!(i64::from_le_bytes(rest[8..16].try_into().unwrap()), 3);
     }
 
     #[test]
