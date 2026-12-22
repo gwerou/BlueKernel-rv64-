@@ -182,6 +182,18 @@ fn openat_smoke() -> u32 {
     if heap != 0 {
         return 0x4252_0000 | heap;
     }
+    let identity = identity_smoke();
+    if identity != 0 {
+        return 0x4944_0000 | identity;
+    }
+    let named = uname_smoke();
+    if named != 0 {
+        return 0x554e_0000 | named;
+    }
+    let gathered = writev_smoke();
+    if gathered != 0 {
+        return 0x5756_0000 | gathered;
+    }
 
     let fb = openat(b"/dev/fb0\0");
     if fb >= 0 {
@@ -415,6 +427,136 @@ fn anon_place_smoke() -> u32 {
         if read_back != 0x414e_0000 | step as u32 {
             return 4 + step as u32;
         }
+    }
+    0
+}
+
+/// Process identity proof: `getpid`, `gettid` and `set_tid_address` agree.
+///
+/// The kernel answers all three from one piece of state, so the interesting
+/// claim is that they are consistent with each other and non-degenerate: a
+/// table that returned `ENOSYS` would fail every one of these, and a table that
+/// returned a constant `0` would pass `getpid` but fail the identity of
+/// `set_tid_address` with `gettid`.
+///
+/// `set_robust_list` is a registration the kernel accepts and ignores, so the
+/// only thing to assert is that it answers success rather than `ENOSYS` — a
+/// pthread that sees `ENOSYS` takes its no-kernel-support fallback on every
+/// lock operation for the life of the process.
+///
+/// `0` means pass; the caller folds a failure into `0x4944_0000 | code`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn identity_smoke() -> u32 {
+    /// `getpid(2)` on the RISC-V / asm-generic table.
+    const GETPID: usize = 172;
+    /// `gettid(2)`.
+    const GETTID: usize = 178;
+    /// `set_tid_address(2)`.
+    const SET_TID_ADDRESS: usize = 96;
+    /// `set_robust_list(2)`.
+    const SET_ROBUST_LIST: usize = 99;
+
+    let pid = bk_syscall!(GETPID) as isize;
+    if pid <= 0 {
+        return 1;
+    }
+    let tid = bk_syscall!(GETTID) as isize;
+    if tid <= 0 {
+        return 2;
+    }
+    let mut word = 0u32;
+    let registered = bk_syscall!(SET_TID_ADDRESS, &mut word as *mut u32 as usize) as isize;
+    if registered != tid {
+        return 3;
+    }
+    // The pointer is accepted and not stored; the claim is only that the call
+    // succeeds instead of answering `ENOSYS`.
+    let robust = bk_syscall!(SET_ROBUST_LIST, &mut word as *mut u32 as usize, 24usize) as isize;
+    if robust != 0 {
+        return 4;
+    }
+    // A live thread must still be waiting on that word: nothing cleared it.
+    if word != 0 {
+        return 5;
+    }
+    0
+}
+
+/// `uname(2)` proof: the struct is filled, `sysname` says `Linux` and `machine`
+/// names this port.
+///
+/// The buffer is deliberately oversized and pre-poisoned: the kernel has to
+/// write exactly the 390 bytes of the struct and must not spill past them into
+/// whatever the caller put behind it.
+///
+/// `0` means pass; the caller folds a failure into `0x554e_0000 | code`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn uname_smoke() -> u32 {
+    /// `uname(2)` on the RISC-V / asm-generic table.
+    const UNAME: usize = 160;
+    /// `struct utsname`: six 65-byte fields.
+    const UTS_SIZE: usize = 65 * 6;
+    /// Offset of `machine`.
+    const MACHINE: usize = 65 * 4;
+
+    let mut uts = [0xa5u8; UTS_SIZE + 8];
+    let called = bk_syscall!(UNAME, uts.as_mut_ptr() as usize) as isize;
+    if called != 0 {
+        // Bits 8..16 carry the errno, so a red run names the failing step.
+        return 1 | (((-called) as u32 & 0xff) << 8);
+    }
+    if &uts[..5] != &b"Linux"[..] || uts[5] != 0 {
+        return 2;
+    }
+    if &uts[MACHINE..MACHINE + 7] != &b"riscv64"[..] || uts[MACHINE + 7] != 0 {
+        return 3;
+    }
+    // The bytes behind the struct are the caller's, and must be untouched.
+    if uts[UTS_SIZE..].iter().any(|b| *b != 0xa5) {
+        return 4;
+    }
+    0
+}
+
+/// `writev(2)` proof: one call, two buffers, one contiguous run of bytes.
+///
+/// A console is the only writable descriptor the boot runner is guaranteed to
+/// have, so the gather is aimed at `/dev/ttyS0`; a runner without one answers
+/// `ENOENT` and the step is skipped rather than failed. The marker it writes is
+/// asserted by the boot checker, which proves the bytes arrived through the
+/// descriptor and not merely that the count added up.
+///
+/// `0` means pass; the caller folds a failure into `0x5756_0000 | code`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn writev_smoke() -> u32 {
+    /// `writev(2)` on the RISC-V / asm-generic table.
+    const WRITEV: usize = 66;
+    /// `O_RDWR`: the console is written to, never read here.
+    const O_RDWR: usize = 2;
+    /// First half of the marker.
+    const HEAD: &[u8] = b"writev ";
+    /// Second half, so the newline and the space travel in a different buffer.
+    const TAIL: &[u8] = b"ok\n";
+
+    let fd = openat_with(b"/dev/ttyS0\0", O_RDWR);
+    if fd == -2 {
+        // No console on this runner: nothing to gather into.
+        return 0;
+    }
+    if fd < 0 {
+        return 1;
+    }
+    // `struct iovec` pairs, laid out as the kernel reads them.
+    let mut iov = [0u64; 4];
+    iov[0] = HEAD.as_ptr() as u64;
+    iov[1] = HEAD.len() as u64;
+    iov[2] = TAIL.as_ptr() as u64;
+    iov[3] = TAIL.len() as u64;
+    let written = bk_syscall!(WRITEV, fd as usize, iov.as_ptr() as usize, 2usize) as isize;
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    let want = (HEAD.len() + TAIL.len()) as isize;
+    if written != want {
+        return 2 | (((written as u32) & 0xff) << 8);
     }
     0
 }
