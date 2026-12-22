@@ -505,10 +505,10 @@ fn uname_smoke() -> u32 {
         // Bits 8..16 carry the errno, so a red run names the failing step.
         return 1 | (((-called) as u32 & 0xff) << 8);
     }
-    if &uts[..5] != &b"Linux"[..] || uts[5] != 0 {
+    if !has_prefix(&uts[..5], b"Linux") || uts[5] != 0 {
         return 2;
     }
-    if &uts[MACHINE..MACHINE + 7] != &b"riscv64"[..] || uts[MACHINE + 7] != 0 {
+    if !has_prefix(&uts[MACHINE..MACHINE + 7], b"riscv64") || uts[MACHINE + 7] != 0 {
         return 3;
     }
     // The bytes behind the struct are the caller's, and must be untouched.
@@ -516,6 +516,26 @@ fn uname_smoke() -> u32 {
         return 4;
     }
     0
+}
+
+/// Byte-for-byte prefix test.
+///
+/// This payload links without a libc (`-nostartfiles`, no `memcmp`), and
+/// comparing two slices through `==` is what compiles into a `memcmp` call, so
+/// the comparison is written out by hand.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn has_prefix(bytes: &[u8], prefix: &[u8]) -> bool {
+    if bytes.len() < prefix.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < prefix.len() {
+        if bytes[index] != prefix[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
 
 /// `writev(2)` proof: one call, two buffers, one contiguous run of bytes.
