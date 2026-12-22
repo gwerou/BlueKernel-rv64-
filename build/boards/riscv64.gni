@@ -58,15 +58,6 @@ declare_args() {
   # DRAM window from the DTB at boot, so override this in `gn args` (for
   # example `qemu_memory = "1G"`) to test larger memory configurations.
   qemu_memory = "512M"
-
-  # The hart QEMU should emulate. Empty keeps QEMU's default for the machine
-  # (`rv64` on `virt`), which is the RVA20 baseline: no `V`, no `Zb*`. Setting
-  # it to a capability list (`"rv64,v=true,zba=true,..."`) makes the same image
-  # boot on a hart that meets a newer profile, which is how the kernel's own
-  # profile verdicts and its baseline assumptions get tested against hardware
-  # that is *not* the default. Only the test runner reads this; nothing in the
-  # kernel is compiled from it.
-  qemu_cpu = ""
 }
 
 # Test runner description. `kernel_image` and friends never depend on these
@@ -79,11 +70,6 @@ qemu_machine = "virt"
 # mouse reports buttons and relative motion, and the guest gets one event node
 # per instance just like on real hardware. Neither pins a bus, so they take the
 # transports they are given; the block device pins the last one on purpose.
-_qemu_cpu_args = []
-if (qemu_cpu != "") {
-  _qemu_cpu_args = [ "-cpu", qemu_cpu ]
-}
-
 qemu_extra_args = [
   "-bios",
   "none",
@@ -95,7 +81,7 @@ qemu_extra_args = [
   "virtio-keyboard-device",
   "-device",
   "virtio-mouse-device",
-] + _qemu_cpu_args
+]
 qemu_net_args = []
 
 # The virtio block transport the FAT mount lives on. `drive=hd` names the image

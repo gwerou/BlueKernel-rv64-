@@ -46,17 +46,28 @@ CREATE_DEFAULT_BLOCK_IMG = """else
 # file:` above takes stdio away from it, which leaves the guest with no way to
 # receive a host keystroke. Name the monitor directly so `sendkey` works; its
 # banner is the only thing it ever prints unless a check types at it.
+# `BK_QEMU_CPU` lets one profile boot the image on a hart other than the
+# machine's default without a second build: the kernel reads the hart it is on,
+# so the same binary reports a different application profile. Empty means "the
+# default", which is what every runner did before this existed.
+CPU_ARGS = r"""
+cpu_args=()
+if [ -n "${BK_QEMU_CPU:-}" ]; then
+  cpu_args=(-cpu "$BK_QEMU_CPU")
+fi
+"""
+
 TEST = r"""
-exec {qemu} {semihosting} -M {machine} {qemu_args} "${{block_args[@]}}" {net_args} -kernel {image} -nographic -monitor \
+exec {qemu} {semihosting} -M {machine} {qemu_args} {cpu_args} "${{block_args[@]}}" {net_args} -kernel {image} -nographic -monitor \
        stdio -serial file:{logfile} -d int,cpu_reset,guest_errors,unimp -D {syslog}
 """
 
 DBG = r"""
-exec {qemu} {semihosting} -M {machine} {qemu_args} "${{block_args[@]}}" {net_args} -kernel {image} -nographic -s -S
+exec {qemu} {semihosting} -M {machine} {qemu_args} {cpu_args} "${{block_args[@]}}" {net_args} -kernel {image} -nographic -s -S
 """
 
 DEFAULT = r"""
-exec {qemu} {semihosting} -M {machine} {qemu_args} "${{block_args[@]}}" {net_args} -kernel {image} -nographic
+exec {qemu} {semihosting} -M {machine} {qemu_args} {cpu_args} "${{block_args[@]}}" {net_args} -kernel {image} -nographic
 """
 
 
@@ -73,6 +84,7 @@ def do_gen(config, template, suffix='', need_log=False):
         f.write("#!/bin/bash\n")
 
         f.write('block_args=()\n')
+        f.write(CPU_ARGS)
         block_img = config.prebuilt_block_img or config.block_img
         if block_img:
             create_default = ''
@@ -98,6 +110,7 @@ def do_gen(config, template, suffix='', need_log=False):
                     machine=machine,
                     qemu_args=''
                     if not config.qemu_args != "" else config.qemu_args,
+                    cpu_args='"${cpu_args[@]}"',
                     net_args='' if not config.net_args else config.net_args,
                     image=os.path.abspath(config.image)))
         else:
@@ -109,6 +122,7 @@ def do_gen(config, template, suffix='', need_log=False):
                     '-accel tcg -semihosting-config enable=on',
                     qemu_args=''
                     if config.qemu_args != "" else config.qemu_args,
+                    cpu_args='"${cpu_args[@]}"',
                     net_args='' if not config.net_args else config.net_args,
                     logfile=logfile,
                     syslog=syslog,
