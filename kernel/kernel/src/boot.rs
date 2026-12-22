@@ -265,6 +265,11 @@ extern "C" fn init() {
     // setup below reads that description, so it has to be parsed first.
     #[cfg(target_arch = "riscv64")]
     parse_boot_dtb();
+    // Firmware-owned memory must be known before the heap is seeded: the heap is
+    // exactly what must not be handed memory firmware still runs from, and the
+    // board's staged init below seeds it. Recording here allocates nothing.
+    #[cfg(target_arch = "riscv64")]
+    crate::arch::riscv::uefi::record_dtb_uefi_ranges();
     boards::init();
     #[cfg(not(paging))]
     init_heap();
@@ -743,6 +748,22 @@ fn boot_dram_range() -> (usize, usize) {
             fallback_start,
             fallback_end,
         ));
+    // A UEFI boot leaves runtime services inside DRAM. The heap is one
+    // continuous window, so honour those ranges by keeping the largest piece
+    // that they do not cover — and say so, because losing the rest is visible.
+    #[cfg(target_arch = "riscv64")]
+    if let Some((start, end)) =
+        crate::arch::riscv::uefi::heap_window(range.start as u64, range.end as u64)
+    {
+        crate::kearly_println!(
+            "[board] heap window: {:#x}..{:#x} of {:#x}..{:#x} (firmware ranges excluded)",
+            start,
+            end,
+            range.start,
+            range.end
+        );
+        return (start as usize, end as usize);
+    }
     // Buddy requires page-aligned bounds. Firmware normally rounds memory to
     // pages already, but a non-page-multiple `-m` must not reject all of RAM.
     let end = range.end & !(PAGE_SIZE - 1);
