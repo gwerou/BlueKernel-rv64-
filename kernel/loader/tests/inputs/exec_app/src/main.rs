@@ -194,6 +194,10 @@ fn openat_smoke() -> u32 {
     if gathered != 0 {
         return 0x5756_0000 | gathered;
     }
+    let described = stat_smoke();
+    if described != 0 {
+        return 0x5354_0000 | described;
+    }
 
     let fb = openat(b"/dev/fb0\0");
     if fb >= 0 {
@@ -516,6 +520,112 @@ fn uname_smoke() -> u32 {
         return 4;
     }
     0
+}
+
+/// `newfstatat(2)` and `fstat(2)` proof: the asm-generic `struct stat` lands
+/// where a Linux caller reads it.
+///
+/// `/proc/version` is the target because every runner with this table mounts
+/// it, and its contents are short but never empty.
+///
+/// `0` means pass; the caller folds a failure into `0x5354_0000 | code`.
+///
+/// The layout is asserted by *where the numbers are*, not by their size: a
+/// procfs file reports `st_size == 0` (its content is generated on read) and a
+/// block size of 1024, so "zero at 48 and non-zero at 56" is exactly the pair
+/// that a kernel-layout copy would swap — it would put the block size where the
+/// caller reads the size and the caller would then believe a virtual file is
+/// 1024 bytes long.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn stat_smoke() -> u32 {
+    /// `newfstatat(2)` on the RISC-V / asm-generic table.
+    const NEWFSTATAT: usize = 79;
+    /// `fstat(2)`.
+    const FSTAT: usize = 80;
+    /// `openat(2)`.
+    const OPENAT: usize = 56;
+    /// Resolve a relative path against the working directory.
+    const AT_FDCWD: isize = -100;
+    /// `S_IFMT`/`S_IFREG` from the asm-generic `mode_t`.
+    const S_IFMT: u32 = 0o170000;
+    const S_IFREG: u32 = 0o100000;
+    /// Size of `struct stat`, and the field offsets under test.
+    const STAT_SIZE: usize = 128;
+    const OFF_MODE: usize = 16;
+    const OFF_SIZE: usize = 48;
+    const OFF_BLKSIZE: usize = 56;
+
+    let mut st = [0xa5u8; STAT_SIZE + 8];
+    let by_path = bk_syscall!(
+        NEWFSTATAT,
+        AT_FDCWD,
+        b"/proc/version\0".as_ptr(),
+        st.as_mut_ptr() as usize,
+        0usize
+    ) as isize;
+    if by_path != 0 {
+        return 1 | (((-by_path) as u32 & 0xff) << 8);
+    }
+    if u32_at(&st, OFF_MODE) & S_IFMT != S_IFREG {
+        return 2;
+    }
+    if i64_at(&st, OFF_SIZE) != 0 {
+        return 3;
+    }
+    if i32_at(&st, OFF_BLKSIZE) <= 0 {
+        return 4;
+    }
+    if st[STAT_SIZE..].iter().any(|b| *b != 0xa5) {
+        return 5;
+    }
+
+    let fd = bk_syscall!(
+        OPENAT,
+        AT_FDCWD,
+        b"/proc/meminfo\0".as_ptr(),
+        0usize,
+        0usize
+    ) as isize;
+    if fd < 0 {
+        return 6 | (((-fd) as u32 & 0xff) << 8);
+    }
+    let mut by_fd = [0xa5u8; STAT_SIZE];
+    let described = bk_syscall!(FSTAT, fd as usize, by_fd.as_mut_ptr() as usize) as isize;
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    if described != 0 {
+        return 7 | (((-described) as u32 & 0xff) << 8);
+    }
+    if u32_at(&by_fd, OFF_MODE) & S_IFMT != S_IFREG {
+        return 8;
+    }
+    // A descriptor answered from its own inode, not with the bytes the buffer
+    // already held.
+    if i32_at(&by_fd, OFF_BLKSIZE) <= 0 {
+        return 9;
+    }
+    0
+}
+
+/// Little-endian word readers for the payload's byte buffers.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn i32_at(bytes: &[u8], at: usize) -> i32 {
+    u32_at(bytes, at) as i32
+}
+
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn i64_at(bytes: &[u8], at: usize) -> i64 {
+    let mut word = [0u8; 8];
+    let mut index = 0;
+    while index < 8 {
+        word[index] = bytes[at + index];
+        index += 1;
+    }
+    i64::from_le_bytes(word)
 }
 
 /// Byte-for-byte prefix test.

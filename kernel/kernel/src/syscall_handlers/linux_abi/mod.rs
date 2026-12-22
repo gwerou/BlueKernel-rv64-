@@ -20,6 +20,7 @@ pub(super) mod sys_ioctl;
 pub(super) mod sys_munmap;
 pub(super) mod sys_openat;
 pub(super) mod sys_read;
+pub(super) mod sys_stat;
 pub(super) mod sys_uname;
 pub(super) mod sys_write;
 pub(super) mod sys_writev;
@@ -28,3 +29,4 @@ pub(super) mod sys_writev;
 // state; the table wants one entry point per number, so the inner modules are
 // what it names.
 pub(crate) use sys_identity::{sys_getpid, sys_gettid, sys_set_robust_list, sys_set_tid_address};
+pub(crate) use sys_stat::{sys_fstat, sys_newfstatat};
