@@ -1691,6 +1691,8 @@ syscall_table! {
     (SetRobustList, sys_set_robust_list),
     (Uname, sys_uname),
     (Writev, sys_writev),
+    (Newfstatat, sys_newfstatat),
+    (Fstat, sys_fstat),
 }
 
 #[cfg(not(enable_syscall))]

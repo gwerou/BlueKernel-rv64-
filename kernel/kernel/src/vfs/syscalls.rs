@@ -824,6 +824,21 @@ pub struct Stat {
     __st_spare: [libc::c_int; 2usize],
 }
 
+/// `FileAttr` behind a descriptor.
+///
+/// The Linux ABI table fills the caller's own struct layout, so it wants the
+/// attribute rather than this module's [`Stat`]; going through the same
+/// descriptor lookup keeps both tables reporting the same inode.
+pub fn file_attr_of(fd: i32) -> Option<FileAttr> {
+    current_fd!(fd_manager, err: None);
+    fd_manager.get_file_ops(fd).map(|ops| ops.stat())
+}
+
+/// `FileAttr` of a path, resolved through the same lookup `stat(2)` uses.
+pub fn path_attr(path: &str) -> Option<FileAttr> {
+    path::lookup_path(path).map(|entry| entry.inode().file_attr())
+}
+
 impl From<FileAttr> for Stat {
     fn from(attr: FileAttr) -> Self {
         Self {
