@@ -30,7 +30,7 @@ use crate::allocator::BUDDY_ALLOC;
 #[cfg(all(paging, target_arch = "riscv64"))]
 use crate::mm::{
     cow,
-    paging::mapper::{protect_leaf_root, translate_root},
+    paging::mapper::{protect_leaf_root, rewrite_leaf_root, translate_root},
 };
 #[cfg(paging)]
 use crate::mm::{CachePolicy, MemType};
@@ -755,12 +755,15 @@ impl AddressSpace {
     ///
     /// `access` holds only `READ`/`WRITE`/`EXECUTE` and must include `READ`
     /// whenever `WRITE` or `EXECUTE` is set (Sv39 reserves `W` without `R`).
-    /// The range has to be fully covered by existing VMAs; every covering VMA
-    /// is split at the boundaries and then takes the new access bits while
-    /// keeping the rest of its flags (backing, `USER`, `GLOBAL`, `ANONYMOUS`).
-    /// Leaves that are already present are rewritten in place so the backing
-    /// frames and their contents survive; pages not yet faulted pick the new
-    /// permissions up from the VMA when demand paging installs them.
+    /// An empty `access` is `PROT_NONE`: present leaves are retracted to a
+    /// bare page-aligned PFN (valid bit clear, so the slot no longer
+    /// translates) instead of being dropped, keeping the frame and its
+    /// contents for a later `mprotect` that restores access. The range has to
+    /// be fully covered by existing VMAs; every covering VMA is split at the
+    /// boundaries and then takes the new access bits while keeping the rest
+    /// of its flags (backing, `USER`, `GLOBAL`, `ANONYMOUS`). Pages not yet
+    /// faulted pick the new permissions up from the VMA when demand paging
+    /// installs them.
     ///
     /// A frame whose COW refcount is above one (still shared with another
     /// address space) never gets `W` here, even when the caller asks for
@@ -786,7 +789,11 @@ impl AddressSpace {
         if (start | len) & (PAGE - 1) != 0 {
             return Err(error::code::EINVAL);
         }
-        if !access.contains(MemFlags::READ) || access.difference(access_only).bits() != 0 {
+        // READ is required only when access is granted at all; empty access
+        // is PROT_NONE and valid.
+        if (!access.is_empty() && !access.contains(MemFlags::READ))
+            || access.difference(access_only).bits() != 0
+        {
             return Err(error::code::EINVAL);
         }
         let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
@@ -852,7 +859,7 @@ impl AddressSpace {
         let root = state.mapper.root_address().into_raw();
         let mut va = start;
         while va < end {
-            if let Some((phys, old)) = translate_root::<PageEntry>(root, va) {
+            let (want, present) = if let Some((phys, old)) = translate_root::<PageEntry>(root, va) {
                 let keep = old & !access_only;
                 let mut want = keep | access;
                 // A shared COW frame stays read-only; the store fault that
@@ -861,8 +868,23 @@ impl AddressSpace {
                 if want.contains(MemFlags::WRITE) && cow::frame_is_shared(frame) {
                     want.remove(MemFlags::WRITE);
                 }
-                if want != old && !protect_leaf_root::<PageEntry>(root, va, want) {
-                    return Err(error::code::EIO);
+                ((want != old).then_some(want), true)
+            } else {
+                // No valid leaf: either a page never faulted in (the slot is
+                // empty and `rewrite_leaf_root` returns None) or a leaf
+                // retracted by an earlier PROT_NONE that still owns its frame.
+                // Restoring it needs the USER bit the retracted entry lost;
+                // retracting again just rewrites the same bare PFN.
+                (Some(access | MemFlags::USER), false)
+            };
+            if let Some(want) = want {
+                match rewrite_leaf_root::<PageEntry>(root, va, want) {
+                    Some(true) => {}
+                    Some(false) => return Err(error::code::EIO),
+                    // An empty slot is a page that has not faulted in yet.
+                    // A valid leaf that failed the rewrite is a real error.
+                    None if present => return Err(error::code::EIO),
+                    None => {}
                 }
             }
             va += PAGE;
@@ -1293,6 +1315,74 @@ mod tests {
                 phys: DEVICE + PAGE
             }
         );
+    }
+
+    #[cfg(all(paging, target_arch = "riscv64"))]
+    #[test]
+    fn mprotect_prot_none_retracts_and_restores_anonymous_pages() {
+        const BASE: usize = 0x1000_0000;
+        const PAGE: usize = PageEntry::PAGE_SIZE;
+        let aspace = AddressSpace::new().unwrap();
+        let vma = aspace
+            .reserve(
+                BASE,
+                BASE + 2 * PAGE,
+                MemFlags::READ | MemFlags::WRITE | MemFlags::ANONYMOUS,
+            )
+            .unwrap();
+        assert!(aspace.demand_page(BASE, vma));
+        assert!(aspace.demand_page(BASE + PAGE, vma));
+
+        let root = aspace.root_address().into_raw();
+        let (phys, flags) = translate_root::<PageEntry>(root, BASE).unwrap();
+        assert!(flags.contains(MemFlags::READ | MemFlags::WRITE | MemFlags::USER));
+        let frame = phys.into_raw() & !(PAGE - 1);
+        // SAFETY: kernel direct map of a frame this space owns.
+        unsafe {
+            let direct =
+                crate::mm::kernel_phys_to_virt(PhysicalAddress::new(frame)).into_raw() as *mut u8;
+            core::ptr::write(direct, 0x5a);
+        }
+
+        // PROT_NONE retracts both leaves but keeps the frames.
+        aspace
+            .mprotect_range(BASE, 2 * PAGE, MemFlags::empty())
+            .unwrap();
+        let access = MemFlags::READ | MemFlags::WRITE | MemFlags::EXECUTE;
+        assert_eq!(
+            aspace.find_containing(BASE).unwrap().flags() & access,
+            MemFlags::empty()
+        );
+        assert!(translate_root::<PageEntry>(root, BASE).is_none());
+        assert!(translate_root::<PageEntry>(root, BASE + PAGE).is_none());
+        // Re-applying PROT_NONE is idempotent.
+        aspace
+            .mprotect_range(BASE, 2 * PAGE, MemFlags::empty())
+            .unwrap();
+
+        // Grant RW back to the first page only: same frame, contents intact.
+        aspace
+            .mprotect_range(BASE, PAGE, MemFlags::READ | MemFlags::WRITE)
+            .unwrap();
+        let (restored, restored_flags) = translate_root::<PageEntry>(root, BASE).unwrap();
+        assert_eq!(restored.into_raw() & !(PAGE - 1), frame);
+        assert!(restored_flags.contains(MemFlags::READ | MemFlags::WRITE | MemFlags::USER));
+        // SAFETY: the frame is mapped back at BASE and we read through the
+        // direct map.
+        assert_eq!(
+            unsafe {
+                *(crate::mm::kernel_phys_to_virt(PhysicalAddress::new(frame)).into_raw()
+                    as *const u8)
+            },
+            0x5a
+        );
+        // The second page is still retracted.
+        assert!(translate_root::<PageEntry>(root, BASE + PAGE).is_none());
+
+        // Releasing a retracted page must still free its frame and drop the VMA.
+        aspace.release_range(BASE, 2 * PAGE).unwrap();
+        assert!(aspace.find_containing(BASE).is_none());
+        assert!(translate_root::<PageEntry>(root, BASE + PAGE).is_none());
     }
 
     #[cfg(paging)]
