@@ -95,6 +95,14 @@ pub(super) fn dispatch(ctx: &Context) -> Option<usize> {
             let root = current_root()?;
             do_read(root, a[0] as c_int, a[1], a[2] as size_t)
         }
+        n if n == NR::Pread as usize => {
+            let root = current_root()?;
+            do_pread(root, a[0] as c_int, a[1], a[2] as size_t, a[3] as i64)
+        }
+        n if n == NR::Pwrite as usize => {
+            let root = current_root()?;
+            do_pwrite(root, a[0] as c_int, a[1], a[2] as size_t, a[3] as i64)
+        }
         n if n == NR::Open as usize => {
             let root = current_root()?;
             do_open(root, a[0], a[1] as c_int, a[2] as mode_t)
@@ -782,6 +790,45 @@ fn do_read(root: usize, fd: c_int, buf: usize, size: size_t) -> c_long {
         return neg(e);
     }
     got as c_long
+}
+
+/// `pread`: position the VFS read through a kernel stage, then copy the bytes
+/// out. Like `do_read`, a single call moves at most [`STAGE`] bytes.
+fn do_pread(root: usize, fd: c_int, buf: usize, size: usize, offset: i64) -> c_long {
+    if size == 0 {
+        return 0;
+    }
+    if offset < 0 {
+        return -(libc::EINVAL as c_long);
+    }
+    let count = size.min(STAGE);
+    let mut stage = [0u8; STAGE];
+    let got = vfs_syscalls::pread(fd, stage.as_mut_ptr(), count, offset) as c_long;
+    if got <= 0 {
+        return got;
+    }
+    let got = (got as usize).min(count);
+    if let Err(e) = user_access::copy_to_user(root, buf, &stage[..got]) {
+        return neg(e);
+    }
+    got as c_long
+}
+
+/// `pwrite`: copy at most [`STAGE`] bytes from user memory into a kernel stage
+/// and hand that to the positional write at `offset`.
+fn do_pwrite(root: usize, fd: c_int, buf: usize, size: usize, offset: i64) -> c_long {
+    if size == 0 {
+        return 0;
+    }
+    if offset < 0 {
+        return -(libc::EINVAL as c_long);
+    }
+    let count = size.min(STAGE);
+    let mut stage = [0u8; STAGE];
+    if let Err(e) = user_access::copy_from_user(root, &mut stage[..count], buf) {
+        return neg(e);
+    }
+    vfs_syscalls::pwrite(fd, stage.as_ptr(), count, offset) as c_long
 }
 
 fn do_getdents(root: usize, fd: c_int, buf: usize, size: usize) -> c_long {
