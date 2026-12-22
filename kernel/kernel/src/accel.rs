@@ -124,6 +124,10 @@ mod riscv {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The kernel's test image runs its own harness, so `#[test]` has to be
+    // this attribute: the builtin one pulls libtest and std into a
+    // `#![no_std]` crate and collides with its `panic_handler`.
+    use blueos_test_macro::test;
 
     /// Every position, including ones that straddle an eight-byte step.
     #[test]
@@ -146,19 +150,29 @@ mod tests {
         assert_eq!(first_zero(&[b'a'; 33]), None);
     }
 
-    /// The switch must change which body runs, never the answer. On a host
-    /// build the `Zbb` body is not compiled, so this pins the portable result
-    /// and the flag plumbing that the riscv build relies on.
+    /// The switch must change which body runs, never the answer.
+    ///
+    /// Flipping it is only safe where the accelerated body is compiled out. On
+    /// the riscv test image the flag really does select `orc.b`, and the kernel
+    /// unit tests run on whatever hart QEMU was configured with — the runner for
+    /// this very CI job reports `zbb-accel off`, so setting the flag there is an
+    /// illegal instruction, not a test. That is the property worth keeping: the
+    /// accelerated body is unreachable without the flag, and the flag is only
+    /// set from a device tree that names the extension.
     #[test]
     fn the_flag_does_not_change_the_answer() {
         let mut buffer = [b'x'; 24];
         buffer[13] = 0;
-        assert!(!zbb());
         let portable_answer = first_zero(&buffer);
-        set_zbb(true);
-        assert!(zbb());
-        assert_eq!(first_zero(&buffer), portable_answer);
-        set_zbb(false);
-        assert!(!zbb());
+        assert_eq!(portable_answer, Some(13));
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            assert!(!zbb());
+            set_zbb(true);
+            assert!(zbb());
+            assert_eq!(first_zero(&buffer), portable_answer);
+            set_zbb(false);
+            assert!(!zbb());
+        }
     }
 }

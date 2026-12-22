@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod cmdline;
+mod cpuinfo;
 mod interrupts;
 mod isa;
 mod memory_info;
@@ -23,6 +24,7 @@ mod uptime;
 mod version;
 
 use cmdline::KernelCmdline;
+use cpuinfo::CpuInfoFile;
 use interrupts::Interrupts;
 use isa::IsaFile;
 use memory_info::MemoryInfo;
@@ -153,6 +155,7 @@ impl ProcFileSystem {
         self.root.create_uptime_file("uptime")?;
         self.root.create_version_file("version")?;
         self.root.create_isa_file("isa")?;
+        self.root.create_cpuinfo_file("cpuinfo")?;
         self.root.create_uefi_file("uefi")?;
 
         // not support process yet, use thread info instead. and put all threads in /proc
@@ -340,6 +343,17 @@ impl ProcDir {
         }
         let ino = self.base.fs.upgrade().unwrap().alloc_inode_no();
         let inode = ProcFile::new(IsaFile {}, ino, self.base.fs.clone(), true) as Arc<dyn InodeOps>;
+        self.insert(name, inode.clone());
+        Ok(inode)
+    }
+
+    pub fn create_cpuinfo_file(&self, name: &str) -> Result<Arc<dyn InodeOps>, Error> {
+        if name.len() > NAME_MAX {
+            return Err(code::ENAMETOOLONG);
+        }
+        let ino = self.base.fs.upgrade().unwrap().alloc_inode_no();
+        let inode =
+            ProcFile::new(CpuInfoFile {}, ino, self.base.fs.clone(), true) as Arc<dyn InodeOps>;
         self.insert(name, inode.clone());
         Ok(inode)
     }
