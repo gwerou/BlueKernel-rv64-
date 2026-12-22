@@ -454,6 +454,91 @@ pub(crate) fn queue_pending_signal_with_info(proc: &Process, signo: i32, info: [
     queue_pending_signal_with_payload(proc, signo, Some(info));
 }
 
+/// `SIGCHLD` on the RISC-V / asm-generic numbering. Spelled out rather than
+/// taken from `libc` because the kernel only ever needs this one number and the
+/// local libc port does not define it.
+const SIGCHLD: i32 = 17;
+
+/// First 32 bytes of the `siginfo_t` Linux attaches to a `SIGCHLD`.
+///
+/// asm-generic LP64 layout: `si_signo`@0, `si_errno`@4, `si_code`@8, padding
+/// @12, then the `SIGCHLD` arm of `_sifields` — `si_pid`@16, `si_uid`@20,
+/// `si_status`@24. `si_utime`/`si_stime` would start at 32 and are the only
+/// fields the kernel's 32-byte payload buffer cannot carry; a program reading
+/// them back sees zeroes, which is all a signal handler can observe here
+/// anyway (handlers are invoked with `a1 = 0`, i.e. "no siginfo").
+///
+/// `si_code` follows the exit code's provenance: a normal `exit(n)` reports
+/// `CLD_EXITED` with `n`, and termination by signal reports `CLD_KILLED` with
+/// the signal number — the same split `wait4` uses for the status word.
+pub(crate) fn child_exit_siginfo(pid: Pid, exit_code: u32) -> [u8; 32] {
+    /// Field offsets inside the prefix we hand to the signal queue.
+    const OFF_SIGNO: usize = 0;
+    const OFF_CODE: usize = 8;
+    const OFF_PID: usize = 16;
+    /// Field offsets that stay zero on purpose.
+    const OFF_ERRNO: usize = 4;
+    const OFF_UID: usize = 20;
+    const OFF_STATUS: usize = 24;
+    /// `si_code` values from the Linux `SIGCHLD` arm.
+    const CLD_EXITED: u32 = 1;
+    const CLD_KILLED: u32 = 2;
+
+    let (code, status) = if exit_code & SIGNAL_EXIT_FLAG != 0 {
+        (CLD_KILLED, exit_code & 0x7f)
+    } else {
+        (CLD_EXITED, exit_code & 0xff)
+    };
+    let mut info = [0u8; 32];
+    let mut put = |at: usize, value: u32| info[at..at + 4].copy_from_slice(&value.to_ne_bytes());
+    put(OFF_SIGNO, SIGCHLD as u32);
+    put(OFF_ERRNO, 0);
+    put(OFF_CODE, code);
+    put(OFF_PID, pid.0);
+    // No user identity is modelled, so `si_uid` stays 0 (root), as on a
+    // single-user embedded boot.
+    put(OFF_UID, 0);
+    put(OFF_STATUS, status);
+    info
+}
+
+/// Tell `parent` that its child `pid` just committed zombie.
+///
+/// POSIX makes `SIGCHLD`'s default disposition "ignore", and this kernel drops
+/// an ignored signal when it reaches the delivery path — so for a parent that
+/// has neither a handler nor the signal blocked, queuing one would only leave a
+/// pending bit nobody reads, and would turn an unrelated blocking `wait4` into
+/// `-EINTR`. Skipping exactly that case is not a shortcut: it is the same
+/// observable behaviour with none of the side effects.
+///
+/// The signal is queued when the parent could actually observe it:
+///
+/// * a real handler is installed — it runs at the next return to user mode;
+/// * `SIGCHLD` is in `sigmask` — the "block it and wait synchronously" idiom
+///   (`sigtimedwait`/`sigwait`) that never installs a handler;
+/// * `sigsuspend`/`sigtimedwait` users get the wake-up for free, because the
+///   queue path pokes the same waker those calls sleep on.
+///
+/// `SIG_IGN` skips unconditionally: Linux auto-reaps in that case, this kernel
+/// keeps the zombie for `wait4`, and inventing a notification the program
+/// declared it does not want would only add a wake-up.
+fn report_child_exit(parent: &Process, pid: Pid, exit_code: u32) {
+    let (handler, blocked) = {
+        let sig = parent.signal().irqsave_lock();
+        (
+            sig.sigaction[SIGCHLD as usize].sa_handler,
+            sig.sigmask & signal_bit(SIGCHLD) != 0,
+        )
+    };
+    if handler == SIG_IGN_HANDLER {
+        return;
+    }
+    if handler == SIG_DFL_HANDLER && !blocked {
+        return;
+    }
+    queue_pending_signal_with_info(parent, SIGCHLD, child_exit_siginfo(pid, exit_code));
+}
+
 /// Queue `signo` on the process with `pid`, if it exists.
 pub(crate) fn queue_pending_signal_to_pid_with_info(pid: u32, signo: i32, info: [u8; 32]) -> bool {
     let Some(proc) = ProcessManager::get().process_table().get(Pid(pid)) else {
@@ -583,6 +668,11 @@ impl ProcessManager {
             proc.close_files();
             if let Some(parent) = proc.parent() {
                 parent.wake_all_waiters();
+                // POSIX: a child's death notifies the parent. Queued after the
+                // wake so a `wait4` that is about to be interrupted already
+                // sees the pending bit; the zombie itself is untouched, so the
+                // notification never races the reap.
+                report_child_exit(&parent, pid, exit_code);
             }
         }
         if proc.has_no_threads() {
@@ -1121,6 +1211,28 @@ mod tests {
     // when such a thread is dropped un-run.
     extern "C" fn never_run_entry() {
         unreachable!("test-only thread must never be scheduled");
+    }
+
+    /// The `SIGCHLD` payload has to match the layout a userspace `siginfo_t`
+    /// reader assumes, otherwise every field after `si_code` is shifted. Pin
+    /// both `si_code` arms: normal exit, and death by signal.
+    #[test]
+    fn child_exit_siginfo_matches_the_asm_generic_layout() {
+        fn word(info: &[u8; 32], at: usize) -> u32 {
+            u32::from_ne_bytes(info[at..at + 4].try_into().unwrap())
+        }
+
+        let exit = child_exit_siginfo(Pid(42), 7);
+        assert_eq!(word(&exit, 0), 17, "si_signo");
+        assert_eq!(word(&exit, 4), 0, "si_errno");
+        assert_eq!(word(&exit, 8), 1, "si_code = CLD_EXITED");
+        assert_eq!(word(&exit, 16), 42, "si_pid");
+        assert_eq!(word(&exit, 20), 0, "si_uid");
+        assert_eq!(word(&exit, 24), 7, "si_status");
+
+        let killed = child_exit_siginfo(Pid(43), SIGNAL_EXIT_FLAG | 9);
+        assert_eq!(word(&killed, 8), 2, "si_code = CLD_KILLED");
+        assert_eq!(word(&killed, 24), 9, "si_status = the signal number");
     }
 
     #[test]
