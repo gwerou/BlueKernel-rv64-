@@ -198,17 +198,21 @@ static ALT_SP: AtomicUsize = AtomicUsize::new(0);
 static ALT_ONSTACK: AtomicUsize = AtomicUsize::new(0);
 static ALT_SET_RET: AtomicUsize = AtomicUsize::new(0);
 
-/// Spin (through syscalls, so every iteration gives the kernel a return-to-user
-/// path) until `counter` reaches `want`. Delivery is asynchronous: the handler
-/// runs on the first trap return after the notification is queued, which may be
-/// the `wait4` that reaped the child or the next unrelated syscall, so a test
-/// that reads the counter straight after the syscall is racing the injection.
+/// Spin until `counter` reaches `want`, handing the kernel a return-to-user path
+/// on every iteration.
+///
+/// Delivery is asynchronous: the handler runs on the first trap return after
+/// the notification is queued. When the thread was parked inside a blocking
+/// syscall, that return is the *next* syscall rather than the one that woke it,
+/// so reading the counter straight after `wait4` races the injection. `GetPid`
+/// is the cheapest syscall that cannot fail — in particular it never reports
+/// `EINTR`, unlike `clock_nanosleep`, which the pending signal does interrupt.
 fn wait_for_hits(counter: &AtomicUsize, want: usize) -> bool {
-    for _ in 0..500 {
+    for _ in 0..10_000 {
         if counter.load(Ordering::SeqCst) >= want {
             return true;
         }
-        sleep_ms(1);
+        unsafe { raw_syscall(NR::GetPid as usize, 0, 0, 0) };
     }
     counter.load(Ordering::SeqCst) >= want
 }
@@ -1432,8 +1436,12 @@ fn test_sigchld() {
     if status != 9 << 8 {
         fail_code(b"sigchld ignored reap status", status as isize);
     }
-    // Give a would-be notification every chance to arrive; none may.
-    sleep_ms(20);
+    // Give a would-be notification every chance to arrive; none may. Same
+    // syscall-per-iteration loop, bounded, so a notification that was queued by
+    // mistake would be delivered here and counted.
+    for _ in 0..10_000 {
+        unsafe { raw_syscall(NR::GetPid as usize, 0, 0, 0) };
+    }
     if CHLD_HITS.load(Ordering::SeqCst) != 0 {
         fail_code(
             b"sigchld ignored but delivered",
