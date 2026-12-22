@@ -119,7 +119,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--qemu-cpu",
         default="",
-        help="QEMU `-cpu` model for the runner; empty keeps the machine default")
+        help="QEMU `-cpu` model for the runner; empty keeps the machine default"
+    )
     args = parser.parse_args(argv)
     try:
         Profile(args.board, args.build_type, args.syscall_mode).validate()
@@ -130,7 +131,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    profile = Profile(args.board, args.build_type, args.syscall_mode,
+    profile = Profile(args.board,
+                      args.build_type,
+                      args.syscall_mode,
                       qemu_cpu=args.qemu_cpu)
     return run_profile(profile)
 
