@@ -1343,6 +1343,53 @@ fn test_wait4() {
         fail(b"wait4 all reaped echild");
     }
     write_all(1, b"abi-demo: wait4 ok\n");
+
+    // Blocking wait4 sleeps on the process waiter queue and must be
+    // interruptible: a caught SIGUSR1 wakes it with -EINTR, and a second
+    // wait4 then blocks until the child exits normally.
+    let parent_pid = getpid() as i32;
+    USR1_HITS.store(0, Ordering::SeqCst);
+    let act = SigAction {
+        handler: usr1_handler as *const () as usize,
+        flags: 0,
+        restorer: restorer(),
+        mask: 0,
+    };
+    if sigaction_install(SIGUSR1, &act, None) != 0
+        || sigprocmask_how(SIG_SETMASK, Some(0), None) != 0
+    {
+        fail(b"wait4 install usr1");
+    }
+    let intr = unsafe { raw_syscall(NR::Fork as usize, 0, 0, 0) } as isize;
+    if intr < 0 {
+        fail(b"wait4 fork eintr child");
+    }
+    if intr == 0 {
+        sleep_ms(50);
+        if kill_syscall(parent_pid, SIGUSR1) != 0 {
+            exit(99);
+        }
+        sleep_ms(200);
+        exit(0);
+    }
+    unsafe { core::ptr::write_volatile(&mut status, 0) };
+    let r = wait4_syscall(intr, &mut status, 0);
+    if r != -EINTR || USR1_HITS.load(Ordering::SeqCst) != 1 {
+        fail_code(b"wait4 eintr", r);
+    }
+    unsafe { core::ptr::write_volatile(&mut status, 0) };
+    let r = wait4_syscall(intr, &mut status, 0);
+    if r != intr || status != 0 {
+        fail_code(b"wait4 after eintr", r);
+    }
+    let dfl = SigAction {
+        handler: 0,
+        flags: 0,
+        restorer: 0,
+        mask: 0,
+    };
+    let _ = sigaction_install(SIGUSR1, &dfl, None);
+    write_all(1, b"abi-demo: wait4 blocking ok\n");
 }
 
 fn pread_syscall(fd: usize, buf: *mut u8, len: usize, off: i64) -> isize {
