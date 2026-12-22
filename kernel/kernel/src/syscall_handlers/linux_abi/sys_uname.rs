@@ -57,6 +57,7 @@ fn put(field: &mut [u8], value: &str) {
     let bytes = value.as_bytes();
     let len = bytes.len().min(FIELD - 1);
     field[..len].copy_from_slice(&bytes[..len]);
+    field[len] = 0;
 }
 
 pub fn do_uname(out: usize) -> isize {
