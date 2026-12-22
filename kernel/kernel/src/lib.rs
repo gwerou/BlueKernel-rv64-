@@ -52,6 +52,7 @@ extern crate alloc;
 /// Kernel identity reported by `/proc/version` and the boot dashboard.
 pub const KERNEL_VERSION: &str = "BlueKernel 0.1.0";
 
+pub mod accel;
 pub mod allocator;
 pub mod arch;
 #[cfg(kernel_async)]

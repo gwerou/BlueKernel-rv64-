@@ -226,14 +226,18 @@ fn report_isa() {
     {
         let recorded = crate::arch::riscv::isa::record_dtb_isa();
         let multi = crate::arch::riscv::isa::dtb_multi_set();
+        // The extension set decides which bodies the string/byte scanners run,
+        // so the switch is thrown here — before any user program can call one.
+        let accel = crate::arch::riscv::isa::enable_accel();
         crate::kearly_println!(
-            "[board] isa: {} ({}, dtb isa {})",
+            "[board] isa: {} ({}, zbb-accel {}, dtb isa {})",
             crate::arch::riscv::isa::profile_brief(isa, multi),
             if recorded {
                 "from dtb"
             } else {
                 "no dtb string"
             },
+            if accel { "on" } else { "off" },
             crate::arch::riscv::isa::dtb_isa_string()
                 .as_deref()
                 .unwrap_or("-")
