@@ -356,6 +356,12 @@ pub fn pwrite(fd: i32, buf: *const u8, count: usize, offset: i64) -> isize {
     }
 }
 
+/// Create an anonymous pipe (`pipe2(2)`), installing both descriptors in the
+/// calling process's fd table.
+pub fn pipe2(fds: *mut c_int, flags: c_int) -> c_int {
+    crate::vfs::pipe::pipe2(fds, flags)
+}
+
 pub fn ioctl(fd: c_int, request: c_ulong, arg: *mut c_void) -> c_int {
     let file_ops = {
         current_fd!(fd_manager, err: -libc::EBADF);
@@ -1610,6 +1616,49 @@ mod tests {
         assert_eq!(close(fd), code::EOK.to_errno());
         assert_eq!(unlink(TEST_PATH), code::EOK.to_errno());
         assert_eq!(rmdir(TEST_DIR), code::EOK.to_errno());
+    }
+
+    #[test]
+    fn test_pipe2_roundtrip_eof_and_errors() {
+        let mut fds = [-1 as c_int; 2];
+        // Invalid flag bits are rejected before any descriptor is installed.
+        assert_eq!(pipe2(fds.as_mut_ptr(), 0x1), -libc::EINVAL);
+        assert_eq!(pipe2(core::ptr::null_mut(), 0), -libc::EFAULT);
+
+        assert_eq!(pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK), 0);
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        assert!(read_fd >= 3 && write_fd >= 3 && read_fd != write_fd);
+
+        // Empty non-blocking reads report EAGAIN while a writer exists.
+        let mut buf = [0u8; 8];
+        assert_eq!(read(read_fd, buf.as_mut_ptr(), 8), -libc::EAGAIN as isize);
+
+        let msg = b"hello pipe";
+        assert_eq!(write(write_fd, msg.as_ptr(), msg.len()), msg.len() as isize);
+        assert_eq!(read(read_fd, buf.as_mut_ptr(), 8), 8);
+        assert_eq!(&buf, b"hello pi");
+        assert_eq!(read(read_fd, buf.as_mut_ptr(), 8), 2);
+        assert_eq!(&buf[..2], b"pe");
+        assert_eq!(read(read_fd, buf.as_mut_ptr(), 8), -libc::EAGAIN as isize);
+
+        // Pipes cannot seek.
+        assert_eq!(lseek(read_fd, 0, libc::SEEK_SET), -libc::ESPIPE as i64);
+
+        // Once the last write end closes, buffered data stays readable and a
+        // drained pipe reports end of file.
+        assert_eq!(write(write_fd, b"!".as_ptr(), 1), 1);
+        assert_eq!(close(write_fd), 0);
+        assert_eq!(read(read_fd, buf.as_mut_ptr(), 8), 1);
+        assert_eq!(&buf[..1], b"!");
+        assert_eq!(read(read_fd, buf.as_mut_ptr(), 8), 0);
+        // Writing to a pipe with no readers fails with EPIPE.
+        assert_eq!(close(read_fd), 0);
+
+        assert_eq!(pipe2(fds.as_mut_ptr(), 0), 0);
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        assert_eq!(close(read_fd), 0);
+        assert_eq!(write(write_fd, b"x".as_ptr(), 1), -libc::EPIPE as isize);
+        assert_eq!(close(write_fd), 0);
     }
 
     #[test]

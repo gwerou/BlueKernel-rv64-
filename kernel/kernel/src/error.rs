@@ -43,6 +43,7 @@ pub mod code {
     pub const ENAMETOOLONG: super::Error = super::Error(-libc::ENAMETOOLONG);
     pub const EACCES: super::Error = super::Error(-libc::EACCES);
     pub const ESPIPE: super::Error = super::Error(-libc::ESPIPE);
+    pub const EPIPE: super::Error = super::Error(-libc::EPIPE);
     pub const EOVERFLOW: super::Error = super::Error(-libc::EOVERFLOW);
     pub const ELOOP: super::Error = super::Error(-libc::ELOOP);
     pub const EXDEV: super::Error = super::Error(-libc::EXDEV);
