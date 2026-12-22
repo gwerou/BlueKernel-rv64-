@@ -189,6 +189,430 @@ impl fmt::Display for Isa {
     }
 }
 
+/// A multi-letter extension this kernel can name.
+///
+/// The list is deliberately short: every entry here is one the kernel either
+/// uses, or has to reason about when deciding which application profile the
+/// hart implements. An unknown name in a device tree is not an error — the
+/// string may describe a newer hart than this kernel — it is simply not
+/// remembered.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Multi {
+    Zicsr,
+    Zifencei,
+    Zicntr,
+    Zihpm,
+    Zba,
+    Zbb,
+    Zbs,
+    Zicond,
+    Zfh,
+    Zfhmin,
+    Zvbb,
+    Zvbc,
+    Zvkb,
+    Zvknhb,
+    Sstc,
+    Svpbmt,
+    Svinval,
+    Svade,
+    Svvptc,
+}
+
+impl Multi {
+    const fn slot(self) -> u32 {
+        match self {
+            Self::Zicsr => 0,
+            Self::Zifencei => 1,
+            Self::Zicntr => 2,
+            Self::Zihpm => 3,
+            Self::Zba => 4,
+            Self::Zbb => 5,
+            Self::Zbs => 6,
+            Self::Zicond => 7,
+            Self::Zfh => 8,
+            Self::Zfhmin => 9,
+            Self::Zvbb => 10,
+            Self::Zvbc => 11,
+            Self::Zvkb => 12,
+            Self::Zvknhb => 13,
+            Self::Sstc => 14,
+            Self::Svpbmt => 15,
+            Self::Svinval => 16,
+            Self::Svade => 17,
+            Self::Svvptc => 18,
+        }
+    }
+
+    const fn bit(self) -> u32 {
+        1 << self.slot()
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Zicsr => "zicsr",
+            Self::Zifencei => "zifencei",
+            Self::Zicntr => "zicntr",
+            Self::Zihpm => "zihpm",
+            Self::Zba => "zba",
+            Self::Zbb => "zbb",
+            Self::Zbs => "zbs",
+            Self::Zicond => "zicond",
+            Self::Zfh => "zfh",
+            Self::Zfhmin => "zfhmin",
+            Self::Zvbb => "zvbb",
+            Self::Zvbc => "zvbc",
+            Self::Zvkb => "zvkb",
+            Self::Zvknhb => "zvknhb",
+            Self::Sstc => "sstc",
+            Self::Svpbmt => "svpbmt",
+            Self::Svinval => "svinval",
+            Self::Svade => "svade",
+            Self::Svvptc => "svvptc",
+        }
+    }
+}
+
+/// The multi-letter extensions a `riscv,isa` string named.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MultiSet {
+    bits: u32,
+}
+
+impl MultiSet {
+    pub const fn empty() -> Self {
+        Self { bits: 0 }
+    }
+
+    pub const fn contains(self, extension: Multi) -> bool {
+        self.bits & extension.bit() != 0
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.bits
+    }
+
+    /// Parse the multi-letter part of a `riscv,isa` string.
+    ///
+    /// The format is `rv64imafdc_zicsr1p0_zbb1p0`: a base with its single
+    /// letters, then one `_`-separated token per multi-letter extension, each
+    /// optionally carrying a version (`zba1p0`). Version suffixes are dropped —
+    /// the kernel cares whether the extension is there, and a newer revision of
+    /// `zba` is still `zba` — and names are matched case-insensitively because
+    /// device trees are written by hand.
+    pub fn parse_isa_string(raw: &str) -> Self {
+        let mut set = Self::empty();
+        for token in raw.split('_').skip(1) {
+            let name = strip_version(token);
+            for extension in ALL_MULTI {
+                if name.eq_ignore_ascii_case(extension.name()) {
+                    set.bits |= extension.bit();
+                }
+            }
+        }
+        set
+    }
+
+    /// The names in the set, space separated, in the spec's canonical order.
+    pub fn names(self) -> alloc::string::String {
+        let mut out = alloc::string::String::new();
+        for extension in ALL_MULTI {
+            if self.contains(extension) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(extension.name());
+            }
+        }
+        out
+    }
+}
+
+/// Every multi-letter extension the kernel can name, in canonical order.
+const ALL_MULTI: [Multi; 19] = [
+    Multi::Zicsr,
+    Multi::Zifencei,
+    Multi::Zicntr,
+    Multi::Zihpm,
+    Multi::Zba,
+    Multi::Zbb,
+    Multi::Zbs,
+    Multi::Zicond,
+    Multi::Zfh,
+    Multi::Zfhmin,
+    Multi::Zvbb,
+    Multi::Zvbc,
+    Multi::Zvkb,
+    Multi::Zvknhb,
+    Multi::Sstc,
+    Multi::Svpbmt,
+    Multi::Svinval,
+    Multi::Svade,
+    Multi::Svvptc,
+];
+
+/// `zba1p0` → `zba`, `zicsr` → `zicsr`.
+fn strip_version(token: &str) -> &str {
+    let end = token
+        .find(|c: char| c.is_ascii_digit())
+        .unwrap_or(token.len());
+    &token[..end]
+}
+
+/// An application-class profile from the RVA series.
+///
+/// The verdict is stated over what a hart can actually attest: `misa` reports
+/// single letters, and the device tree's `riscv,isa` reports the multi-letter
+/// ones. `Zicsr`, `Zifencei` and `Zicntr` are deliberately **not** required for
+/// the verdict even though the profiles mandate them: they were split out of
+/// the base `I` after the fact, so a hart that executes `csrr` happily may
+/// still report only `rv64imafdc`. The kernel states that assumption (it runs
+/// `csrr` at boot) instead of pretending to verify it.
+///
+/// The RVA23 verdict is therefore about the parts a kernel can observe and care
+/// about: the vector unit, the bit-manipulation baseline, and conditional
+/// moves.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Profile {
+    Rva20,
+    Rva22,
+    Rva23,
+}
+
+impl Profile {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Rva20 => "rva20u64",
+            Self::Rva22 => "rva22u64",
+            Self::Rva23 => "rva23u64",
+        }
+    }
+
+    /// Single-letter extensions the profile requires of the hart.
+    const fn singles(self) -> &'static [Extension] {
+        match self {
+            Self::Rva20 | Self::Rva22 => &[
+                Extension::I,
+                Extension::M,
+                Extension::A,
+                Extension::F,
+                Extension::D,
+                Extension::C,
+            ],
+            Self::Rva23 => &[
+                Extension::I,
+                Extension::M,
+                Extension::A,
+                Extension::F,
+                Extension::D,
+                Extension::C,
+                Extension::V,
+            ],
+        }
+    }
+
+    /// Multi-letter extensions the profile requires.
+    const fn multis(self) -> &'static [Multi] {
+        match self {
+            Self::Rva20 => &[],
+            Self::Rva22 => &[
+                Multi::Zba,
+                Multi::Zbb,
+                Multi::Zbs,
+                Multi::Zicond,
+                Multi::Zfh,
+            ],
+            Self::Rva23 => &[
+                Multi::Zba,
+                Multi::Zbb,
+                Multi::Zbs,
+                Multi::Zicond,
+                Multi::Zfh,
+                Multi::Zvbb,
+                Multi::Zvbc,
+                Multi::Zvkb,
+                Multi::Zvknhb,
+            ],
+        }
+    }
+
+    pub fn satisfied_by(self, isa: Isa, multi: MultiSet) -> bool {
+        if !isa.is_64_bit() {
+            return false;
+        }
+        if !self.singles().iter().all(|e| isa.has(*e)) {
+            return false;
+        }
+        self.multis().iter().all(|e| multi.contains(*e))
+    }
+
+    /// What a hart is missing for this profile, as a printable list.
+    ///
+    /// Empty means the profile is met; the same walk answers both "is it met"
+    /// and "what would it take", so the report can never disagree with the
+    /// verdict.
+    pub fn missing_for(self, isa: Isa, multi: MultiSet) -> alloc::string::String {
+        let mut out = alloc::string::String::new();
+        if !isa.is_64_bit() {
+            out.push_str("rv64 ");
+        }
+        for extension in self.singles() {
+            if !isa.has(*extension) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push(extension.letter());
+            }
+        }
+        for extension in self.multis() {
+            if !multi.contains(*extension) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(extension.name());
+            }
+        }
+        out
+    }
+}
+
+/// The highest profile this hart implements, or `None`.
+pub fn highest_profile(isa: Isa, multi: MultiSet) -> Option<Profile> {
+    [Profile::Rva23, Profile::Rva22, Profile::Rva20]
+        .into_iter()
+        .find(|p| p.satisfied_by(isa, multi))
+}
+
+/// Longest `riscv,isa` string kept for reporting.
+const ISA_STRING_MAX: usize = 128;
+
+/// The multi-letter view recorded once the device tree is readable.
+static DTB_ISA: crate::sync::spinlock::SpinLock<DtbIsa> =
+    crate::sync::spinlock::SpinLock::new(DtbIsa::empty());
+
+/// A `riscv,isa` string, stored as bytes so the report needs no allocation at
+/// the point of reading and no lock held while formatting.
+#[derive(Copy, Clone)]
+struct DtbIsa {
+    bytes: [u8; ISA_STRING_MAX],
+    len: usize,
+}
+
+impl DtbIsa {
+    const fn empty() -> Self {
+        Self {
+            bytes: [0; ISA_STRING_MAX],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        if self.len == 0 {
+            return None;
+        }
+        core::str::from_utf8(&self.bytes[..self.len]).ok()
+    }
+}
+
+/// Record the hart's `riscv,isa` string from the device tree.
+///
+/// `misa` cannot report multi-letter extensions, and the device tree is the
+/// only place a booted hart describes them. Reading it once at boot means the
+/// rest of the kernel — and `/proc/isa` — can ask a question that costs nothing.
+///
+/// Returns whether a string was found.
+pub fn record_dtb_isa() -> bool {
+    let addr = crate::arch::riscv::boot_dtb_addr();
+    if addr.is_null() {
+        return false;
+    }
+    // SAFETY: `a1` came from firmware and the tree stays valid for the kernel's
+    // lifetime; nothing here writes to it.
+    let Ok(fdt) = (unsafe { flat_device_tree::Fdt::from_ptr(addr) }) else {
+        return false;
+    };
+    let Some(raw) = fdt
+        .cpus()
+        .find_map(|cpu| cpu.property("riscv,isa").and_then(|p| p.as_str()))
+    else {
+        return false;
+    };
+    let bytes = raw.as_bytes();
+    let len = bytes.len().min(ISA_STRING_MAX);
+    let mut guard = DTB_ISA.irqsave_lock();
+    guard.bytes[..len].copy_from_slice(&bytes[..len]);
+    guard.len = len;
+    true
+}
+
+/// The recorded `riscv,isa` string, if the device tree had one.
+pub fn dtb_isa_string() -> Option<alloc::string::String> {
+    DTB_ISA
+        .irqsave_lock()
+        .as_str()
+        .map(alloc::string::ToString::to_string)
+}
+
+/// The multi-letter set the recorded string names.
+pub fn dtb_multi_set() -> MultiSet {
+    match dtb_isa_string() {
+        Some(raw) => MultiSet::parse_isa_string(&raw),
+        None => MultiSet::empty(),
+    }
+}
+
+/// A one-line profile verdict for the boot log: `rva20u64=yes rva22u64=no ...`.
+pub fn profile_brief(isa: Isa, multi: MultiSet) -> alloc::string::String {
+    let mut out = alloc::string::String::new();
+    for profile in [Profile::Rva20, Profile::Rva22, Profile::Rva23] {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(profile.name());
+        out.push('=');
+        out.push_str(if profile.satisfied_by(isa, multi) {
+            "yes"
+        } else {
+            "no"
+        });
+    }
+    out
+}
+
+/// What `/proc/isa` says: the hart, the tree's opinion, and the verdicts.
+///
+/// The two sources are printed side by side because they can disagree, and the
+/// disagreement is the interesting part: `misa` is the hardware's own answer,
+/// while `riscv,isa` is what firmware chose to describe.
+pub fn summary() -> alloc::string::String {
+    let isa = Isa::read();
+    let multi = dtb_multi_set();
+    let mut out = alloc::string::String::new();
+    out.push_str(&alloc::format!("isa: {}\n", isa));
+    match dtb_isa_string() {
+        Some(raw) => out.push_str(&alloc::format!("dtb-isa: {raw}\n")),
+        None => out.push_str("dtb-isa: unavailable\n"),
+    }
+    let names = multi.names();
+    out.push_str(&alloc::format!(
+        "multi: {}\n",
+        if names.is_empty() { "none" } else { names.as_str() }
+    ));
+    for profile in [Profile::Rva20, Profile::Rva22, Profile::Rva23] {
+        let missing = profile.missing_for(isa, multi);
+        if missing.is_empty() {
+            out.push_str(&alloc::format!("{}: yes\n", profile.name()));
+        } else {
+            out.push_str(&alloc::format!(
+                "{}: no (missing: {})\n",
+                profile.name(),
+                missing
+            ));
+        }
+    }
+    out
+}
+
 /// Delegate `time`, `cycle` and `instret` reads to U-mode (`mcounteren`).
 ///
 /// Zicntr is part of every RVA profile, and both Rust's `Instant` and glibc's
@@ -226,7 +650,7 @@ pub unsafe fn delegate_counters_to_user() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Extension, Isa};
+    use super::{highest_profile, profile_brief, Extension, Isa, Multi, MultiSet, Profile};
     use alloc::string::ToString;
     use blueos_test_macro::test;
 
@@ -312,6 +736,108 @@ mod tests {
         let thirty_two = Isa::from_bits(1usize << (usize::BITS - 2));
         assert!(!thirty_two.is_64_bit());
         assert!(thirty_two.to_string().starts_with("rv32"));
+    }
+
+    #[test]
+    fn multi_letters_are_parsed_from_the_tree_string() {
+        let set =
+            MultiSet::parse_isa_string("rv64imafdc_zicsr_zifencei_zba1p0_zbb1p0_zbs_zicond_zfh");
+        assert!(set.contains(Multi::Zicsr));
+        assert!(set.contains(Multi::Zifencei));
+        // `zba1p0` is still `zba`; the revision does not change the name.
+        assert!(set.contains(Multi::Zba));
+        assert!(set.contains(Multi::Zicond));
+        assert!(set.contains(Multi::Zfh));
+        assert!(!set.contains(Multi::Zvknhb));
+        assert!(!set.contains(Multi::Zihpm));
+    }
+
+    #[test]
+    fn multi_letters_are_matched_case_insensitively_and_unknown_names_ignored() {
+        // Device trees are hand-written; a newer hart may name extensions this
+        // kernel has never heard of, and that must not poison the parse.
+        let set = MultiSet::parse_isa_string("rv64imafdc_ZBA_Zbb_zfuturething_zvbb");
+        assert!(set.contains(Multi::Zba));
+        assert!(set.contains(Multi::Zbb));
+        assert!(set.contains(Multi::Zvbb));
+        assert_eq!(set.names(), "zba zbb zvbb");
+    }
+
+    #[test]
+    fn a_bare_base_string_has_no_multi_letters() {
+        // The common QEMU case: no `_` at all, so no multi-letter part exists.
+        assert_eq!(
+            MultiSet::parse_isa_string("rv64imafdcsu"),
+            MultiSet::empty()
+        );
+        assert_eq!(MultiSet::parse_isa_string(""), MultiSet::empty());
+    }
+
+    #[test]
+    fn rva20_needs_only_the_base_letters() {
+        let isa = Isa::from_bits(rv64gc_bits());
+        assert!(Profile::Rva20.satisfied_by(isa, MultiSet::empty()));
+        assert_eq!(
+            highest_profile(isa, MultiSet::empty()),
+            Some(Profile::Rva20)
+        );
+        // Without F/D it is not an application-class hart at all.
+        let no_fp = Isa::from_bits(rv64gc_bits() & !((1 << 5) | (1 << 3)));
+        assert!(!Profile::Rva20.satisfied_by(no_fp, MultiSet::empty()));
+    }
+
+    #[test]
+    fn rva22_needs_the_bit_manipulation_baseline() {
+        let isa = Isa::from_bits(rv64gc_bits());
+        let partial = MultiSet::parse_isa_string("rv64imafdc_zba_zbb_zbs_zfh");
+        assert!(!Profile::Rva22.satisfied_by(isa, partial));
+        assert_eq!(
+            Profile::Rva22.missing_for(isa, partial),
+            "zicond",
+            "the report must name exactly what is absent"
+        );
+
+        let full = MultiSet::parse_isa_string("rv64imafdc_zba_zbb_zbs_zicond_zfh");
+        assert!(Profile::Rva22.satisfied_by(isa, full));
+        assert_eq!(highest_profile(isa, full), Some(Profile::Rva22));
+    }
+
+    #[test]
+    fn rva23_needs_the_vector_unit_and_vector_crypto() {
+        let isa = Isa::from_bits(rv64gc_bits() | (1 << 21)); // + V
+        let scalar_only = MultiSet::parse_isa_string("rv64imafdcv_zba_zbb_zbs_zicond_zfh");
+        assert!(!Profile::Rva23.satisfied_by(isa, scalar_only));
+        assert_eq!(
+            Profile::Rva23.missing_for(isa, scalar_only),
+            "zvbb zvbc zvkb zvknhb"
+        );
+
+        let full =
+            MultiSet::parse_isa_string("rv64imafdcv_zba_zbb_zbs_zicond_zfh_zvbb_zvbc_zvkb_zvknhb");
+        assert!(Profile::Rva23.satisfied_by(isa, full));
+        assert_eq!(highest_profile(isa, full), Some(Profile::Rva23));
+        // A hart that meets RVA23 also meets the profiles below it.
+        assert!(Profile::Rva22.satisfied_by(isa, full));
+        assert!(Profile::Rva20.satisfied_by(isa, full));
+    }
+
+    #[test]
+    fn a_32_bit_hart_never_meets_a_u64_profile() {
+        let isa = Isa::from_bits(1usize << (usize::BITS - 2));
+        assert_eq!(highest_profile(isa, MultiSet::empty()), None);
+        assert_eq!(
+            Profile::Rva20.missing_for(isa, MultiSet::empty()),
+            "rv64 imafdc"
+        );
+    }
+
+    #[test]
+    fn brief_says_all_three_verdicts() {
+        let isa = Isa::from_bits(rv64gc_bits());
+        assert_eq!(
+            profile_brief(isa, MultiSet::empty()),
+            "rva20u64=yes rva22u64=no rva23u64=no"
+        );
     }
 
     #[test]

@@ -14,6 +14,7 @@
 
 mod cmdline;
 mod interrupts;
+mod isa;
 mod memory_info;
 mod stat;
 mod task;
@@ -22,6 +23,7 @@ mod version;
 
 use cmdline::KernelCmdline;
 use interrupts::Interrupts;
+use isa::IsaFile;
 use memory_info::MemoryInfo;
 use stat::SystemStat;
 use task::ProcTaskFile;
@@ -148,6 +150,7 @@ impl ProcFileSystem {
         self.root.create_interrupts_file("interrupts")?;
         self.root.create_uptime_file("uptime")?;
         self.root.create_version_file("version")?;
+        self.root.create_isa_file("isa")?;
 
         // not support process yet, use thread info instead. and put all threads in /proc
         let mut global_queue_visitor = GlobalQueueVisitor::new();
@@ -324,6 +327,16 @@ impl ProcDir {
         }
         let ino = self.base.fs.upgrade().unwrap().alloc_inode_no();
         let inode = ProcFile::new(Version {}, ino, self.base.fs.clone(), true) as Arc<dyn InodeOps>;
+        self.insert(name, inode.clone());
+        Ok(inode)
+    }
+
+    pub fn create_isa_file(&self, name: &str) -> Result<Arc<dyn InodeOps>, Error> {
+        if name.len() > NAME_MAX {
+            return Err(code::ENAMETOOLONG);
+        }
+        let ino = self.base.fs.upgrade().unwrap().alloc_inode_no();
+        let inode = ProcFile::new(IsaFile {}, ino, self.base.fs.clone(), true) as Arc<dyn InodeOps>;
         self.insert(name, inode.clone());
         Ok(inode)
     }
