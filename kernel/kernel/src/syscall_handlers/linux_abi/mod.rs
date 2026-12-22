@@ -21,6 +21,7 @@ pub(super) mod sys_munmap;
 pub(super) mod sys_openat;
 pub(super) mod sys_read;
 pub(super) mod sys_stat;
+pub(super) mod sys_time;
 pub(super) mod sys_uname;
 pub(super) mod sys_write;
 pub(super) mod sys_writev;
@@ -30,3 +31,8 @@ pub(super) mod sys_writev;
 // what it names.
 pub(crate) use sys_identity::{sys_getpid, sys_gettid, sys_set_robust_list, sys_set_tid_address};
 pub(crate) use sys_stat::{sys_fstat, sys_newfstatat};
+// The time family shares one module for the same reason: one staged copy in,
+// one staged copy out, five numbers.
+pub(crate) use sys_time::{
+    sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_gettimeofday, sys_nanosleep,
+};

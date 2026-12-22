@@ -198,6 +198,10 @@ fn openat_smoke() -> u32 {
     if described != 0 {
         return 0x5354_0000 | described;
     }
+    let timed = time_smoke();
+    if timed != 0 {
+        return 0x5449_0000 | timed;
+    }
 
     let fb = openat(b"/dev/fb0\0");
     if fb >= 0 {
@@ -602,6 +606,200 @@ fn stat_smoke() -> u32 {
     // already held.
     if i32_at(&by_fd, OFF_BLKSIZE) <= 0 {
         return 9;
+    }
+    0
+}
+
+/// Nanoseconds in a second.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+const NS_PER_SEC: i64 = 1_000_000_000;
+
+/// `struct timespec` as two little-endian i64 words.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn timespec_bytes(buffer: &mut [u8; 16], seconds: i64, nanos: i64) {
+    let mut index = 0;
+    while index < 8 {
+        buffer[index] = (seconds >> (index * 8)) as u8;
+        buffer[index + 8] = (nanos >> (index * 8)) as u8;
+        index += 1;
+    }
+}
+
+/// The instant a `struct timespec` buffer names, in nanoseconds.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn timespec_ns(buffer: &[u8]) -> i64 {
+    i64_at(buffer, 0)
+        .saturating_mul(NS_PER_SEC)
+        .saturating_add(i64_at(buffer, 8))
+}
+
+/// The time family proof: a clock that moves, a resolution that is a real
+/// number, and a sleep that actually sleeps for what it was asked.
+///
+/// The interesting assertion is the elapsed one. A kernel that answered
+/// `nanosleep` by returning `0` without blocking would pass every other check
+/// here — the clock would still advance across the two reads, because time
+/// passes anyway — but the elapsed interval would be microseconds instead of
+/// the requested milliseconds. The check therefore requires at least three
+/// quarters of the request (one tick of slack on a clock that rounds sleeps up)
+/// and refuses anything absurd in the other direction.
+///
+/// `0` means pass; the caller folds a failure into `0x5449_0000 | code`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn time_smoke() -> u32 {
+    /// The Linux numbers this step drives.
+    const CLOCK_GETTIME: usize = 113;
+    const CLOCK_GETRES: usize = 114;
+    const CLOCK_NANOSLEEP: usize = 115;
+    const NANOSLEEP: usize = 101;
+    const GETTIMEOFDAY: usize = 169;
+    /// `CLOCK_REALTIME`, `CLOCK_MONOTONIC` and `TIMER_ABSTIME`.
+    const CLOCK_MONOTONIC: usize = 1;
+    const TIMER_ABSTIME: usize = 1;
+    /// `EINVAL`, as the negative value a raw syscall returns.
+    const EINVAL: isize = -22;
+    /// The requested sleep: long enough to be unmistakably a sleep, short
+    /// enough that the boot check barely notices it.
+    const SLEEP_NS: i64 = 20_000_000;
+
+    // 1. A monotonic read, and only the 16 bytes the struct owns.
+    let mut now = [0xa5u8; 24];
+    let read = bk_syscall!(CLOCK_GETTIME, CLOCK_MONOTONIC, now.as_mut_ptr() as usize) as isize;
+    if read != 0 {
+        return 1 | (((-read) as u32 & 0xff) << 8);
+    }
+    if now[16..].iter().any(|b| *b != 0xa5) {
+        return 2;
+    }
+    let started = timespec_ns(&now);
+    if started <= 0 {
+        return 3;
+    }
+
+    // 2. The resolution is a tick: a positive number no larger than a second.
+    let mut resolution = [0u8; 16];
+    let asked = bk_syscall!(
+        CLOCK_GETRES,
+        CLOCK_MONOTONIC,
+        resolution.as_mut_ptr() as usize
+    ) as isize;
+    if asked != 0 {
+        return 4 | (((-asked) as u32 & 0xff) << 8);
+    }
+    let resolution_ns = timespec_ns(&resolution);
+    if resolution_ns <= 0 || resolution_ns > NS_PER_SEC {
+        return 5;
+    }
+
+    // 3. A relative sleep, measured on both sides.
+    let mut request = [0u8; 16];
+    timespec_bytes(&mut request, SLEEP_NS / NS_PER_SEC, SLEEP_NS % NS_PER_SEC);
+    let mut before = [0u8; 16];
+    let _ = bk_syscall!(CLOCK_GETTIME, CLOCK_MONOTONIC, before.as_mut_ptr() as usize);
+    let slept = bk_syscall!(NANOSLEEP, request.as_ptr() as usize, 0usize) as isize;
+    if slept != 0 {
+        return 6 | (((-slept) as u32 & 0xff) << 8);
+    }
+    let mut after = [0u8; 16];
+    let _ = bk_syscall!(CLOCK_GETTIME, CLOCK_MONOTONIC, after.as_mut_ptr() as usize);
+    let elapsed = timespec_ns(&after).saturating_sub(timespec_ns(&before));
+    if elapsed < SLEEP_NS / 4 * 3 {
+        // Returned without waiting: the elapsed time is the failure code.
+        return 7 | (((elapsed / 1_000_000) as u32 & 0xff) << 8);
+    }
+    if elapsed > 2 * NS_PER_SEC {
+        return 8;
+    }
+
+    // 4. An absolute deadline already in the past returns at once.
+    let mut past = [0u8; 16];
+    timespec_bytes(&mut past, 0, 1);
+    let early = bk_syscall!(
+        CLOCK_NANOSLEEP,
+        CLOCK_MONOTONIC,
+        TIMER_ABSTIME,
+        past.as_ptr() as usize,
+        0usize
+    ) as isize;
+    if early != 0 {
+        return 9 | (((-early) as u32 & 0xff) << 8);
+    }
+
+    // 5. `gettimeofday` agrees with the wall clock it reports.
+    let mut tv = [0u8; 16];
+    let wall = bk_syscall!(GETTIMEOFDAY, tv.as_mut_ptr() as usize, 0usize) as isize;
+    if wall != 0 {
+        return 10 | (((-wall) as u32 & 0xff) << 8);
+    }
+    let usec = i64_at(&tv, 8);
+    if !(0..1_000_000).contains(&usec) {
+        return 11;
+    }
+
+    // 6. An id the kernel does not know is refused, not answered with
+    //    whichever clock was closest.
+    let mut junk = [0u8; 16];
+    let refused = bk_syscall!(CLOCK_GETTIME, 99usize, junk.as_mut_ptr() as usize) as isize;
+    if refused != EINVAL {
+        return 12;
+    }
+
+    seed_clock_marker(elapsed)
+}
+
+/// Write the measured sleep to the console as `clock ok <ms>ms`.
+///
+/// The boot checker counts that line, which is what puts the number in the CI
+/// log: the exit code says the step passed, this says how long it took. A
+/// runner without a serial console skips the marker rather than failing.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn seed_clock_marker(elapsed_ns: i64) -> u32 {
+    /// `write(2)` and `close(2)` on the RISC-V / asm-generic table.
+    const WRITE: usize = 64;
+    const CLOSE: usize = 57;
+    /// `O_RDWR`: the console is only written to here.
+    const O_RDWR: usize = 2;
+
+    let fd = openat_with(b"/dev/ttyS0\0", O_RDWR);
+    if fd == -2 {
+        return 0;
+    }
+    if fd < 0 {
+        return 13;
+    }
+    let mut line = [0u8; 32];
+    let mut len = 0;
+    let mut index = 0;
+    while index < 9 {
+        line[len] = b"clock ok "[index];
+        len += 1;
+        index += 1;
+    }
+    let mut milliseconds = (elapsed_ns / 1_000_000) as u64;
+    let mut digits = [0u8; 20];
+    let mut count = 0;
+    if milliseconds == 0 {
+        digits[0] = b'0';
+        count = 1;
+    }
+    while milliseconds > 0 {
+        digits[count] = b'0' + (milliseconds % 10) as u8;
+        milliseconds /= 10;
+        count += 1;
+    }
+    while count > 0 {
+        count -= 1;
+        line[len] = digits[count];
+        len += 1;
+    }
+    line[len] = b'm';
+    line[len + 1] = b's';
+    line[len + 2] = b'\n';
+    len += 3;
+    let written = bk_syscall!(WRITE, fd as usize, line.as_ptr() as usize, len) as isize;
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    if written != len as isize {
+        return 14;
     }
     0
 }
