@@ -746,32 +746,47 @@ define_syscall_handler!(application_finish_exit() -> c_long {
 /// records the signal number in the low 7 bits (`WIFSIGNALED`). A null
 /// `status_ptr` discards the status, but the child is still reaped.
 ///
-/// Blocks by yielding and re-scanning the child set, so a wildcard wait sees
-/// whichever child exits first; an exit committed mid-scan is observed on the
-/// next round.
+/// When no matching child has exited and `WNOHANG` is clear, the calling
+/// thread sleeps on the caller process's waiter queue rather than spinning on
+/// `yield_me`. A child exiting wakes the parent's queue; a deliverable
+/// pending signal also wakes it and the syscall returns `-EINTR`. The child
+/// scan runs while holding the same waiter-queue lock that the wake paths
+/// take before the thread is parked, so an exit/signal arriving between the
+/// scan and `suspend_me_for` cannot be lost.
 #[cfg(all(enable_process, any(target_arch = "riscv64", target_arch = "aarch64")))]
 fn waitpid_impl(pid: c_int, status_ptr: *mut c_int, options: c_int) -> core::ffi::c_long {
     use crate::{
         process::{Pid, Process, ProcessManager, ProcessState, SIGNAL_EXIT_FLAG},
-        scheduler,
+        scheduler::{self, wait_queue, InsertMode, WaitEntry},
+        thread::PendRef,
+        time::Tick,
+        types::Arc as TinyArc,
+        with_iou,
     };
     use alloc::sync::Arc;
-    use libc::{c_long, ECHILD, EINVAL, EPERM};
+    use core::ops::DerefMut;
+    use libc::{c_long, ECHILD, EINTR, EINVAL, EPERM};
 
     const WNOHANG: c_int = 1;
 
     if options & !WNOHANG != 0 {
-        return (EINVAL as i64).wrapping_neg();
+        return (EINVAL as c_long).wrapping_neg();
     }
     let Some(caller) = crate::process::current_process() else {
-        return (EPERM as i64).wrapping_neg();
+        return (EPERM as c_long).wrapping_neg();
     };
     // No process groups exist, so a pgid selector can never match a child.
     if pid < -1 {
-        return (ECHILD as i64).wrapping_neg();
+        return (ECHILD as c_long).wrapping_neg();
     }
+    let this_thread = scheduler::current_thread();
 
     loop {
+        // Hold the waiter-queue lock across the child scan: every wake
+        // (child zombie, queued signal) takes this lock before queueing a
+        // waiter ready, so once we insert + suspend under the guard no
+        // transition can slip through between observation and sleep.
+        let mut wq = caller.wait_queue();
         let mut candidates: alloc::vec::Vec<Arc<Process>> = alloc::vec::Vec::new();
         if pid > 0 {
             if let Some(child) = caller.child(Pid(pid as u32)) {
@@ -781,13 +796,15 @@ fn waitpid_impl(pid: c_int, status_ptr: *mut c_int, options: c_int) -> core::ffi
             caller.for_each_child(|child| candidates.push(Arc::clone(child)));
         }
         if candidates.is_empty() {
-            return (ECHILD as i64).wrapping_neg();
+            return (ECHILD as c_long).wrapping_neg();
         }
 
-        for child in &candidates {
-            if child.state() != ProcessState::Zombie {
-                continue;
-            }
+        if let Some(zombie) = candidates
+            .iter()
+            .find(|child| child.state() == ProcessState::Zombie)
+        {
+            let child = Arc::clone(zombie);
+            drop(wq);
             let code = child.exit_code().unwrap_or(0);
             // Signal death: `exit_code` carries SIGNAL_EXIT_FLAG | signo.
             // Normal exit: low byte of the status, shifted into bits 8..15.
@@ -805,22 +822,46 @@ fn waitpid_impl(pid: c_int, status_ptr: *mut c_int, options: c_int) -> core::ffi
                 if let Err(e) =
                     crate::mm::user_access::copy_to_user(root, status_ptr as usize, &bytes)
                 {
-                    return (e.to_errno() as i64).wrapping_neg();
+                    return (e.to_errno() as c_long).wrapping_neg();
                 }
             }
             let child_pid = child.pid();
             let _ = ProcessManager::get().reap_zombie(child_pid);
-            return core::ffi::c_long::from(child_pid.0);
+            return c_long::from(child_pid.0);
         }
 
+        // No zombie is ready. If a deliverable signal is pending, report
+        // EINTR instead of sleeping; on return to user mode the signal frame
+        // is built and the handler runs. Only signals not masked by the
+        // process's current sigmask count, matching POSIX wait interruption.
+        {
+            let sig = caller.signal().irqsave_lock();
+            let pending = sig.sigpending & !sig.sigmask;
+            if pending != 0 {
+                return (EINTR as c_long).wrapping_neg();
+            }
+        }
         if options & WNOHANG != 0 {
             return 0;
         }
-        // No child has exited yet: let runnable children run (they may be
-        // about to retire), then re-scan. A child that exited while we were
-        // scanning is already a Zombie in the snapshot above, so the only
-        // missed exit is one that commits during this yield — caught next.
-        scheduler::yield_me();
+
+        with_iou!(|borrowed_wait_entry| {
+            let mut wait_entry = WaitEntry::new(this_thread.clone());
+            borrowed_wait_entry =
+                wait_queue::insert(wq.deref_mut(), &mut wait_entry, InsertMode::InsertToEnd)
+                    .unwrap();
+            // Make the waiter queue reachable from `release_pending_blocker`
+            // in case this thread dies while parked.
+            let _old = this_thread.replace_pending_blocker(Some(TinyArc::new(
+                PendRef::ProcessWait(Arc::clone(&caller)),
+            )));
+            let _ = scheduler::suspend_me_for(Tick::MAX, Some(wq));
+            // Resumed: re-lock the queue, unlink our entry, clear the host
+            // reference. (Wake only marks us READY; unlinking is our job.)
+            wq = caller.wait_queue();
+            borrowed_wait_entry = wq.pop(borrowed_wait_entry).unwrap();
+            let _old = this_thread.replace_pending_blocker(None);
+        });
     }
 }
 

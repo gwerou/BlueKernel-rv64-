@@ -42,7 +42,7 @@ use crate::{
 };
 use alloc::boxed::Box;
 #[cfg(enable_process)]
-use alloc::sync::Weak;
+use alloc::sync::{Arc as ProcessArc, Weak};
 use core::{
     alloc::Layout,
     cell::Cell,
@@ -80,6 +80,10 @@ pub enum PendRef {
         mq: Arc<MessageQueue>,
         dir: u8,
     },
+    /// Thread blocked in `wait4`/`waitpid` on the given process's waiter
+    /// queue (the process whose children it is waiting for).
+    #[cfg(enable_process)]
+    ProcessWait(ProcessArc<Process>),
 }
 
 pub enum Entry {
@@ -669,6 +673,8 @@ impl Thread {
                 PendRef::Mq { mq, dir } => {
                     Self::detach_wait_entry(&mut mq.pend_queue_of(*dir as usize), th)
                 }
+                #[cfg(enable_process)]
+                PendRef::ProcessWait(proc) => Self::detach_wait_entry(&mut proc.wait_queue(), th),
             }
             let _old = th.replace_pending_blocker(None);
         }

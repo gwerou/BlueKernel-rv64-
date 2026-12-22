@@ -19,10 +19,7 @@ use crate::vfs::fd_manager::FdManager;
 use crate::{
     error::Error,
     mm::address_space::AddressSpace,
-    scheduler::{
-        self,
-        wait_queue::{WaitEntry, WaitQueue},
-    },
+    scheduler::{self, wait_queue::WaitQueue},
     sync::SpinLock,
     thread::{Thread, ThreadList, ThreadNode},
 };
@@ -438,6 +435,10 @@ fn queue_pending_signal_with_payload(proc: &Process, signo: i32, info: Option<[u
         }
         sig.sigpending |= bit;
     }
+    // A thread inside this process may be parked in wait4(), which must
+    // return -EINTR when a deliverable signal arrives. Wake waiters before
+    // touching the atomic waker used by sigsuspend/sigtimedwait.
+    proc.wake_all_waiters();
     proc.signal_waker().fetch_add(1, Ordering::Release);
     let _wake = crate::sync::atomic_wake(proc.signal_waker(), usize::MAX);
 }
@@ -559,7 +560,9 @@ impl ProcessManager {
     }
 
     /// Commit `Zombie` state + exit_code after a process's last thread
-    /// retires. Wakes any waiters blocked in `wait4`/`waitpid` on us.
+    /// retires. Wakes any threads blocked in `wait4`/`waitpid` in our
+    /// parent process (the parent's `waiters` queue holds wait4 sleepers
+    /// for all of its children).
     ///
     /// If the process is orphaned (parent Weak no longer resolves) and has
     /// no remaining threads, finalize immediately — the init reaper will do
@@ -578,7 +581,9 @@ impl ProcessManager {
             // the zombie no longer owns any open file description.
             #[cfg(enable_vfs)]
             proc.close_files();
-            proc.wake_all_waiters();
+            if let Some(parent) = proc.parent() {
+                parent.wake_all_waiters();
+            }
         }
         if proc.has_no_threads() {
             // Reaper rule for when a Zombie can be finalized without a waitpid:
@@ -630,7 +635,9 @@ impl ProcessManager {
         }
         let proc = self.table.get(pid)?;
         proc.become_zombie_with_code(0);
-        proc.wake_all_waiters();
+        if let Some(parent) = proc.parent() {
+            parent.wake_all_waiters();
+        }
         if proc.has_no_threads() {
             return self.finalize_destroy(&proc);
         }
@@ -706,7 +713,6 @@ fn reparent_orphans_to_root(root: &Arc<Process>, proc_: &Process) {
         // finalize it: reparenting alone leaks the entry (and its address
         // space) for the rest of the boot.
         if child.is_zombie() && child.has_no_threads() {
-            child.wake_all_waiters();
             drop(ProcessManager::get().finalize_destroy(&child));
         }
     }
@@ -749,10 +755,11 @@ pub struct Process {
     topology: SpinLock<ProcessTopology>,
     // The threads owned by this process.
     threads: SpinLock<ThreadList>,
-    // Threads blocked in `wait4`/`waitpid` on this process. Each entry holds
-    // a `WaitEntry` whose `.thread` is the parent (or reaper) thread waiting
-    // for us to commit zombie. Woken once on `Alive -> Zombie` so they can
-    // re-check and proceed to reap or suspend again.
+    // Threads of *this* process blocked in `wait4`/`waitpid` waiting for one
+    // of its children to exit (or for a signal to interrupt the wait). A
+    // child wakes its parent's queue when it commits zombie; queued signal
+    // delivery wakes it for EINTR. The intrusive WaitEntry is detached on
+    // wake-up or by `Thread::release_pending_blocker` on thread death.
     waiters: SpinLock<WaitQueue>,
     // This process's independent address space.
     address_space: Arc<AddressSpace>,
@@ -911,21 +918,20 @@ impl Process {
         prev
     }
 
-    /// Wake every thread parked in `wait4`/`waitpid` on this process. Called
-    /// by `become_zombie_with_code` so parents can re-check.
+    /// Wake every thread parked in `wait4`/`waitpid` in this process.
+    /// Called by a child when it commits zombie and by signal queuing so
+    /// waiters re-check zombie children or return `-EINTR`.
     pub fn wake_all_waiters(&self) {
         let mut w = self.waiters.irqsave_lock();
         scheduler::wait_queue::wake_up_all(w.deref_mut());
     }
 
-    /// Enqueue a waiting thread's WaitEntry into this process's waiter queue.
-    /// The caller retains ownership of the WaitEntry; it must outlive the
-    /// thread's blocked duration and detach when the thread resumes (or when
-    /// the thread retires, see `Thread::release_pending_blocker`).
-    pub fn enqueue_waiter(&self, entry: &mut WaitEntry) {
-        use scheduler::{wait_queue, InsertMode};
-        let mut w = self.waiters.irqsave_lock();
-        wait_queue::insert(w.deref_mut(), entry, InsertMode::InsertToEnd);
+    /// Locked access to this process's wait4 waiter queue. The syscall path
+    /// holds this guard across its child-state scan and `suspend_me_for`, so
+    /// a child exiting or a signal arriving between scan and sleep cannot be
+    /// lost: both wake paths take the same queue lock.
+    pub fn wait_queue(&self) -> crate::sync::SpinLockGuard<'_, WaitQueue> {
+        self.waiters.irqsave_lock()
     }
 
     fn become_dead(&self) {

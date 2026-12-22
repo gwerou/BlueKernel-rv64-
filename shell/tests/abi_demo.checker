@@ -21,6 +21,7 @@
 // COUNT: abi-demo: pipe ok == 1
 // COUNT: abi-demo: symlink ok == 1
 // COUNT: abi-demo: wait4 ok == 1
+// COUNT: abi-demo: wait4 blocking ok == 1
 // COUNT: abi-demo: sysconf ok == 1
 // COUNT: abi-demo: limits ok == 1
 // COUNT: abi-demo: all ok == 1
