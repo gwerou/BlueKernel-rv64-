@@ -194,7 +194,7 @@ pub enum Handoff {
 /// dropped: firmware does not produce one, and reading past the end of the
 /// array would be worse than under-counting.
 pub fn walk(bytes: &[u8], desc_size: usize) -> Option<Summary> {
-    if desc_size < DESC_SIZE_MIN || bytes.len() % desc_size != 0 {
+    if desc_size < DESC_SIZE_MIN || !bytes.len().is_multiple_of(desc_size) {
         return None;
     }
     let mut summary = Summary {
@@ -202,9 +202,7 @@ pub fn walk(bytes: &[u8], desc_size: usize) -> Option<Summary> {
         ..Summary::default()
     };
     for chunk in bytes.chunks_exact(desc_size) {
-        let Some(desc) = Descriptor::parse(chunk) else {
-            return None;
-        };
+        let desc = Descriptor::parse(chunk)?;
         summary.entries += 1;
         if desc.is_usable() {
             summary.usable_entries += 1;
