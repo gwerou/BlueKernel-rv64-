@@ -34,9 +34,14 @@ mod pmp;
 // out of the M-mode boot path until the S-mode kernel switch is deliberate.
 #[cfg(target_arch = "riscv64")]
 pub(crate) mod sbi;
+// The UEFI side of the boot contract: memory-map handoff published in
+// `/chosen`. Pure enough to unit-test on the host, which is the whole point --
+// the firmware half (PE/COFF entry, ExitBootServices) is a build concern.
 #[cfg(target_arch = "riscv64")]
 pub(crate) mod smode;
 mod trap;
+#[cfg(target_arch = "riscv64")]
+pub(crate) mod uefi;
 // RV64-only user/kernel boundary (privilege, satp switching, U-mode boot
 // entry, per-hart syscall frame). Re-exported flat so every existing caller
 // keeps its path: `arch::switch_user_address_space`, `arch::riscv::bootstrap`,

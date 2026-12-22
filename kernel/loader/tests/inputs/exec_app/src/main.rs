@@ -210,6 +210,10 @@ fn openat_smoke() -> u32 {
     if listed != 0 {
         return 0x4445_0000 | listed;
     }
+    let booted = uefi_smoke();
+    if booted != 0 {
+        return 0x5545_0000 | booted;
+    }
 
     let fb = openat(b"/dev/fb0\0");
     if fb >= 0 {
@@ -907,6 +911,117 @@ fn seed_isa_marker(len: usize) -> u32 {
     let mut line = [0u8; 32];
     let mut written_len = 0;
     for byte in b"isa ok " {
+        line[written_len] = *byte;
+        written_len += 1;
+    }
+    let mut remaining = len as u64;
+    let mut digits = [0u8; 20];
+    let mut count = 0;
+    if remaining == 0 {
+        digits[0] = b'0';
+        count = 1;
+    }
+    while remaining > 0 {
+        digits[count] = b'0' + (remaining % 10) as u8;
+        remaining /= 10;
+        count += 1;
+    }
+    while count > 0 {
+        count -= 1;
+        line[written_len] = digits[count];
+        written_len += 1;
+    }
+    line[written_len] = b'B';
+    line[written_len + 1] = b'\n';
+    written_len += 2;
+    let written = bk_syscall!(WRITE, fd as usize, line.as_ptr() as usize, written_len) as isize;
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    if written != written_len as isize {
+        return 2;
+    }
+    0
+}
+
+/// `/proc/uefi` proof: the boot path is a fact user space can read.
+///
+/// The kernel can be started either by firmware handing over its memory map
+/// (`/chosen` carries `linux,uefi-mmap-*`) or by a bootloader that only passed
+/// `a1`. QEMU `-kernel` is the second kind, so this runner expects
+/// `handoff: dtb`; if a future EFI stub is added the file will say
+/// `handoff: uefi` and this check must be revisited. Either way the file has to
+/// exist and begin with the field name rather than being empty, which is the
+/// part that would rot silently.
+///
+/// `0` means pass; the caller folds a failure into `0x5545_0000 | code`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn uefi_smoke() -> u32 {
+    /// `read(2)` and `close(2)`.
+    const READ: usize = 63;
+    const CLOSE: usize = 57;
+
+    let fd = openat(b"/proc/uefi\0");
+    if fd < 0 {
+        return 1 | (((-fd) as u32 & 0xff) << 8);
+    }
+    // The file is generated on demand and `read(2)` may return less than the
+    // whole thing, so read until EOF.
+    let mut buffer = [0u8; 256];
+    let mut filled = 0;
+    loop {
+        let left = buffer.len() - filled;
+        if left == 0 {
+            break;
+        }
+        let read = bk_syscall!(
+            READ,
+            fd as usize,
+            buffer[filled..].as_mut_ptr() as usize,
+            left
+        ) as isize;
+        if read < 0 {
+            let _ = bk_syscall!(CLOSE, fd as usize);
+            return 2 | (((-read) as u32 & 0xff) << 8);
+        }
+        if read == 0 {
+            break;
+        }
+        filled += read as usize;
+    }
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    if filled == 0 {
+        return 3;
+    }
+    let content = &buffer[..filled];
+    if !has_prefix(content, b"handoff: ") {
+        return 4;
+    }
+    // QEMU `-kernel` is not a UEFI boot: no `/chosen` mmap properties exist, so
+    // the kernel must say so instead of leaving the file empty.
+    if !contains(content, b"handoff: dtb") {
+        return 5;
+    }
+    seed_uefi_marker(filled)
+}
+
+/// Write the size of `/proc/uefi` to the console as `uefi ok <n>B`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn seed_uefi_marker(len: usize) -> u32 {
+    /// `write(2)` and `close(2)`.
+    const WRITE: usize = 64;
+    const CLOSE: usize = 57;
+    /// `O_RDWR`: the console is only written to here.
+    const O_RDWR: usize = 2;
+
+    let fd = openat_with(b"/dev/ttyS0\0", O_RDWR);
+    if fd == -2 {
+        return 0;
+    }
+    if fd < 0 {
+        return 1;
+    }
+    let mut line = [0u8; 32];
+    let mut written_len = 0;
+    for byte in b"uefi ok " {
         line[written_len] = *byte;
         written_len += 1;
     }
