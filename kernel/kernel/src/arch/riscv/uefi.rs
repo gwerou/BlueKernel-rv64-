@@ -255,6 +255,184 @@ pub fn from_props(
     }
 }
 
+/// Firmware-owned ranges retained from the handoff.
+///
+/// A walk of a real firmware map yields a dozen or so non-usable entries; the
+/// cap is generous enough that a legitimate map fits and small enough that the
+/// table stays a static. Exceeding it is reported (nothing recorded) rather
+/// than truncated, because a truncated table would look like protection while
+/// leaving firmware memory allocatable.
+pub const MAX_RANGES: usize = 32;
+
+/// Physical `(start, length in bytes)` of the memory firmware keeps.
+///
+/// Sorted by start and merged, so a caller may treat it as a hole list.
+static RANGES: crate::sync::spinlock::SpinLock<RangeTable> =
+    crate::sync::spinlock::SpinLock::new(RangeTable::empty());
+
+struct RangeTable {
+    ranges: [(u64, u64); MAX_RANGES],
+    len: usize,
+}
+
+impl RangeTable {
+    const fn empty() -> Self {
+        Self {
+            ranges: [(0, 0); MAX_RANGES],
+            len: 0,
+        }
+    }
+
+    fn as_slice(&self) -> &[(u64, u64)] {
+        &self.ranges[..self.len]
+    }
+}
+
+/// Collect the descriptors the kernel may not hand out, as merged ranges.
+///
+/// `out` receives `(physical start, length in bytes)` in ascending order and
+/// `Some(count)` is returned. `None` means the array cannot be read at all —
+/// a stride below the specification minimum, a length that is not a whole
+/// number of descriptors, or more non-usable entries than `out` can hold.
+pub fn reserved_ranges(bytes: &[u8], desc_size: usize, out: &mut [(u64, u64)]) -> Option<usize> {
+    if desc_size < DESC_SIZE_MIN || !bytes.len().is_multiple_of(desc_size) {
+        return None;
+    }
+    let mut n = 0;
+    for chunk in bytes.chunks_exact(desc_size) {
+        let desc = Descriptor::parse(chunk)?;
+        if desc.is_usable() {
+            continue;
+        }
+        let len = desc.len_bytes();
+        if len == 0 {
+            continue;
+        }
+        if n == out.len() {
+            return None;
+        }
+        out[n] = (desc.physical_start, len);
+        n += 1;
+    }
+    // Firmware emits the array in address order, but nothing in the handoff
+    // promises it, and the merge below needs it: sort a copy of the prefix.
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 && out[j - 1].0 > out[j].0 {
+            out.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    let mut merged = 0;
+    for i in 0..n {
+        let (start, len) = out[i];
+        let end = start.saturating_add(len);
+        if merged > 0 {
+            let (prev_start, prev_len) = out[merged - 1];
+            let prev_end = prev_start.saturating_add(prev_len);
+            if start <= prev_end {
+                let end = prev_end.max(end);
+                out[merged - 1] = (prev_start, end - prev_start);
+                continue;
+            }
+        }
+        out[merged] = (start, len);
+        merged += 1;
+    }
+    Some(merged)
+}
+
+/// The largest page-aligned part of `[start, end)` that no range covers.
+///
+/// The heap is continuous, so a firmware range inside DRAM can only be honoured
+/// by shrinking the window. Choosing the largest surviving piece keeps the most
+/// memory; the split itself is reported by the caller.
+pub fn largest_window(
+    start: u64,
+    end: u64,
+    ranges: &[(u64, u64)],
+    page_size: u64,
+) -> Option<(u64, u64)> {
+    let round_up = |value: u64| (value + page_size - 1) & !(page_size - 1);
+    let round_down = |value: u64| value & !(page_size - 1);
+    let mut cursor = start;
+    let mut best: Option<(u64, u64)> = None;
+    let mut consider = |from: u64, to: u64| {
+        let from = round_up(from);
+        let to = round_down(to);
+        let wider = match best {
+            Some((bs, be)) => to - from > be - bs,
+            None => true,
+        };
+        if from < to && wider {
+            best = Some((from, to));
+        }
+    };
+    for &(hole_start, hole_len) in ranges {
+        let hole_end = hole_start.saturating_add(hole_len);
+        if hole_end <= cursor || hole_start >= end {
+            continue;
+        }
+        if hole_start > cursor {
+            consider(cursor, hole_start.min(end));
+        }
+        cursor = cursor.max(hole_end);
+        if cursor >= end {
+            break;
+        }
+    }
+    if cursor < end {
+        consider(cursor, end);
+    }
+    best
+}
+
+/// Walk `/chosen` and retain the firmware-owned ranges.
+///
+/// Runs before the heap is seeded — that is the whole point, since the heap is
+/// what must not be given firmware memory — so it allocates nothing and keeps
+/// no reference to the descriptor array. Returns how many merged ranges were
+/// retained; zero also covers "this boot did not come through UEFI".
+pub fn record_dtb_uefi_ranges() -> usize {
+    let (_system_table, mmap, desc_size, _version) = chosen_props();
+    let (Some((addr, size)), Some(desc_size)) = (mmap, desc_size) else {
+        return 0;
+    };
+    let desc_size = desc_size as usize;
+    if addr == 0 || size == 0 || desc_size > size {
+        return 0;
+    }
+    // SAFETY: firmware published this array in `/chosen` and the device tree is
+    // still valid; only reads happen, and the result is copied out immediately.
+    let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, size) };
+    let mut scratch = [(0u64, 0u64); MAX_RANGES];
+    let Some(count) = reserved_ranges(bytes, desc_size, &mut scratch) else {
+        return 0;
+    };
+    let mut table = RANGES.irqsave_lock();
+    table.ranges[..count].copy_from_slice(&scratch[..count]);
+    table.len = count;
+    count
+}
+
+/// Copy the retained firmware ranges into `out`, returning how many there are.
+pub fn ranges_copy(out: &mut [(u64, u64)]) -> usize {
+    let table = RANGES.irqsave_lock();
+    let count = table.len.min(out.len());
+    out[..count].copy_from_slice(&table.ranges[..count]);
+    table.len
+}
+
+/// The heap window to use for `[start, end)`, or `None` when nothing is held.
+pub fn heap_window(start: u64, end: u64) -> Option<(u64, u64)> {
+    let mut scratch = [(0u64, 0u64); MAX_RANGES];
+    let count = ranges_copy(&mut scratch);
+    if count == 0 || count > scratch.len() {
+        return None;
+    }
+    largest_window(start, end, &scratch[..count], PAGE_SIZE)
+}
+
 const SUMMARY_MAX: usize = 320;
 
 /// The handoff description, retained from boot for `/proc/uefi`.
@@ -291,7 +469,11 @@ impl HandoffRecord {
 /// Returns the one-line summary the boot log wants.
 pub fn record_dtb_uefi() -> alloc::string::String {
     let handoff = read_chosen();
-    let text = describe(&handoff);
+    let mut text = describe(&handoff);
+    let held = RANGES.irqsave_lock().len;
+    if held > 0 {
+        text.push_str(&alloc::format!(", {held} firmware ranges held"));
+    }
     HANDOFF.irqsave_lock().set(&text);
     text
 }
@@ -331,21 +513,30 @@ fn fmt_addr(addr: Option<u64>) -> alloc::string::String {
     }
 }
 
-/// Pull the `/chosen` properties out of the device tree.
-fn read_chosen() -> Handoff {
+/// The `/chosen` UEFI properties, in the order the handoff uses them:
+/// `(system table, (mmap start, mmap size), desc size, desc version)`.
+type Props = (
+    Option<u64>,
+    Option<(usize, usize)>,
+    Option<u32>,
+    Option<u32>,
+);
+
+/// Pull the `/chosen` UEFI properties out of the device tree.
+fn chosen_props() -> Props {
     use flat_device_tree::Fdt;
 
     let addr = crate::arch::riscv::boot_dtb_addr();
     if addr.is_null() {
-        return Handoff::None;
+        return (None, None, None, None);
     }
     // SAFETY: `a1` came from firmware and the tree stays valid for the kernel's
     // lifetime; nothing here writes to it.
     let Ok(fdt) = (unsafe { Fdt::from_ptr(addr) }) else {
-        return Handoff::None;
+        return (None, None, None, None);
     };
     let Some(chosen) = fdt.find_node("/chosen") else {
-        return Handoff::None;
+        return (None, None, None, None);
     };
     let cell = |name: &str| -> Option<u64> {
         let prop = chosen.property(name)?;
@@ -372,7 +563,7 @@ fn read_chosen() -> Handoff {
         )),
         _ => None,
     };
-    from_props(
+    (
         system_table,
         mmap,
         desc_size.and_then(|v| u32::try_from(v).ok()),
@@ -380,10 +571,16 @@ fn read_chosen() -> Handoff {
     )
 }
 
+fn read_chosen() -> Handoff {
+    let (system_table, mmap, desc_size, desc_version) = chosen_props();
+    from_props(system_table, mmap, desc_size, desc_version)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        describe, from_props, memory_type, walk, Descriptor, Handoff, Summary, DESC_SIZE_MIN,
+        describe, from_props, largest_window, memory_type, reserved_ranges, walk, Descriptor,
+        Handoff, Summary, DESC_SIZE_MIN,
     };
     use alloc::string::ToString;
     use blueos_test_macro::test;
@@ -552,5 +749,86 @@ mod tests {
         assert!(describe(&Handoff::Malformed { system_table: None })
             .to_string()
             .contains("unusable mmap"));
+    }
+
+    #[test]
+    fn reserved_ranges_keep_exactly_the_entries_the_kernel_may_not_use() {
+        // Conventional, runtime code, conventional, ACPI NVS, then unusable.
+        let mut bytes = [0u8; DESC_SIZE_MIN * 5];
+        let entries = [
+            encode(memory_type::CONVENTIONAL, 0x8000_0000, 0x10),
+            encode(memory_type::RUNTIME_SERVICES_CODE, 0x8800_0000, 0x2),
+            encode(memory_type::CONVENTIONAL, 0x8020_0000, 0x10),
+            encode(memory_type::ACPI_NVS, 0x8ff0_0000, 0x1),
+            encode(memory_type::UNUSABLE, 0x9000_0000, 0x1),
+        ];
+        for (i, entry) in entries.iter().enumerate() {
+            bytes[i * DESC_SIZE_MIN..(i + 1) * DESC_SIZE_MIN].copy_from_slice(entry);
+        }
+        let mut out = [(0u64, 0u64); 8];
+        let count = reserved_ranges(&bytes, DESC_SIZE_MIN, &mut out).expect("well formed");
+        assert_eq!(count, 3);
+        assert_eq!(out[0], (0x8800_0000, 0x2 * 4096));
+        assert_eq!(out[1], (0x8ff0_0000, 4096));
+        assert_eq!(out[2], (0x9000_0000, 4096));
+    }
+
+    #[test]
+    fn reserved_ranges_merge_an_array_firmware_left_unsorted_and_adjacent() {
+        let mut bytes = [0u8; DESC_SIZE_MIN * 3];
+        let entries = [
+            encode(memory_type::RUNTIME_SERVICES_DATA, 0x8800_1000, 0x1),
+            encode(memory_type::RUNTIME_SERVICES_CODE, 0x8800_0000, 0x1),
+            encode(memory_type::RESERVED, 0x8000_0000, 0x1),
+        ];
+        for (i, entry) in entries.iter().enumerate() {
+            bytes[i * DESC_SIZE_MIN..(i + 1) * DESC_SIZE_MIN].copy_from_slice(entry);
+        }
+        let mut out = [(0u64, 0u64); 8];
+        let count = reserved_ranges(&bytes, DESC_SIZE_MIN, &mut out).expect("well formed");
+        assert_eq!(count, 2);
+        assert_eq!(out[0], (0x8000_0000, 4096));
+        // The two runtime entries touch and become one range.
+        assert_eq!(out[1], (0x8800_0000, 2 * 4096));
+    }
+
+    #[test]
+    fn a_range_table_too_small_for_the_map_is_reported_not_truncated() {
+        let mut bytes = [0u8; DESC_SIZE_MIN * 2];
+        bytes[..DESC_SIZE_MIN].copy_from_slice(&encode(memory_type::RESERVED, 0x8000_0000, 1));
+        bytes[DESC_SIZE_MIN..].copy_from_slice(&encode(memory_type::RESERVED, 0x9000_0000, 1));
+        let mut one = [(0u64, 0u64); 1];
+        assert!(reserved_ranges(&bytes, DESC_SIZE_MIN, &mut one).is_none());
+    }
+
+    #[test]
+    fn largest_window_is_the_biggest_page_aligned_gap() {
+        // 128 MiB of DRAM, firmware keeps 64 KiB at 0x8800_0000 and 1 MiB at
+        // 0x8ff0_0000; the second split leaves the tail as the biggest piece.
+        let ranges = [(0x8800_0000u64, 0x1_0000), (0x8ff0_0000, 0x10_0000)];
+        let (start, end) = largest_window(0x8000_0000, 0x8800_0000, &ranges, 4096)
+            .expect("ram below firmware survives");
+        assert_eq!((start, end), (0x8000_0000, 0x8800_0000));
+        let (start, end) =
+            largest_window(0x8000_0000, 0x8800_0000, &[(0x8010_0000, 0x10_0000)], 4096).unwrap();
+        assert_eq!((start, end), (0x8020_0000, 0x8800_0000));
+    }
+
+    #[test]
+    fn largest_window_ignores_ranges_outside_the_window() {
+        let ranges = [(0x1000u64, 0x1000), (0x9000_0000, 0x1000)];
+        assert_eq!(
+            largest_window(0x8000_0000, 0x8800_0000, &ranges, 4096),
+            Some((0x8000_0000, 0x8800_0000))
+        );
+    }
+
+    #[test]
+    fn largest_window_rounds_inward_to_pages() {
+        // A firmware range that ends mid-page cannot be split at that byte;
+        // the window starts on the next page boundary.
+        let (start, end) =
+            largest_window(0x8000_0000, 0x8000_5000, &[(0x8000_0000, 0x1234)], 4096).unwrap();
+        assert_eq!((start, end), (0x8000_2000, 0x8000_5000));
     }
 }
