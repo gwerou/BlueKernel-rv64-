@@ -20,6 +20,7 @@ pub(super) mod sys_identity;
 pub(super) mod sys_ioctl;
 pub(super) mod sys_munmap;
 pub(super) mod sys_openat;
+pub(super) mod sys_path;
 pub(super) mod sys_read;
 pub(super) mod sys_stat;
 pub(super) mod sys_time;
@@ -34,6 +35,7 @@ pub(crate) use sys_identity::{
     sys_getegid, sys_geteuid, sys_getgid, sys_getgroups, sys_getpid, sys_getppid, sys_gettid,
     sys_getuid, sys_set_robust_list, sys_set_tid_address,
 };
+pub(crate) use sys_path::{sys_faccessat, sys_mkdirat, sys_unlinkat};
 pub(crate) use sys_stat::{sys_fstat, sys_newfstatat};
 // The time family shares one module for the same reason: one staged copy in,
 // one staged copy out, five numbers.

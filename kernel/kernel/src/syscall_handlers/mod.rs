@@ -1699,6 +1699,12 @@ syscall_table! {
     (Nanosleep, sys_nanosleep),
     (Gettimeofday, sys_gettimeofday),
     (Getdents64, sys_getdents64),
+    // Path management. The VFS could already create, remove and test paths;
+    // without these three numbers a Linux-built program could read and write
+    // files but not `mkdir`, `rm` or `test -f`.
+    (Mkdirat, sys_mkdirat),
+    (Unlinkat, sys_unlinkat),
+    (Faccessat, sys_faccessat),
     // POSIX process identity. A shell exports `$PPID`, `id(1)` and `$UID` are
     // the first thing a startup script reads, and `getgroups` is what a
     // set-uid test calls before deciding it is privileged.
