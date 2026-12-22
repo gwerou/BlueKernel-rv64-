@@ -1699,6 +1699,15 @@ syscall_table! {
     (Nanosleep, sys_nanosleep),
     (Gettimeofday, sys_gettimeofday),
     (Getdents64, sys_getdents64),
+    // POSIX process identity. A shell exports `$PPID`, `id(1)` and `$UID` are
+    // the first thing a startup script reads, and `getgroups` is what a
+    // set-uid test calls before deciding it is privileged.
+    (Getppid, sys_getppid),
+    (Getuid, sys_getuid),
+    (Geteuid, sys_geteuid),
+    (Getgid, sys_getgid),
+    (Getegid, sys_getegid),
+    (Getgroups, sys_getgroups),
 }
 
 #[cfg(not(enable_syscall))]

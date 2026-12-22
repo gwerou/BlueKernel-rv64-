@@ -464,6 +464,14 @@ fn anon_place_smoke() -> u32 {
 /// pthread that sees `ENOSYS` takes its no-kernel-support fallback on every
 /// lock operation for the life of the process.
 ///
+/// The parent and the credential ids are checked here too, because they are the
+/// same kind of claim: a shell exports `$PPID` and reads `$UID` before it runs
+/// anything, and `ENOSYS` from either looks to the script like a broken
+/// expansion rather than a missing syscall. The parent must exist and must not
+/// be the caller — returning the caller's own pid is the classic copy-paste
+/// bug, and it makes `$PPID` point at the shell itself. Every id must be `0`
+/// because this kernel has no accounts and nothing can change an id yet.
+///
 /// `0` means pass; the caller folds a failure into `0x4944_0000 | code`.
 #[cfg(all(target_arch = "riscv64", linux_abi_payload))]
 fn identity_smoke() -> u32 {
@@ -475,6 +483,14 @@ fn identity_smoke() -> u32 {
     const SET_TID_ADDRESS: usize = 96;
     /// `set_robust_list(2)`.
     const SET_ROBUST_LIST: usize = 99;
+    /// `getppid(2)`, `getuid(2)`, `geteuid(2)`, `getgid(2)`, `getegid(2)`,
+    /// `getgroups(2)`.
+    const GETPPID: usize = 173;
+    const GETUID: usize = 174;
+    const GETEUID: usize = 175;
+    const GETGID: usize = 176;
+    const GETEGID: usize = 177;
+    const GETGROUPS: usize = 158;
 
     let pid = bk_syscall!(GETPID) as isize;
     if pid <= 0 {
@@ -499,7 +515,93 @@ fn identity_smoke() -> u32 {
     if word != 0 {
         return 5;
     }
+    let ppid = bk_syscall!(GETPPID) as isize;
+    if ppid < 0 {
+        return 6 | (((-ppid) as u32 & 0xff) << 8);
+    }
+    if ppid == pid {
+        return 7;
+    }
+    let ids: [(&str, usize); 4] = [
+        ("uid", GETUID),
+        ("euid", GETEUID),
+        ("gid", GETGID),
+        ("egid", GETEGID),
+    ];
+    for (_, number) in ids {
+        let id = bk_syscall!(number) as isize;
+        if id != 0 {
+            return 8 | ((id as u32 & 0xff) << 8);
+        }
+    }
+    // The "how many supplementary groups?" form: no list, so a count that is
+    // not zero would be a promise the next call could not keep.
+    let groups = bk_syscall!(GETGROUPS, 0usize, 0usize) as isize;
+    if groups != 0 {
+        return 9 | (((-groups) as u32 & 0xff) << 8);
+    }
+    seed_identity(pid, ppid)
+}
+
+/// Print `id ok <pid> <ppid>` so the CI log carries the two real numbers.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn seed_identity(pid: isize, ppid: isize) -> u32 {
+    /// `write(2)` and `close(2)`.
+    const WRITE: usize = 64;
+    const CLOSE: usize = 57;
+    /// `O_RDWR`: the console is only written to here.
+    const O_RDWR: usize = 2;
+
+    let fd = openat_with(b"/dev/ttyS0\0", O_RDWR);
+    if fd == -2 {
+        return 0;
+    }
+    if fd < 0 {
+        return 1;
+    }
+    let mut line = [0u8; 48];
+    let mut len = 0;
+    for byte in b"id ok " {
+        line[len] = *byte;
+        len += 1;
+    }
+    len = append_decimal(&mut line, len, pid as u64);
+    line[len] = b' ';
+    len += 1;
+    len = append_decimal(&mut line, len, ppid as u64);
+    line[len] = b'\n';
+    len += 1;
+    let written = bk_syscall!(WRITE, fd as usize, line.as_ptr() as usize, len) as isize;
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    if written != len as isize {
+        return 2;
+    }
     0
+}
+
+/// Append `value` in decimal at `line[len..]`, returning the new length.
+///
+/// Written out rather than formatted because the payload links no libc, and the
+/// numbers here are small enough that a fixed 20-byte digit buffer is generous.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn append_decimal(line: &mut [u8], mut len: usize, mut value: u64) -> usize {
+    let mut digits = [0u8; 20];
+    let mut count = 0;
+    if value == 0 {
+        digits[0] = b'0';
+        count = 1;
+    }
+    while value > 0 {
+        digits[count] = b'0' + (value % 10) as u8;
+        value /= 10;
+        count += 1;
+    }
+    while count > 0 {
+        count -= 1;
+        line[len] = digits[count];
+        len += 1;
+    }
+    len
 }
 
 /// `uname(2)` proof: the struct is filled, `sysname` says `Linux` and `machine`

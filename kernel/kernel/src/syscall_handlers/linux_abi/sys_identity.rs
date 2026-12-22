@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `getpid(2)`, `gettid(2)`, `set_tid_address(2)` and `set_robust_list(2)`.
+//! Process identity: `getpid(2)`, `gettid(2)`, `getppid(2)`, the `get?id(2)`
+//! family, `getgroups(2)`, `set_tid_address(2)` and `set_robust_list(2)`.
 //!
 //! A C runtime issues these from its startup code, before `main`, and keeps the
 //! answers: `getpid` caches the process id, `gettid` names the thread in its
@@ -61,6 +62,32 @@ pub(super) fn thread_id() -> isize {
     crate::scheduler::current_thread().tid() as isize
 }
 
+/// The calling process's parent id, `0` at the root of the tree.
+///
+/// POSIX lets a shell export `$PPID` and lets a program ask "was I started by
+/// the job control shell?", so `ENOSYS` here costs more than one missing
+/// number: a shell that cannot read it either exports an empty variable or
+/// takes a fallback path that reports the wrong one. `0` is the defined answer
+/// for "no parent", which is exactly the root process's situation.
+pub(super) fn parent_id() -> isize {
+    crate::process::current_process()
+        .and_then(|p| p.parent())
+        .map(|p| p.pid().0 as isize)
+        .unwrap_or(0)
+}
+
+/// The user and group ids this kernel gives every process.
+///
+/// There are no accounts and no credentials in the kernel yet: every process
+/// runs with full privileges, which is uid 0 and gid 0. Returning that is the
+/// truth about this system rather than a placeholder — `0` is what `id(1)`,
+/// `$UID` and the many programs that test "am I root?" will act on, and they
+/// will act correctly, because everything here really does run as root.
+///
+/// When credentials arrive this constant is where the real id has to be read
+/// from, and `setuid(2)`/`setgid(2)` become refusals rather than `ENOSYS`.
+pub(super) const ROOT_ID: u32 = 0;
+
 // The `sys_` prefix is not decoration: the native table defines a
 // `pub mod getpid` of its own, and a glob import that collides with a locally
 // defined item is silently shadowed by it. Distinct names keep the two tables'
@@ -88,6 +115,72 @@ pub(crate) mod sys_set_tid_address {
     /// registered pointer is not stored (see the module comment).
     pub fn handle_context(_ctx: &Context) -> usize {
         super::thread_id() as usize
+    }
+}
+
+pub(crate) mod sys_getppid {
+    use crate::syscall_handlers::Context;
+
+    pub fn handle_context(_ctx: &Context) -> usize {
+        super::parent_id() as usize
+    }
+}
+
+pub(crate) mod sys_getuid {
+    use crate::syscall_handlers::Context;
+
+    pub fn handle_context(_ctx: &Context) -> usize {
+        super::ROOT_ID as usize
+    }
+}
+
+pub(crate) mod sys_geteuid {
+    use crate::syscall_handlers::Context;
+
+    /// Equal to `getuid` because nothing can change it yet; the pair exists
+    /// separately so a program that tests the "setuid binary" bits does not
+    /// conclude the kernel is lying when they agree.
+    pub fn handle_context(_ctx: &Context) -> usize {
+        super::ROOT_ID as usize
+    }
+}
+
+pub(crate) mod sys_getgid {
+    use crate::syscall_handlers::Context;
+
+    pub fn handle_context(_ctx: &Context) -> usize {
+        super::ROOT_ID as usize
+    }
+}
+
+pub(crate) mod sys_getegid {
+    use crate::syscall_handlers::Context;
+
+    pub fn handle_context(_ctx: &Context) -> usize {
+        super::ROOT_ID as usize
+    }
+}
+
+pub(crate) mod sys_getgroups {
+    use crate::{error, syscall_handlers::Context};
+
+    /// `getgroups(size, list)`: this process belongs to no supplementary group.
+    ///
+    /// A zero `size` is the "how many are there?" form and must answer `0`; the
+    /// other form asks for the list, and there is nothing to copy into it. A
+    /// negative size is `EINVAL` as on Linux, and a list pointer with nowhere
+    /// to write is `EFAULT` — both are the caller's bug, not a capability the
+    /// kernel lacks, so neither is reported as `ENOSYS`.
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, size, i32);
+        map_args!(ctx.args, 1, list, usize);
+        if size < 0 {
+            return error::code::EINVAL.to_errno() as usize;
+        }
+        if size > 0 && list == 0 {
+            return error::code::EFAULT.to_errno() as usize;
+        }
+        0
     }
 }
 
