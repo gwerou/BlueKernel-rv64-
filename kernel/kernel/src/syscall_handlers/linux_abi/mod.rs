@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(super) mod errno;
+pub(super) mod futex;
 pub(super) mod sys_brk;
 pub(super) mod sys_close;
 pub(super) mod sys_exit;
@@ -28,6 +30,9 @@ pub(super) mod sys_uname;
 pub(super) mod sys_write;
 pub(super) mod sys_writev;
 
+// The wait/wake pair shares one module; the table names the inner module, the
+// same way the identity and path calls below do.
+pub(crate) use futex::sys_futex;
 // Four identity calls share one module because they answer from one piece of
 // state; the table wants one entry point per number, so the inner modules are
 // what it names.

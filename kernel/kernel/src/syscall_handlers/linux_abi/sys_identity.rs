@@ -26,15 +26,17 @@
 //! Two of the four take a pointer the kernel cannot honour yet, and both are
 //! accepted rather than refused:
 //!
-//! * Clearing the `set_tid_address` word is a `futex(2)` wake, and this kernel
-//!   has no futex. The pointer is dropped, so a joiner waiting on that word
-//!   sees a wait that never completes. That is a missing guarantee, not a
+//! * Clearing the `set_tid_address` word is a `futex(2)` wake, and the wake
+//!   half exists now ([`super::sys_futex`]) but the exit path does not call it:
+//!   the pointer is still dropped, so a joiner waiting on that word sees a wait
+//!   that does not complete from this side. That is a missing guarantee, not a
 //!   failure of the call: the thread still dies, and everything that does not
 //!   join on the word behaves the same.
-//! * `set_robust_list` registers the repair list for robust mutexes. Without
-//!   robust-futex support there is nothing to walk, so the registration
-//!   succeeds and changes nothing; a dead owner loses the mutex repair, which
-//!   is again a guarantee the kernel does not claim.
+//! * `set_robust_list` registers the repair list for robust mutexes. The futex
+//!   operations that walk it (`FUTEX_LOCK_PI`, `FUTEX_CMP_REQUEUE_PI`) are
+//!   still `ENOSYS`, so the registration succeeds and changes nothing; a dead
+//!   owner loses the mutex repair, which is again a guarantee the kernel does
+//!   not claim.
 //!
 //! Both would be `ENOSYS` under a strict reading, but `ENOSYS` is worse for the
 //! caller: pthreads takes its "no kernel support" fallback on *every* lock
