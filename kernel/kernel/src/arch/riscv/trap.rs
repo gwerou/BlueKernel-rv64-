@@ -498,7 +498,11 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
         if crate::process::current_process()
             .is_some_and(|process| process.group_exit_code().is_some())
         {
-            crate::kearly_println!(
+            // A record, not a byte-at-a-time write: two harts can reach this
+            // line at once (the caller and the sibling it is ending), and an
+            // interleaved UART turns the status line the boot check counts
+            // into two lines neither of which matches.
+            crate::kprintln!(
                 "[exit_group] thread 0x{:x} stopped with the group",
                 crate::thread::Thread::id(crate::scheduler::current_thread_ref())
             );

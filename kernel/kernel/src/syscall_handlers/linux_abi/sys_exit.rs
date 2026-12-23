@@ -42,8 +42,14 @@ fn report(marker: &str, code: i32) {
     // The status has no observer on this table yet (no `wait4`), so print it:
     // it is the only channel a boot payload has for reporting a result, and the
     // boot check asserts on it.
+    //
+    // A console record, not the early byte-at-a-time writer, and that is not
+    // cosmetic: the group exit runs while a sibling on another hart is printing
+    // its own `stopped with the group` line, and two unlocked writers on one
+    // UART produce lines that belong to neither — the status the check counts
+    // arrives truncated or not at all.
     let thread = crate::scheduler::current_thread_ref();
-    crate::kearly_println!(
+    crate::kprintln!(
         "[{}] thread 0x{:x} code 0x{:x}",
         marker,
         crate::thread::Thread::id(thread),
