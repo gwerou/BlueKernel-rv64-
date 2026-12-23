@@ -40,6 +40,10 @@ pub(crate) mod sbi;
 #[cfg(target_arch = "riscv64")]
 pub(crate) mod smode;
 mod trap;
+// Cross-hart TLB invalidation. RV64-only: the 32-bit boards it shares a
+// directory with have no MMU to invalidate.
+#[cfg(target_arch = "riscv64")]
+pub(crate) mod tlb;
 #[cfg(target_arch = "riscv64")]
 pub(crate) mod uefi;
 // RV64-only user/kernel boundary (privilege, satp switching, U-mode boot
@@ -122,6 +126,20 @@ pub(crate) fn set_cpu_count(count: usize) {
     CPU_COUNT.store(count.min(MAX_CORES), Ordering::Release);
     #[cfg(not(target_arch = "riscv64"))]
     let _ = count;
+}
+
+/// Whether a hart has run `bootstrap` and therefore has a designated hart id.
+///
+/// Anything that addresses another hart by hardware — an IPI, a timer compare
+/// — has to ask first: a logical slot that was never installed names no hart,
+/// and writing the CLINT entry for it either lands on a hart that is not
+/// running this kernel or, past the array, on nothing at all.
+pub(crate) fn hart_is_mapped(cpu: usize) -> bool {
+    #[cfg(target_arch = "riscv64")]
+    if cpu < MAX_CORES {
+        return CPU_TO_HART[cpu].load(Ordering::Relaxed) != UNMAPPED_CPU;
+    }
+    false
 }
 
 /// Install the physical hart id ↔ logical CPU index pair for one hart.

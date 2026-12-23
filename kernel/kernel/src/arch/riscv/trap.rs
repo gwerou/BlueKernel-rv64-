@@ -499,7 +499,22 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
         sp
     }
 
-    match mcause & (INTERRUPT_MASK | 0x3f) {
+    /// Every exit from this handler comes through here.
+    ///
+    /// Another hart may have invalidated a translation this one still holds;
+    /// M-mode code is never translated, so the return to U-mode is the last
+    /// moment that can matter, and this is the last moment before it.
+    #[cfg(target_arch = "riscv64")]
+    fn leave_trap(sp: usize) -> usize {
+        super::tlb::flush_if_stale();
+        sp
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    fn leave_trap(sp: usize) -> usize {
+        sp
+    }
+
+    let resumed = match mcause & (INTERRUPT_MASK | 0x3f) {
         #[cfg(has_plic)]
         EXTERN_INT => {
             use crate::boards::handle_plic_irq;
@@ -635,7 +650,7 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                             if sampled {
                                 crate::mm::fault_probe::end_fault();
                             }
-                            return sp;
+                            return leave_trap(sp);
                         }
                         if sampled {
                             crate::mm::fault_probe::abandon_fault();
@@ -667,7 +682,7 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                 use crate::process::try_inject_signal;
                 if try_inject_signal(ctx) {
                     // Handler injected; normal trap exit runs and we'll retry.
-                    return arm_after_user_arm(ctx, sp);
+                    return leave_trap(arm_after_user_arm(ctx, sp));
                 }
             }
             crate::kearly_println!(
@@ -726,5 +741,7 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
             // synchronous exceptions were retired by the arm above.
             panic!("unhandled trap on CPU {}", super::current_cpu_id());
         }
-    }
+    };
+
+    leave_trap(resumed)
 }

@@ -786,11 +786,19 @@ pub unsafe fn read_satp() -> u64 {
 /// layer expects.
 ///
 /// The M-mode kernel is never translated, so there is no kernel translation to
-/// invalidate; the user-space TLB is what can hold a stale entry and one
-/// `sfence.vma` is the whole protocol on this port.
+/// invalidate. The user-space TLB is what can hold a stale entry, and on one
+/// hart `sfence.vma` is the whole protocol. On several it is not: the
+/// instruction only reaches the hart that executes it, so this hands the epoch
+/// to [`super::tlb::shootdown`], which flushes here and interrupts the other
+/// harts so that they flush themselves before they next return to user mode.
+///
+/// This is the call the *write* side makes — a leaf was removed, retracted or
+/// demoted, and some hart may already be using it. Installing a leaf that had
+/// none is different: no hart can hold a translation for a page it has never
+/// translated, so the fault path keeps its local [`flush_tlb_page`].
 #[inline]
 pub fn sync_kernel_mappings() {
-    flush_tlb();
+    super::tlb::shootdown();
 }
 
 /// Free a whole address space: every page-table frame under `root_phys`.

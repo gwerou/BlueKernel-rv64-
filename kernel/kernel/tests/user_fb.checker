@@ -18,6 +18,7 @@
 // COUNT: \[exit\] thread .* code 0x7 == 1
 // COUNT: threads ok == 1
 // COUNT: thread .* user retired == 3
+// COUNT: tlb: first shootdown of the boot poked [1-9][0-9]* other hart\(s\) on cpu [0-9]+ == 1
 //
 // The payload spawns threads before it reaches the framebuffer arm — one for
 // the `clone` step and one for the `exit_group` step — so the first
@@ -54,3 +55,13 @@
 // by tens of percent from run to run, so two runs may only be compared after
 // dividing by their own `calib`. The rest of the line is per page or per call,
 // which is what makes that division meaningful.
+
+// A cross-hart invalidate is one of the few kernel events the payload cannot
+// see: its only effect is that a write somebody else was about to make does not
+// happen. The kernel therefore says when the first shootdown reached another
+// hart, and that line is counted (`tlb: first shootdown of the boot poked N
+// other hart(s)`). Under `-smp 4` it comes from `fork`, which demotes the
+// parent's writable leaves before the child can share them — exactly the case
+// that used to corrupt memory silently, because the parent's other harts kept
+// their writable translations.
+
