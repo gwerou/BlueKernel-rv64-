@@ -631,7 +631,22 @@ impl AddressSpace {
     }
 
     /// Return a snapshot of the [`Vma`] covering `addr`, if any.
+    ///
+    /// Takes the lock for reading, not writing. This is the fault path's first
+    /// act on an address space and it happens four times over during boot, one
+    /// hart per fault; an exclusive lock here serialises four searches that
+    /// never touch each other, and the probe prices that queueing inside
+    /// `find-vma`. Readers share the state behind the same `RwLock` the
+    /// mapping side takes for writing, so the search runs beside other
+    /// searches and waits only for an actual modification.
     pub fn find_containing(&self, addr: usize) -> Option<Vma> {
+        #[cfg(all(paging, target_arch = "riscv64"))]
+        let state = {
+            let _wait =
+                crate::mm::fault_probe::Probe::begin(crate::mm::fault_probe::Stage::VmaWait);
+            self.state.irqsave_read()
+        };
+        #[cfg(not(all(paging, target_arch = "riscv64")))]
         let state = self.state.irqsave_lock();
         let vmas = &state.vmas;
         vmas.range(..=addr)
@@ -700,7 +715,10 @@ impl AddressSpace {
 
         let result = {
             let _map = Probe::begin(Stage::Map);
-            let mut state = self.state.irqsave_lock();
+            let mut state = {
+                let _wait = Probe::begin(Stage::MapWait);
+                self.state.irqsave_lock()
+            };
             // SAFETY: we hold `state` exclusively and the address space is
             // inactive from the perspective of other CPUs.  The destination is
             // freshly-reserved (the VMA already covers it) and we're only
