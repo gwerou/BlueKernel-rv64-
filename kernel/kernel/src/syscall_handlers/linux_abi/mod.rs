@@ -29,6 +29,7 @@ pub(super) mod sys_read;
 pub(super) mod sys_stat;
 pub(super) mod sys_time;
 pub(super) mod sys_uname;
+pub(super) mod sys_wait;
 pub(super) mod sys_write;
 pub(super) mod sys_writev;
 
@@ -47,8 +48,11 @@ pub(crate) use sys_identity::{
 // above: the table names the inner module, and both calls end the thread.
 pub(crate) use sys_cwd::{sys_chdir, sys_fchdir, sys_getcwd};
 pub(crate) use sys_exit::sys_exit_group;
+// `fork` reaps through the same `wait4` the native table uses, so the two
+// cannot disagree about `WNOHANG` or about when a waiter is woken.
 pub(crate) use sys_path::{sys_faccessat, sys_mkdirat, sys_unlinkat};
 pub(crate) use sys_stat::{sys_fstat, sys_newfstatat};
+pub(crate) use sys_wait::sys_wait4;
 // The time family shares one module for the same reason: one staged copy in,
 // one staged copy out, five numbers.
 pub(crate) use sys_time::{
