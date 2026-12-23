@@ -1683,6 +1683,10 @@ syscall_table! {
 #[cfg(all(enable_syscall, syscall_mode = "linux_abi"))]
 syscall_table! {
     (Exit, sys_exit),
+    // `return` from `main` reaches `exit_group`, not `exit`: the whole group
+    // has to go, or a leftover thread keeps running in a torn-down address
+    // space.
+    (ExitGroup, sys_exit_group),
     (Mmap, mmap),
     (Getrandom, getrandom),
     (Brk, sys_brk),

@@ -8,14 +8,21 @@
 // COUNT: init_user_app: spawned user process == 1
 // SEND-AFTER: init_user_app: spawned user process :: hi\r
 // SEND-AFTER: ^RAW :: k
-// COUNT: \[exit\] thread .* code 0x46420001 == 1
+// COUNT: \[exit_group\] thread .* code 0x46420001 == 1
+// COUNT: exit_group ok == 1
+// ASSERT-FAIL: eg thread survived
+// ASSERT-FAIL: \[exit\] thread .* code 0xdead
 // COUNT: \[exit\] thread .* code 0x7 == 1
 // COUNT: threads ok == 1
-// COUNT: thread .* user retired == 2
+// COUNT: thread .* user retired == 3
 //
-// The payload spawns a thread before it reaches the framebuffer arm, so the
-// first `user retired` line is that thread's: the check counts both retirements
-// and every marker instead of stopping at the first one (SUCCEED-ON-COUNTS).
+// The payload spawns threads before it reaches the framebuffer arm — one for
+// the `clone` step and one for the `exit_group` step — so the first
+// `user retired` line is a spawned thread's: the check counts all three
+// retirements and every marker instead of stopping at the first one
+// (SUCCEED-ON-COUNTS). The payload ends through `exit_group(2)`, like a C
+// runtime whose `main` returns, and `eg thread survived` must never appear:
+// that is the sibling the group exit had to stop.
 //
 // This runner attaches a virtio-gpu, so the payload takes the framebuffer arm:
 // it opens /dev/fb0, maps one page of it with MAP_SHARED, writes a pixel and

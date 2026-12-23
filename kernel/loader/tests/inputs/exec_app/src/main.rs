@@ -105,7 +105,17 @@ pub extern "C" fn _start() -> u32 {
         }
         #[cfg(not(loader_test_exec))]
         {
-            exit_thread(result)
+            // Under `linux_abi` the payload ends the way a C runtime's `main`
+            // does: `exit_group`, so every thread of the process goes with it.
+            // The native flavours have one thread and keep `ExitThread`.
+            #[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+            {
+                exit_group_smoke(result)
+            }
+            #[cfg(not(all(target_arch = "riscv64", linux_abi_payload)))]
+            {
+                exit_thread(result)
+            }
         }
     }
 }
@@ -2275,6 +2285,121 @@ fn exit_thread(result: u32) -> ! {
     #[cfg(linux_abi_payload)]
     bk_syscall!(93usize, result as usize);
     unreachable!("exit should not return");
+}
+
+/// `exit_group(2)`: one thread ends the whole group, and the status it names
+/// is the process's.
+///
+/// The payload spawns a sibling that would outlive the call — it spins on
+/// `gettid` and only afterwards prints `eg thread survived` — then asks the
+/// group to exit with the status the rest of the payload folded. Two things
+/// have to be true afterwards, and the serial log is where both are visible:
+///
+/// * the caller retires with that status (`[exit_group] ... code 0x...`),
+///   which is what a `return` from `main` does in a C runtime;
+/// * the sibling never reports that it lived: it learns about the group exit
+///   on its next return to user mode, and the checker fails the run if the
+///   line `eg thread survived` appears at all.
+///
+/// The status is the folded one rather than a constant so a payload that fails
+/// an earlier step still exits with that failure, and the log still names it.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload, not(loader_test_exec)))]
+fn exit_group_smoke(folded: u32) -> ! {
+    /// `clone(2)`, `gettid(2)`, `nanosleep(2)`.
+    const CLONE: usize = 220;
+    const NANOSLEEP: usize = 101;
+    /// The sharing flags every thread needs, then the tid words.
+    const CLONE_VM: usize = 0x0000_0100;
+    const CLONE_FS: usize = 0x0000_0200;
+    const CLONE_FILES: usize = 0x0000_0400;
+    const CLONE_SIGHAND: usize = 0x0000_0800;
+    const CLONE_THREAD: usize = 0x0001_0000;
+    const CLONE_SYSVSEM: usize = 0x0004_0000;
+    const CLONE_PARENT_SETTID: usize = 0x0010_0000;
+    const CLONE_CHILD_SETTID: usize = 0x0100_0000;
+    const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
+    /// How long the caller gives the sibling to certainly be running before it
+    /// ends the group: long enough that a loaded runner still sees it started,
+    /// short enough that the whole check is a blink.
+    const SETTLE_SEC: i64 = 0;
+    const SETTLE_NSEC: i64 = 20_000_000;
+
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+
+    /// The sibling's stack, 16-byte aligned as the ABI requires.
+    #[repr(align(16))]
+    struct Stack([u8; 16 * 1024]);
+    static mut STACK: Stack = Stack([0; 16 * 1024]);
+    /// The tid the kernel published for the sibling.
+    static mut SIBLING_TID: u32 = 0;
+    /// The word the kernel clears when the sibling dies.
+    static mut JOIN: u32 = 0;
+
+    /// The sibling's whole life, in its own function.
+    ///
+    /// It must not touch a local of the frame that called `clone` — its `sp`
+    /// was replaced before the `ecall` returned — so everything here is a
+    /// static or a system call.
+    #[inline(never)]
+    fn sibling_body() -> ! {
+        const GETTID: usize = 178;
+        const EXIT: usize = 93;
+        /// Enough system calls that the sibling has certainly returned to user
+        /// mode many times by the time the caller ends the group, and that a
+        /// group exit which failed to stop it is obvious rather than a race.
+        const SPINS: usize = 200_000;
+
+        let mut i = 0;
+        while i < SPINS {
+            let _tid = bk_syscall!(GETTID) as isize;
+            i += 1;
+        }
+        // Reaching this line means the group exit did not stop this thread,
+        // which is the one thing this check exists to rule out. Both ways of
+        // saying so are visible to the checker: the marker if the console took
+        // it, and the exit code if it did not.
+        seed_line(b"eg thread survived\n");
+        bk_syscall!(EXIT, 0xdeadusize);
+        unreachable!("exit should not return");
+    }
+
+    let stack_base = addr_of_mut!(STACK) as usize;
+    let stack_top = stack_base + 16 * 1024;
+    let join = addr_of_mut!(JOIN) as usize;
+    let flags = CLONE_VM
+        | CLONE_FS
+        | CLONE_FILES
+        | CLONE_SIGHAND
+        | CLONE_THREAD
+        | CLONE_SYSVSEM
+        | CLONE_PARENT_SETTID
+        | CLONE_CHILD_SETTID
+        | CLONE_CHILD_CLEARTID;
+    let sibling = bk_syscall!(
+        CLONE,
+        flags,
+        stack_top,
+        addr_of_mut!(SIBLING_TID) as usize,
+        join,
+        0usize
+    ) as isize;
+    // A clone that failed leaves nothing to end as a group; exiting with the
+    // folded status still reports the payload, and the missing `exit_group`
+    // line fails the check.
+    if sibling > 0 {
+        let mut spell = Timespec {
+            tv_sec: SETTLE_SEC,
+            tv_nsec: SETTLE_NSEC,
+        };
+        let _ = bk_syscall!(NANOSLEEP, addr_of_mut!(spell) as usize, 0usize);
+    }
+    seed_line(b"exit_group ok\n");
+    bk_syscall!(94usize, folded as usize);
+    unreachable!("exit_group should not return");
 }
 
 #[panic_handler]

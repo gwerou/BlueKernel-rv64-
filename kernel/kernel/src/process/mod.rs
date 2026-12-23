@@ -190,6 +190,29 @@ impl SignalFrame {
 /// status word (`WIFSIGNALED`/`WTERMSIG`) instead of `exit_code << 8`.
 pub const SIGNAL_EXIT_FLAG: u32 = 0x8000_0000;
 
+/// `Process::group_exit` when no thread has asked for a group exit.
+///
+/// The field is a `usize` so a `u32` exit code can never collide with the
+/// sentinel on a 64-bit target.
+pub const NO_GROUP_EXIT: usize = usize::MAX;
+
+/// The status a dying thread commits to its process's zombie.
+///
+/// A group exit outranks everything else: once one thread asks the whole group
+/// to exit, its siblings die as part of that call rather than of their own
+/// accord, so the process status is the one `exit_group` named — a sibling that
+/// happened to be killed while parked must not rewrite what the parent reads.
+/// Without a group exit, a thread that died of a signal records the signal
+/// (`WIFSIGNALED`), and only a thread that returned through `exit` records its
+/// own code.
+pub fn exit_status(group_code: Option<u32>, term_signal: u32, thread_code: u32) -> u32 {
+    match group_code {
+        Some(code) => code,
+        None if term_signal != 0 => SIGNAL_EXIT_FLAG | (term_signal & 0x7f),
+        None => thread_code,
+    }
+}
+
 /// Whether `signo`'s default disposition (no handler installed) terminates
 /// the process.
 ///
@@ -864,6 +887,10 @@ pub struct Process {
     // Bumped and woken whenever a signal is queued so `sigsuspend` /
     // `sigtimedwait` sleepers re-check their pending set.
     signal_waker: AtomicUsize,
+    // The code `exit_group`, if one thread has asked for the whole group to
+    // exit; [`NO_GROUP_EXIT`] until then. The first request wins, so the
+    // siblings that die because of it keep the status its caller named.
+    group_exit: AtomicUsize,
 }
 
 // SAFETY: `Process` would otherwise be `!Send` only because `threads` holds a
@@ -901,6 +928,7 @@ impl Process {
             limits: SpinLock::new(ProcessLimits::default()),
             signal: SpinLock::new(SignalState::new()),
             signal_waker: AtomicUsize::new(0),
+            group_exit: AtomicUsize::new(NO_GROUP_EXIT),
         });
         // SAFETY: `arc` is the sole strong ref and is not yet observable by any
         // other thread, so this `&mut Process` aliases no live reference.
@@ -945,6 +973,7 @@ impl Process {
             limits: SpinLock::new(*parent.limits.irqsave_read()),
             signal: SpinLock::new(child_sig),
             signal_waker: AtomicUsize::new(0),
+            group_exit: AtomicUsize::new(NO_GROUP_EXIT),
         });
         // SAFETY: `arc` is the sole strong ref and is not yet observable.
         let p = unsafe { Arc::as_ptr(&arc).cast_mut().as_mut().unwrap() };
@@ -959,6 +988,35 @@ impl Process {
 
     pub fn parent(&self) -> Option<Arc<Process>> {
         self.topology.irqsave_read().parent.upgrade()
+    }
+
+    /// Record that `code` is the status the whole thread group is exiting with.
+    ///
+    /// Returns the code the group is exiting with, which is `code` unless a
+    /// sibling asked first: `exit_group` in the second thread of a dying group
+    /// must not rewrite the status its parent is about to read.
+    pub fn request_group_exit(&self, code: u32) -> u32 {
+        match self.group_exit.compare_exchange(
+            NO_GROUP_EXIT,
+            code as usize,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => code,
+            Err(existing) => existing as u32,
+        }
+    }
+
+    /// The status the group is exiting with, if any thread asked for that.
+    ///
+    /// Every thread that comes back to the kernel checks this before it would
+    /// return to user mode, which is how a sibling that never calls
+    /// `exit_group` itself still dies with the group.
+    pub fn group_exit_code(&self) -> Option<u32> {
+        match self.group_exit.load(Ordering::Acquire) {
+            NO_GROUP_EXIT => None,
+            code => Some(code as u32),
+        }
     }
 
     /// Access this process's signal state.  Callers take the returned
@@ -1233,6 +1291,32 @@ mod tests {
         let killed = child_exit_siginfo(Pid(43), SIGNAL_EXIT_FLAG | 9);
         assert_eq!(word(&killed, 8), 2, "si_code = CLD_KILLED");
         assert_eq!(word(&killed, 24), 9, "si_status = the signal number");
+    }
+
+    /// The process status a group exit names outranks what the last thread to
+    /// die would otherwise have committed: a sibling killed on the way out must
+    /// not rewrite what the parent reads.
+    #[test]
+    fn a_group_exit_outranks_the_last_thread_to_die() {
+        // No group exit: the thread's own code, or the signal that killed it.
+        assert_eq!(exit_status(None, 0, 7), 7);
+        assert_eq!(exit_status(None, 9, 7), SIGNAL_EXIT_FLAG | 9);
+        // A group exit: one status for the group, whoever retires last.
+        assert_eq!(exit_status(Some(0x2a), 0, 7), 0x2a);
+        assert_eq!(exit_status(Some(0x2a), 9, 7), 0x2a);
+    }
+
+    /// The first `exit_group` wins, so a second thread calling it does not
+    /// change the status the parent is about to read; until then the process
+    /// has no group exit at all.
+    #[test]
+    fn the_first_group_exit_names_the_status() {
+        let process = Process::new(ROOT_PID, Weak::new()).expect("Process::new failed");
+        assert_eq!(process.group_exit_code(), None);
+        assert_eq!(process.request_group_exit(0x2a), 0x2a);
+        assert_eq!(process.group_exit_code(), Some(0x2a));
+        assert_eq!(process.request_group_exit(0x2b), 0x2a);
+        assert_eq!(process.group_exit_code(), Some(0x2a));
     }
 
     #[test]

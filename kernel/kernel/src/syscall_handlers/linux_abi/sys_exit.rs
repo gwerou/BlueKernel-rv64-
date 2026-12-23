@@ -12,27 +12,64 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `exit(2)`: terminate the calling thread.
+//! `exit(2)` and `exit_group(2)`.
 //!
-//! The kernel has no thread group `exit_group` semantics yet, so this ends the
-//! calling thread exactly like the native `ExitThread` syscall: the scheduler
-//! retires it and never returns here. A pure `exit` from the first user process
-//! is the normal end of the boot payload, and without this entry the call fell
-//! through the Linux ABI table and the program spun in its panic handler.
+//! Both retire the calling thread and never return. They differ in what the
+//! rest of the thread group does, which is the whole point of having two:
+//!
+//! * `exit` ends *this* thread. Its siblings keep running, and the process
+//!   becomes a zombie only when the last one is gone — that is what
+//!   `pthread_exit` in the last thread of a program looks like, and what a
+//!   `main` that returned through a runtime's thread exit produces.
+//! * `exit_group` records one status for the whole group and then ends *every*
+//!   thread of it. The siblings that never call the syscall are stopped on
+//!   their way back to user mode (`arch::riscv::trap::arm_after_user_arm`),
+//!   which is the only place a thread that is already in the kernel can be
+//!   stopped without touching its user context: a compute-bound sibling gets
+//!   there on the next timer tick, one blocked in a syscall on that syscall's
+//!   return. `commit_zombie` then commits that one status rather than the
+//!   code or signal the last thread happened to die with
+//!   ([`crate::process::exit_status`]).
+//!
+//! This is what a C runtime needs from `exit`: `return` from `main` calls
+//! `exit`, and every thread of the process must go with it instead of being
+//! left to run after the address space is gone.
 
 use crate::syscall_handlers::Context;
 
 #[inline]
-pub fn do_exit(code: i32) -> ! {
-    // The status has no observer yet (no `wait4` on this table), so print it:
+fn report(marker: &str, code: i32) {
+    // The status has no observer on this table yet (no `wait4`), so print it:
     // it is the only channel a boot payload has for reporting a result, and the
     // boot check asserts on it.
     let thread = crate::scheduler::current_thread_ref();
     crate::kearly_println!(
-        "[exit] thread 0x{:x} code 0x{:x}",
+        "[{}] thread 0x{:x} code 0x{:x}",
+        marker,
         crate::thread::Thread::id(thread),
         code as u32
     );
+}
+
+#[inline]
+pub fn do_exit(code: i32) -> ! {
+    report("exit", code);
+    crate::scheduler::retire_me();
+    unreachable!("retire_me() must not return to the exiting thread")
+}
+
+/// `exit_group` — record the group's status, then end this thread.
+///
+/// The other threads of the group notice the request at their next return to
+/// user mode and retire themselves; the last one to go commits the status
+/// recorded here to the zombie.
+#[inline]
+pub fn do_exit_group(code: i32) -> ! {
+    // Outside a process there is no group to end, so this is just `exit`.
+    if let Some(process) = crate::process::current_process() {
+        let _ = process.request_group_exit(code as u32);
+    }
+    report("exit_group", code);
     crate::scheduler::retire_me();
     unreachable!("retire_me() must not return to the exiting thread")
 }
@@ -41,4 +78,14 @@ pub fn do_exit(code: i32) -> ! {
 pub fn handle_context(ctx: &Context) -> usize {
     map_args!(ctx.args, 0, code, i32);
     do_exit(code)
+}
+
+/// `exit_group`, as the table names it.
+pub(crate) mod sys_exit_group {
+    use crate::syscall_handlers::Context;
+
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, code, i32);
+        super::do_exit_group(code)
+    }
 }

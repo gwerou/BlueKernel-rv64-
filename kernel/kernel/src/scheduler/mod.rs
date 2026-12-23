@@ -277,12 +277,14 @@ fn cleanup_retired_thread(old: &mut ThreadNode) {
     if let Some(process) = old.process() {
         process.remove_thread(old);
         if process.has_no_threads() {
-            let term_signal = old.term_signal();
-            let exit_code = if term_signal != 0 {
-                crate::process::SIGNAL_EXIT_FLAG | (term_signal & 0x7f)
-            } else {
-                old.exit_code()
-            };
+            // A group exit is the process's status even for the siblings it
+            // killed on the way out: `exit_group` names one code for the whole
+            // group, so whichever thread retires last commits that code.
+            let exit_code = crate::process::exit_status(
+                process.group_exit_code(),
+                old.term_signal(),
+                old.exit_code(),
+            );
             crate::process::ProcessManager::get().commit_zombie(process.pid(), exit_code);
         }
     }
