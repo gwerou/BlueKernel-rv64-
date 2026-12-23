@@ -21,8 +21,8 @@
 //! expensive one — allocating, zeroing, registering with the COW table,
 //! installing the leaf, or the trap machinery that wraps them.
 //!
-//! This probe answers that for the first [`SAMPLES`] demand faults of a boot and
-//! then switches itself off. A boot only has to be measured once; after the
+//! This probe answers that for [`SAMPLES`] demand faults taken from the middle of
+//! a burst, after [`WARMUP`] have gone by, and then switches itself off. A boot only has to be measured once; after the
 //! count is reached each stage costs one relaxed load and a predictable branch,
 //! and nothing is printed.
 //!
@@ -38,6 +38,15 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// How many demand faults are broken down before the probe goes quiet.
 const SAMPLES: usize = 8;
+
+/// How many faults are passed over before the window opens.
+///
+/// The first faults of a boot are not a fault: they allocate the intermediate
+/// page table levels, grow the allocator's free lists and touch cold memory for
+/// the first time, and their sum comes to four times what the payload measures
+/// over a warm range of pages. Opening the window in the middle of a burst is
+/// what makes these numbers comparable with the payload's `fault` figure.
+const WARMUP: usize = 100;
 
 /// QEMU `virt`'s `timebase-frequency`. Only used to turn ticks into ns.
 const NS_PER_TICK: u64 = 100;
@@ -68,7 +77,11 @@ impl Stage {
     const ALL: usize = 6;
 }
 
-/// Demand faults completed so far. The probe is active while this is below
+/// Demand faults seen so far, including the ones passed over. The window is
+/// `WARMUP .. WARMUP + SAMPLES`.
+static ATTEMPT: AtomicUsize = AtomicUsize::new(0);
+
+/// Demand faults recorded so far; the probe prints when this reaches
 /// [`SAMPLES`].
 static SAMPLED: AtomicUsize = AtomicUsize::new(0);
 
@@ -121,7 +134,8 @@ fn ticks() -> u64 {
 /// the paths that fail to repair.
 #[inline]
 pub(crate) fn begin_fault() -> bool {
-    if SAMPLED.load(Ordering::Relaxed) >= SAMPLES {
+    let seen = ATTEMPT.fetch_add(1, Ordering::Relaxed);
+    if !(WARMUP..WARMUP + SAMPLES).contains(&seen) {
         return false;
     }
     OWNER
@@ -139,8 +153,9 @@ pub(crate) fn end_fault() {
     let mean =
         |stage: Stage| TICKS[stage as usize].load(Ordering::Relaxed) * NS_PER_TICK / SAMPLES as u64;
     crate::kprintln!(
-        "fault-probe: {} demand faults, ns each: find-vma {} alloc {} zero {} cow {} map {} flush {}",
+        "fault-probe: {} demand faults after {}, ns each: find-vma {} alloc {} zero {} cow {} map {} flush {}",
         SAMPLES,
+        WARMUP,
         mean(Stage::FindVma),
         mean(Stage::Alloc),
         mean(Stage::Zero),

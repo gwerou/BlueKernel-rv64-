@@ -53,14 +53,22 @@ const NO_CORE: usize = usize::MAX;
 /// owner, so the value never disagrees with the lock.
 static CONSOLE_OWNER: AtomicUsize = AtomicUsize::new(NO_CORE);
 
-/// How many times a writer looks for the lock before printing anyway.
+/// How many times a *kernel record* looks for the lock before printing anyway.
 ///
 /// A writer that gave up on the first look spliced into the line already on the
 /// wire, and two threads retiring at the same instant are enough to produce
-/// that. It must still never wait without a bound: the owner may be a panic
-/// that will never finish its line, and a console that has stopped speaking is
-/// worse than one duplicated line.
-const CONSOLE_WAIT_SPINS: usize = 8_192;
+/// that. It must still never wait without a bound: the owner may be a core that
+/// will never finish its line, and a console that has stopped speaking is worse
+/// than one duplicated line.
+///
+/// The bound has to outlast the longest thing a holder does while owning the
+/// console. That is not the device write — it is the `format_args!` pass that
+/// builds the line, which under emulation costs hundreds of microseconds. At
+/// eight thousand spins this budget expired inside a formatting pass often
+/// enough to tear a status line and time a boot check out (run 51329536683),
+/// so it is set to about a millisecond of guest time: long enough to outlast a
+/// record, short enough to still give up on a console that has stopped.
+const CONSOLE_WAIT_SPINS: usize = 1 << 20;
 
 /// The console, for as long as this guard lives.
 ///
@@ -84,6 +92,23 @@ impl OutputGuard {
             lock: None,
             owned: false,
             previous_owner: NO_CORE,
+        }
+    }
+
+    fn take_blocking() -> Self {
+        let lock = loop {
+            if let Some(lock) = CONSOLE_WRITE_LOCK.try_irqsave_lock() {
+                break lock;
+            }
+            core::hint::spin_loop();
+        };
+        // Written after the lock is held, exactly as `take` does: the owner is
+        // only ever read by a core asking whether it may re-enter.
+        let previous_owner = CONSOLE_OWNER.swap(crate::arch::current_cpu_id(), Ordering::AcqRel);
+        Self {
+            lock: Some(lock),
+            owned: true,
+            previous_owner,
         }
     }
 
@@ -143,6 +168,23 @@ pub fn hold_output() -> OutputGuard {
         return OutputGuard::none();
     }
     OutputGuard::take()
+}
+
+/// Take the console for one whole user `write(2)`, waiting for as long as that
+/// takes.
+///
+/// A record cannot wait without a bound — a core that has stopped inside a line
+/// must not be able to silence the rest of the machine. A `write(2)` can: it is
+/// a syscall, the console is held only between taking it and finishing one line,
+/// and the holder never waits for the waiter, so the wait ends. Giving the user
+/// path a budget instead is what spliced `uefi ok 12B` into the middle of
+/// `[INFO] thread [...] user retired` in run 51329536683: the record owned the
+/// console while formatting, and the write gave up and printed through it.
+pub fn hold_output_blocking() -> OutputGuard {
+    if console_owned_here() {
+        return OutputGuard::none();
+    }
+    OutputGuard::take_blocking()
 }
 
 /// Print one whole formatted record while owning the console.
