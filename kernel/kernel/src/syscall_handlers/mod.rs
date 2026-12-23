@@ -841,9 +841,9 @@ fn waitpid_impl(pid: c_int, status_ptr: *mut c_int, options: c_int) -> core::ffi
         // EINTR instead of sleeping; on return to user mode the signal frame
         // is built and the handler runs. Only signals not masked by the
         // process's current sigmask count, matching POSIX wait interruption.
-        {
+        if caller.pending(core::sync::atomic::Ordering::Relaxed) != 0 {
             let sig = caller.signal().irqsave_lock();
-            let pending = sig.sigpending & !sig.sigmask;
+            let pending = caller.pending(core::sync::atomic::Ordering::Relaxed) & !sig.sigmask;
             if pending != 0 {
                 return (EINTR as c_long).wrapping_neg();
             }
