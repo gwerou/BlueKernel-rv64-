@@ -80,11 +80,22 @@ pub(crate) enum Stage {
     Map = 5,
     /// `sfence.vma` for the one page.
     Flush = 6,
+    /// Waiting for the address space's lock to look the VMA up.
+    ///
+    /// Inside [`Stage::FindVma`], not beside it: the lookup stage prices the
+    /// lock and the search together, and this half says how much of it was
+    /// queueing behind other harts. Four harts fault through the same lock
+    /// during boot, and a stage that is mostly waiting is not a slow search.
+    VmaWait = 7,
+    /// Waiting for the same lock to install the leaf.
+    ///
+    /// Inside [`Stage::Map`], on the same terms.
+    MapWait = 8,
 }
 
 impl Stage {
     /// Number of stages, for the accumulator array.
-    const ALL: usize = 7;
+    const ALL: usize = 9;
 }
 
 /// Demand faults seen so far, including the ones passed over. The window is
@@ -115,6 +126,8 @@ fn me() -> usize {
 
 /// Accumulated ticks per stage, indexed by [`Stage`].
 static TICKS: [AtomicU64; Stage::ALL] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -174,7 +187,7 @@ pub(crate) fn end_fault() {
     let mean =
         |stage: Stage| TICKS[stage as usize].load(Ordering::Relaxed) * NS_PER_TICK / SAMPLES as u64;
     crate::kprintln!(
-        "fault-probe: {} demand faults after {}, ns each: find-vma {} alloc {} zero {} zero-again {} cow {} map {} flush {}",
+        "fault-probe: {} demand faults after {}, ns each: find-vma {} alloc {} zero {} zero-again {} cow {} map {} flush {}, of which waiting on the lock: vma {} map {}",
         SAMPLES,
         WARMUP,
         mean(Stage::FindVma),
@@ -184,6 +197,8 @@ pub(crate) fn end_fault() {
         mean(Stage::Cow),
         mean(Stage::Map),
         mean(Stage::Flush),
+        mean(Stage::VmaWait),
+        mean(Stage::MapWait),
     );
 }
 
