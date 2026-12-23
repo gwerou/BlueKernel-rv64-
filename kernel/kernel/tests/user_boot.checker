@@ -7,7 +7,10 @@
 // COUNT: init_user_app: spawned user process == 1
 // SEND-AFTER: init_user_app: spawned user process :: hi\r
 // SEND-AFTER: ^RAW :: k
-// COUNT: \[exit\] thread .* code 0x4f4b0000 == 1
+// COUNT: \[exit_group\] thread .* code 0x4f4b0000 == 1
+// COUNT: exit_group ok == 1
+// ASSERT-FAIL: eg thread survived
+// ASSERT-FAIL: \[exit\] thread .* code 0xdead
 // COUNT: \[exit\] thread .* code 0x7 == 1
 // COUNT: writev ok == 1
 // COUNT: clock ok [0-9][0-9]*ms == 1
@@ -19,13 +22,21 @@
 // COUNT: paths ok == 1
 // COUNT: futex ok == 1
 // COUNT: threads ok == 1
-// COUNT: thread .* user retired == 2
+// COUNT: thread .* user retired == 3
 //
-// SUCCEED-ON-COUNTS rather than ASSERT-SUCC: the payload now has two user
-// threads, so the first `user retired` line belongs to the thread the payload
-// spawned, not to the program. An ASSERT-SUCC on that line would stop reading
-// while the markers after it were still unprinted. Counting the retirements and
-// every marker keeps the same "the payload finished, not just started" check
-// without depending on which thread gets there first. `kernel_image` stays in
-// the idle loop after the payload exits, and the checker terminates QEMU once
-// every count is satisfied.
+// SUCCEED-ON-COUNTS rather than ASSERT-SUCC: the payload now has three user
+// threads — the program's own, the one the `clone` step spawns, and the one the
+// `exit_group` step spawns — so the first `user retired` line belongs to a
+// spawned thread, not to the program. An ASSERT-SUCC on that line would stop
+// reading while the markers after it were still unprinted. Counting the
+// retirements and every marker keeps the same "the payload finished, not just
+// started" check without depending on which thread gets there first.
+// `kernel_image` stays in the idle loop after the payload exits, and the
+// checker terminates QEMU once every count is satisfied.
+//
+// The program now ends through `exit_group(2)` rather than `exit(2)`, which is
+// what a C runtime does when `main` returns, so the status line is
+// `[exit_group] ... code 0x4f4b0000` — the payload's folded "OK". The
+// `ASSERT-FAIL: eg thread survived` line is the point of that step: the
+// sibling that the group exit killed would have printed it had it lived, and a
+// group exit that only retired its caller is exactly the bug worth failing on.

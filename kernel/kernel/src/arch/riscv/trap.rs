@@ -490,6 +490,20 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
     // stays a simple `=> arm_after_user_arm(ctx, sp)` or explicit `return sp`.
     #[cfg(target_arch = "riscv64")]
     fn arm_after_user_arm(ctx: &mut Context, sp: usize) -> usize {
+        // A thread group that asked for `exit_group` takes this thread before
+        // any signal handler does: `exit_group` is not something a program can
+        // catch, and a sibling that never made the call only learns about it
+        // here — on the tick for a compute loop, on the syscall return for a
+        // blocked thread.
+        if crate::process::current_process()
+            .is_some_and(|process| process.group_exit_code().is_some())
+        {
+            crate::kearly_println!(
+                "[exit_group] thread 0x{:x} stopped with the group",
+                crate::thread::Thread::id(crate::scheduler::current_thread_ref())
+            );
+            crate::scheduler::retire_me();
+        }
         crate::process::try_inject_signal(ctx);
         sp
     }
