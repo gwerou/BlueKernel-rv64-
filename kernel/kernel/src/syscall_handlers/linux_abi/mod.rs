@@ -17,6 +17,7 @@ pub(super) mod errno;
 pub(super) mod futex;
 pub(super) mod sys_brk;
 pub(super) mod sys_close;
+pub(super) mod sys_cwd;
 pub(super) mod sys_exit;
 pub(super) mod sys_getdents64;
 pub(super) mod sys_identity;
@@ -44,6 +45,7 @@ pub(crate) use sys_identity::{
 };
 // `exit` and `exit_group` share one module for the same reason as the pairs
 // above: the table names the inner module, and both calls end the thread.
+pub(crate) use sys_cwd::{sys_chdir, sys_fchdir, sys_getcwd};
 pub(crate) use sys_exit::sys_exit_group;
 pub(crate) use sys_path::{sys_faccessat, sys_mkdirat, sys_unlinkat};
 pub(crate) use sys_stat::{sys_fstat, sys_newfstatat};

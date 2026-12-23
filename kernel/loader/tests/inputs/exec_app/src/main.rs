@@ -2005,6 +2005,125 @@ fn path_smoke() -> u32 {
     if too_long != -36 {
         return 14 | (((-too_long) as u32 & 0xff) << 8);
     }
+
+    // 11. The working directory. Every relative path used to be refused, so the
+    //     only way to prove they work now is to move somewhere and open a file
+    //     by a name that has no slash in it.
+    const CHDIR: usize = 49;
+    const FCHDIR: usize = 50;
+    const GETCWD: usize = 17;
+    const O_DIRECTORY: usize = 0o200000;
+    const ENOTDIR: isize = -20;
+    const ERANGE: isize = -34;
+
+    if bk_syscall!(MKDIRAT, AT_FDCWD, dir.as_ptr(), 0o755) as isize != 0 {
+        return 15;
+    }
+    let fd = bk_syscall!(OPENAT, AT_FDCWD, file.as_ptr(), O_CREAT_RDWR, 0o644usize) as isize;
+    if fd < 0 {
+        return 16 | (((-fd) as u32 & 0xff) << 8);
+    }
+    if bk_syscall!(WRITE, fd as usize, PAYLOAD.as_ptr() as usize, PAYLOAD.len()) != PAYLOAD.len() {
+        let _ = bk_syscall!(CLOSE, fd as usize);
+        return 17;
+    }
+    let _ = bk_syscall!(CLOSE, fd as usize);
+
+    // 11a. `cd` into it, then open the file by its bare name.
+    if bk_syscall!(CHDIR, dir.as_ptr()) as isize != 0 {
+        return 18;
+    }
+    let rel = openat_with(b"f\0", O_RDONLY);
+    if rel < 0 {
+        return 19 | (((-rel) as u32 & 0xff) << 8);
+    }
+    let mut back = [0u8; 2];
+    let got = bk_syscall!(READ, rel as usize, back.as_mut_ptr() as usize, back.len()) as isize;
+    let _ = bk_syscall!(CLOSE, rel as usize);
+    if got != PAYLOAD.len() as isize || back != *PAYLOAD {
+        return 20;
+    }
+
+    // 11b. `getcwd` reports the path just entered, and counts its terminator.
+    let mut cwd = [0u8; 64];
+    let n = bk_syscall!(GETCWD, cwd.as_mut_ptr() as usize, cwd.len()) as isize;
+    // Length including the terminator, then the bytes themselves. The compare is
+    // a loop on purpose: a slice `==` would link `memcmp`, which this
+    // freestanding payload does not provide.
+    let want = (dir.len() - 1) as isize + 1;
+    let mut same = n == want;
+    let mut i = 0;
+    while same && i + 1 < dir.len() {
+        same = cwd[i] == dir[i];
+        i += 1;
+    }
+    if !same {
+        return 21 | ((n as u32 & 0xff) << 8);
+    }
+    // 11c. One byte short is `ERANGE`, not a truncated path.
+    let short = bk_syscall!(GETCWD, cwd.as_mut_ptr() as usize, want as usize - 1) as isize;
+    if short != ERANGE {
+        return 22 | (((-short) as u32 & 0xff) << 8);
+    }
+
+    // 11d. `..` walks back out, which is what makes a relative path useful in
+    //      more than one directory.
+    let sub = b"/bl-path-test/sub\0";
+    let up = b"../f\0";
+    if bk_syscall!(MKDIRAT, AT_FDCWD, sub.as_ptr(), 0o755) as isize != 0 {
+        return 23;
+    }
+    if bk_syscall!(CHDIR, sub.as_ptr()) as isize != 0 {
+        return 24;
+    }
+    let up_fd = openat_with(up, O_RDONLY);
+    if up_fd < 0 {
+        return 25 | (((-up_fd) as u32 & 0xff) << 8);
+    }
+    let _ = bk_syscall!(CLOSE, up_fd as usize);
+
+    // 11e. `fchdir` takes a directory descriptor: back to `/`, then in again
+    //      through the descriptor. A regular file's descriptor is `ENOTDIR`.
+    let dir_fd = openat_with(dir, O_RDONLY | O_DIRECTORY);
+    if dir_fd < 0 {
+        return 26 | (((-dir_fd) as u32 & 0xff) << 8);
+    }
+    let root = b"/\0";
+    if bk_syscall!(CHDIR, root.as_ptr()) as isize != 0 {
+        return 27;
+    }
+    if bk_syscall!(FCHDIR, dir_fd as usize) as isize != 0 {
+        return 28;
+    }
+    let _ = bk_syscall!(CLOSE, dir_fd as usize);
+    let again = openat_with(b"f\0", O_RDONLY);
+    if again < 0 {
+        return 29 | (((-again) as u32 & 0xff) << 8);
+    }
+    let not_a_dir_syscall = bk_syscall!(FCHDIR, again as usize) as isize;
+    let _ = bk_syscall!(CLOSE, again as usize);
+    if not_a_dir_syscall != ENOTDIR {
+        return 30 | (((-not_a_dir_syscall) as u32 & 0xff) << 8);
+    }
+
+    // 11f. Put the tree back the way it was found, so a rerun of the payload in
+    //      the same boot does not trip over its own leftovers.
+    if bk_syscall!(CHDIR, root.as_ptr()) as isize != 0 {
+        return 31;
+    }
+    if bk_syscall!(UNLINKAT, AT_FDCWD, file.as_ptr(), 0usize) as isize != 0 {
+        return 32;
+    }
+    if bk_syscall!(UNLINKAT, AT_FDCWD, sub.as_ptr(), AT_REMOVEDIR) as isize != 0 {
+        return 33;
+    }
+    if bk_syscall!(UNLINKAT, AT_FDCWD, dir.as_ptr(), AT_REMOVEDIR) as isize != 0 {
+        return 34;
+    }
+    let marked = seed_line(b"cwd ok\n");
+    if marked != 0 {
+        return 35 | ((marked as u32 & 0xff) << 8);
+    }
     seed_line(b"paths ok\n")
 }
 

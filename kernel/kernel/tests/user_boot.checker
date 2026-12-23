@@ -19,6 +19,7 @@
 // COUNT: dents ok [0-9][0-9]* == 1
 // COUNT: uefi ok [0-9][0-9]*B == 1
 // COUNT: id ok [1-9][0-9]* [0-9][0-9]* == 1
+// COUNT: cwd ok == 1
 // COUNT: paths ok == 1
 // COUNT: futex ok == 1
 // COUNT: threads ok == 1

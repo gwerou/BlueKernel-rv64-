@@ -23,9 +23,17 @@
 //!
 //! All three take `(dirfd, path, ...)`, so they share [`read_user_path`] — one
 //! copy of the rule about which descriptors and which paths are accepted, which
-//! is also what `openat` uses. Resolution is `AT_FDCWD` plus an absolute path
-//! only: a relative path needs the process working directory, which is not
-//! plumbed in yet, and answering the wrong path is worse than refusing.
+//! is also what `openat` and `newfstatat` use. A path may be absolute or
+//! relative: a relative one is resolved against `dirfd` — `AT_FDCWD` means the
+//! working directory, anything else must be a directory descriptor, whose own
+//! path becomes the prefix. That is what makes `cd`, `cat f` and `openat(dirfd,
+//! "../f")` mean on this ABI what they mean on Linux; before, every relative
+//! path was refused with `EINVAL` because the working directory was not
+//! plumbed in.
+//!
+//! `..` needs no handling here. The VFS resolves the joined absolute path one
+//! component at a time and its `lookup("..")` already walks to the parent (the
+//! root is its own parent), so `/a/b/../c` reaches `/a/c` on the way down.
 //!
 //! `faccessat` checks existence, not permissions. Every process on this kernel
 //! runs as the same identity (`uid 0`, see [`super::sys_identity`]), so the
@@ -47,17 +55,41 @@ const AT_REMOVEDIR: i32 = 0x200;
 /// stack and still covers every path this kernel can mount today.
 pub(super) const PATH_MAX: usize = 256;
 
-/// `AT_FDCWD` and an absolute path are the only accepted combination.
+/// The absolute prefix a relative path is resolved against.
+///
+/// `None` means "the caller passed an absolute path"; the VFS then resolves it
+/// from the root itself, and the working directory never comes into it.
+fn dir_prefix(dirfd: i32) -> Result<Option<alloc::string::String>, isize> {
+    if dirfd == AT_FDCWD {
+        return Ok(None);
+    }
+    match super::super::vfs_syscalls::dir_of_fd(dirfd) {
+        Ok(dir) => Ok(Some(dir.get_full_path())),
+        Err(e) => Err(e.to_errno() as isize),
+    }
+}
+
+/// Read a caller's path and hand the VFS an absolute, NUL-terminated string.
 ///
 /// # Errors
-/// - [`crate::error::code::EINVAL`] — `dirfd` is not `AT_FDCWD`, the path is null or
-///   relative, or the calling thread has no process.
+/// - [`crate::error::code::EINVAL`] — the path pointer is null, or the calling
+///   thread has no process to read it from.
+/// - [`crate::error::code::ENOENT`] — the path is empty. Linux answers the
+///   empty path this way rather than with `EINVAL`, because a caller probing
+///   for a name it built itself gets further with "no such file".
 /// - [`crate::error::code::EFAULT`] — the path leaves user-readable memory.
-/// - [`crate::error::code::ENAMETOOLONG`] — no terminator within [`PATH_MAX`].
+/// - [`crate::error::code::ENAMETOOLONG`] — no terminator within [`PATH_MAX`],
+///   or `dirfd` plus the path do not fit in one.
+/// - [`crate::error::code::EBADF`] / [`crate::error::code::ENOTDIR`] — `dirfd`
+///   is neither `AT_FDCWD` nor an open directory.
 pub(super) fn read_user_path(dirfd: i32, path: usize) -> Result<([u8; PATH_MAX], usize), isize> {
-    if dirfd != AT_FDCWD || path == 0 {
+    if path == 0 {
         return Err(error::code::EINVAL.to_errno() as isize);
     }
+    // The descriptor is checked before any caller memory is touched, so a bad
+    // `dirfd` is reported as `EBADF`/`ENOTDIR` rather than as whatever the path
+    // copy happens to say first.
+    let prefix = dir_prefix(dirfd)?;
     let root = match user_access::current_root() {
         Ok(root) => root,
         Err(e) => return Err(e.to_errno() as isize),
@@ -67,13 +99,34 @@ pub(super) fn read_user_path(dirfd: i32, path: usize) -> Result<([u8; PATH_MAX],
         Ok(len) => len,
         Err(e) => return Err(e.to_errno() as isize),
     };
-    if len == 0 || buffer[0] != b'/' {
-        return Err(error::code::EINVAL.to_errno() as isize);
+    if len == 0 {
+        return Err(error::code::ENOENT.to_errno() as isize);
     }
-    // `copy_string_from_user` never fills the buffer, so the terminator lands
-    // inside it and the VFS can read the path as a C string.
-    buffer[len] = 0;
-    Ok((buffer, len))
+    let Ok(relative) = core::str::from_utf8(&buffer[..len]) else {
+        return Err(error::code::EINVAL.to_errno() as isize);
+    };
+    if relative.starts_with('/') {
+        // `copy_string_from_user` never fills the buffer, so the terminator
+        // lands inside it and the VFS can read the path as a C string.
+        buffer[len] = 0;
+        return Ok((buffer, len));
+    }
+    let Some(prefix) = prefix else {
+        // `AT_FDCWD` with a relative path: the VFS resolves it against the
+        // working directory itself, so it stays as the caller wrote it.
+        buffer[len] = 0;
+        return Ok((buffer, len));
+    };
+    // The root's own path is "/", and joining that with "/" would produce a
+    // double slash the VFS tolerates but a log line does not need.
+    let resolved = alloc::format!("{}/{}", prefix.trim_end_matches('/'), relative);
+    let bytes = resolved.as_bytes();
+    if bytes.len() >= PATH_MAX {
+        return Err(error::code::ENAMETOOLONG.to_errno() as isize);
+    }
+    buffer[..bytes.len()].copy_from_slice(bytes);
+    buffer[bytes.len()] = 0;
+    Ok((buffer, bytes.len()))
 }
 
 /// `mkdirat(2)`: create one directory.
@@ -193,18 +246,23 @@ mod tests {
     // crate and collides with its `panic_handler`.
     use blueos_test_macro::test;
 
-    // The kernel's own unit tests run without a user process, so the resolver
-    // rejects everything: these pin the argument checks that must not depend on
-    // there being a caller.
+    // The kernel's own unit tests run without a user process, so nothing can be
+    // read out of a caller's memory: these pin the argument checks that must not
+    // depend on there being one.
     #[test]
-    fn relative_paths_and_foreign_descriptors_are_refused() {
-        assert_eq!(
-            read_user_path(3, 0x1000),
-            Err(error::code::EINVAL.to_errno() as isize)
-        );
+    fn a_null_path_is_invalid() {
         assert_eq!(
             read_user_path(AT_FDCWD, 0),
             Err(error::code::EINVAL.to_errno() as isize)
+        );
+        // The descriptor is resolved before its path is read, so a real
+        // (non-`AT_FDCWD`) descriptor is still checked with no caller around.
+        // With no process there is no descriptor table either, and `EBADF` is
+        // the honest answer; what matters is that it is not `EINVAL`, which is
+        // what this call used to say about every `dirfd`.
+        assert_eq!(
+            read_user_path(3, 0x1000),
+            Err(error::code::EBADF.to_errno() as isize)
         );
     }
 
