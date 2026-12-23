@@ -651,7 +651,7 @@ impl AddressSpace {
     /// failure and the fault handler must fall through to the fatal arm.
     #[cfg(all(paging, target_arch = "riscv64"))]
     pub(crate) fn demand_zero_page(&self, fault_va: usize, vma_flags: MemFlags) -> bool {
-        use crate::mm::fault_probe::{Probe, Stage};
+        use crate::mm::fault_probe::{self, Probe, Stage};
 
         let phys = {
             let _alloc = Probe::begin(Stage::Alloc);
@@ -662,14 +662,22 @@ impl AddressSpace {
         };
 
         // Zero-fill the frame through the kernel direct map (phys == virt in
-        // M-mode).
+        // M-mode). The clear is spelled out in `mm::zero` because the shape of
+        // this loop is the difference between 512 stores and 4096.
+        let dst = crate::mm::kernel_phys_to_virt(PhysicalAddress::new(phys)).into_raw() as *mut u8;
         {
             let _zero = Probe::begin(Stage::Zero);
-            unsafe {
-                let dst = crate::mm::kernel_phys_to_virt(PhysicalAddress::new(phys)).into_raw()
-                    as *mut u8;
-                core::ptr::write_bytes(dst, 0, PageEntry::PAGE_SIZE);
-            }
+            // SAFETY: `phys` is a freshly allocated order-0 frame, so the
+            // direct map of it is one whole page this hart owns.
+            unsafe { crate::mm::zero::zero_page(dst) };
+        }
+        if fault_probe::sampling_here() {
+            // Only while measured, and only to answer one question: is the
+            // clear bound by the stores or by the cold memory behind them?
+            // This second pass writes lines the first one just wrote.
+            let _again = Probe::begin(Stage::ZeroAgain);
+            // SAFETY: same frame, same page, still this hart's.
+            unsafe { crate::mm::zero::zero_page(dst) };
         }
 
         // Register with the COW refcount table.  Refcount starts at 1 — this

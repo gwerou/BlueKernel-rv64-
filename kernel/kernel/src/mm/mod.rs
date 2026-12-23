@@ -39,6 +39,11 @@ pub mod paging;
 #[cfg(all(paging, target_arch = "riscv64"))]
 pub mod fault_probe;
 
+/// Clearing a frame. Not riscv64-specific by nature, but nothing else calls it
+/// yet, and an unused `pub` module in a kernel is dead weight.
+#[cfg(all(paging, target_arch = "riscv64"))]
+pub mod zero;
+
 #[cfg(all(paging, target_arch = "riscv64"))]
 pub mod user_access;
 

@@ -770,6 +770,32 @@ const NS_PER_SEC: i64 = 1_000_000_000;
 /// step's cost beyond a blink.
 const PERF_PASSES: usize = 3;
 
+/// Iterations of the calibration loop, a loop with no memory access and no
+/// trap in it.
+///
+/// Every other number on the `perf ok` line is a mix of guest instructions and
+/// the host's willingness to run them, and the host is a shared CI runner whose
+/// speed moves by tens of percent between runs — the same debug profile froze
+/// its `touch` control at 232 ns in one run and 150 ns in another. Nothing can
+/// be compared across runs without a reference that comes from the guest alone.
+/// This loop is that reference: it is the same instruction stream in every
+/// build, it touches no page and crosses no privilege level, so whatever
+/// changes its cost between two runs is the host.
+///
+/// Four thousand iterations, because a shorter loop is dominated by reading the
+/// counter twice.
+const PERF_CALIB: usize = 4_000;
+
+/// Where the calibration loop's result goes.
+///
+/// It has to go somewhere a store cannot be removed from. The first version of
+/// this added the result into the syscall loop's `sink` — which is not read
+/// again afterwards — and the optimiser removed the loop with it: 4000
+/// iterations came back as 4 ticks of a 10 MHz clock, an impossible 0.1 ns per
+/// iteration, and a figure that would have normalised every run by noise.
+/// `write_volatile` is not removable, so the loop that feeds it is not either.
+static mut CALIB_SINK: u64 = 0;
+
 /// `struct timespec` as two little-endian i64 words.
 #[cfg(all(target_arch = "riscv64", linux_abi_payload))]
 fn timespec_bytes(buffer: &mut [u8; 16], seconds: i64, nanos: i64) {
@@ -2432,7 +2458,8 @@ fn exit_group_smoke(folded: u32) -> ! {
 /// describes the best case — which is exactly what makes it comparable between
 /// two builds, where the noise is different but the floor is the same.
 ///
-/// Four numbers, each one a cost the kernel owns:
+/// Four numbers, each one a cost the kernel owns, plus [`PERF_CALIB`] as the
+/// harness's own speed reference:
 ///
 /// * `fault` — a store into a fresh page. The trap, the frame, the leaf, the
 ///   flush, and the retried store, per page.
@@ -2481,9 +2508,10 @@ fn perf_smoke() -> u32 {
         now
     }
 
-    /// One pass: map, fault, touch, call, unmap. Returns the four costs in
-    /// nanoseconds per page or per call, or an error code.
-    fn pass() -> Result<(u64, u64, u64, u64), u32> {
+    /// One pass: map, fault, touch, call, calibrate, unmap. Returns the four
+    /// costs in nanoseconds per page or per call plus the calibration figure,
+    /// or an error code.
+    fn pass() -> Result<(u64, u64, u64, u64, u64), u32> {
         let len = PAGES * PAGE;
         let at = bk_syscall!(
             MMAP,
@@ -2528,7 +2556,23 @@ fn perf_smoke() -> u32 {
         }
         let call_end = ticks();
 
-        // 4. Tear the range down: the same leaves walked again, frames
+        // 4. A loop of arithmetic on one register pair: the harness's own
+        //    speed, with no page touched and no trap taken. Reported so two
+        //    runs can be put on the same scale instead of compared as if the
+        //    host were the same machine.
+        let calib_start = ticks();
+        // Seeded from the syscall result so the recurrence has no value the
+        // compiler knows at build time.
+        let mut acc = sink as u64 | 1;
+        for index in 0..PERF_CALIB {
+            acc = acc.wrapping_mul(3).wrapping_add(index as u64);
+        }
+        // SAFETY: the payload runs one thread here, and a volatile store to a
+        // static the payload owns has no other precondition.
+        unsafe { core::ptr::write_volatile(&raw mut CALIB_SINK, acc) };
+        let calib_end = ticks();
+
+        // 5. Tear the range down: the same leaves walked again, frames
         //    released.
         let free_start = ticks();
         let freed = bk_syscall!(MUNMAP, base, len) as isize;
@@ -2547,10 +2591,11 @@ fn perf_smoke() -> u32 {
             (touch_end - touch_start) * NS_PER_TICK / PAGES as u64,
             (call_end - call_start) * NS_PER_TICK / CALLS as u64,
             (free_end - free_start) * NS_PER_TICK / PAGES as u64,
+            (calib_end - calib_start) * NS_PER_TICK * 1_000 / PERF_CALIB as u64,
         ))
     }
 
-    let mut best: Option<(u64, u64, u64, u64)> = None;
+    let mut best: Option<(u64, u64, u64, u64, u64)> = None;
     for _ in 0..PERF_PASSES {
         let sample = match pass() {
             Ok(sample) => sample,
@@ -2563,10 +2608,11 @@ fn perf_smoke() -> u32 {
                 cur.1.min(sample.1),
                 cur.2.min(sample.2),
                 cur.3.min(sample.3),
+                cur.4.min(sample.4),
             ),
         });
     }
-    let Some((faults, touches, calls, frees)) = best else {
+    let Some((faults, touches, calls, frees, calib)) = best else {
         return 5;
     };
     if faults <= touches {
@@ -2575,7 +2621,7 @@ fn perf_smoke() -> u32 {
         // and nothing else.
         return 4;
     }
-    seed_perf_marker(faults, touches, calls, frees)
+    seed_perf_marker(faults, touches, calls, frees, calib)
 }
 
 /// Write the four measured costs to the console as one `perf ok ...` line.
@@ -2584,7 +2630,7 @@ fn perf_smoke() -> u32 {
 /// numbers were, which is the part worth having in a CI log. A runner without a
 /// serial console skips the marker rather than failing.
 #[cfg(all(target_arch = "riscv64", linux_abi_payload))]
-fn seed_perf_marker(faults: u64, touches: u64, calls: u64, frees: u64) -> u32 {
+fn seed_perf_marker(faults: u64, touches: u64, calls: u64, frees: u64, calib: u64) -> u32 {
     /// `write(2)` and `close(2)`.
     const WRITE: usize = 64;
     const CLOSE: usize = 57;
@@ -2613,7 +2659,9 @@ fn seed_perf_marker(faults: u64, touches: u64, calls: u64, frees: u64) -> u32 {
     len = append_decimal(&mut line, len, calls);
     push(&mut line, &mut len, b"ns free ");
     len = append_decimal(&mut line, len, frees);
-    push(&mut line, &mut len, b"ns perf min-of ");
+    push(&mut line, &mut len, b"ns calib ");
+    len = append_decimal(&mut line, len, calib);
+    push(&mut line, &mut len, b"ns/1k perf min-of ");
     len = append_decimal(&mut line, len, PERF_PASSES as u64);
     push(&mut line, &mut len, b"\n");
     let written = bk_syscall!(WRITE, fd as usize, line.as_ptr() as usize, len) as isize;
