@@ -139,9 +139,10 @@ pub(crate) fn sigpending(set: *mut u64) -> c_int {
     let Some(proc) = current_process() else {
         return -(EPERM as c_int);
     };
-    let sig = proc.signal().irqsave_lock();
-    let pending = sig.sigpending;
-    drop(sig);
+    // The mask is the one piece of signal state with a lock-free reader: the
+    // return-to-user path already reads it without the lock, so `sigpending(2)`
+    // can answer from the same place.
+    let pending = proc.pending(Ordering::Acquire);
     if !set.is_null() {
         // SAFETY: valid for one u64 write.
         unsafe { ptr::write_unaligned(set, pending) };
@@ -289,7 +290,7 @@ pub(crate) fn sigsuspend(set: *const u64) -> c_long {
         let observed = waker.load(Ordering::Acquire);
         {
             let sig = proc.signal().irqsave_lock();
-            let deliverable = sig.sigpending & !sig.sigmask;
+            let deliverable = proc.pending(Ordering::Relaxed) & !sig.sigmask;
             if deliverable != 0 {
                 // Leave the temporary mask and deferred old mask in place;
                 // trap return delivers the handler and restores old on return.
@@ -340,12 +341,12 @@ pub(crate) fn sigtimedwait(
             // caller's mask for the duration of the call rather than being
             // filtered by it, so a signal blocked by sigprocmask must still be
             // consumable here.
-            let matching = sig.sigpending & wait_mask;
+            let matching = proc.pending(Ordering::Relaxed) & wait_mask;
             if matching != 0 {
                 let signo = (1..=63)
                     .find(|s| matching & signal_bit(*s) != 0)
                     .unwrap_or(0);
-                sig.sigpending &= !signal_bit(signo);
+                proc.clear_pending(signal_bit(signo), Ordering::Release);
                 let stored = sig.pending_info[signo as usize];
                 sig.pending_info[signo as usize] = [0u8; 32];
                 drop(sig);

@@ -29,7 +29,7 @@ use alloc::{
 };
 use core::{
     ops::DerefMut,
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 pub use limits::ProcessLimits;
 use spin::Once;
@@ -98,8 +98,6 @@ pub(crate) struct SignalState {
     /// One [`SignalAction`] per POSIX signal number. We cap at 64 slots
     /// (enough for the standard 31 regular + 31 realtime signals).
     pub sigaction: [SignalAction; 64],
-    /// Signals that have been delivered but not yet acted on.
-    pub sigpending: u64,
     /// First 32 bytes of the queued `siginfo_t` for each pending signal
     /// (SI_QUEUE payload: si_signo/errno/code + pid/uid/sigval). Zero when the
     /// signal was queued without payload (`kill` / timer expiry); standard
@@ -138,7 +136,6 @@ impl SignalState {
                 sa_flags: 0,
                 sa_restorer: 0,
             }; 64],
-            sigpending: 0,
             pending_info: [[0u8; 32]; 64],
             sigmask: 0,
             altstack_sp: 0,
@@ -242,6 +239,30 @@ fn default_action_terminates(signo: i32) -> bool {
 /// path and can be wired up later.
 #[cfg(target_arch = "riscv64")]
 pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
+    if scheduler::current_thread_ref().state() != crate::thread::RUNNING {
+        return false;
+    }
+    let Some(proc) = current_process() else {
+        return false;
+    };
+    inject_signal(&proc, ctx)
+}
+
+/// Everything a returning user thread has to be told before it resumes.
+///
+/// Called on every trap return, so it is arranged around one process lookup
+/// and two atomic reads, in this order:
+///
+/// * a thread that already retired has nothing to deliver to — the note below
+///   says what happens if it is not checked first;
+/// * a thread group that asked for `exit_group` takes this thread before any
+///   signal handler does — `exit_group` is not something a program can catch,
+///   and a sibling that never made the call only learns about it here: on the
+///   tick for a compute loop, on the syscall return for a blocked thread;
+/// * a pending mask of zero is the common case and costs one load, not the
+///   signal lock.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn deliver_on_return(ctx: &mut crate::arch::riscv::Context) {
     // A thread that called exit() / was retired is still installed in
     // RUNNING_THREADS until the pending switch actually runs, and by then its
     // process may already have been finalized.  Asking the scheduler for the
@@ -249,17 +270,41 @@ pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
     // which is exactly the "clone on already-dropped value" crash right after
     // "thread ... normal retired".  A dying thread has nothing to deliver to.
     if scheduler::current_thread_ref().state() != crate::thread::RUNNING {
-        return false;
+        return;
     }
     let Some(proc) = current_process() else {
-        return false;
+        return;
     };
+    if proc.group_exit_code().is_some() {
+        // A record, not a byte-at-a-time write: two harts can reach this line
+        // at once (the caller and the sibling it is ending), and an
+        // interleaved UART turns the status line the boot check counts into
+        // two lines neither of which matches.
+        crate::kprintln!(
+            "[exit_group] thread 0x{:x} stopped with the group",
+            crate::thread::Thread::id(scheduler::current_thread_ref())
+        );
+        scheduler::retire_me();
+    }
+    // The lock-free gate: nothing pending, nothing to do. This is the whole
+    // reason `pending` lives outside `SignalState`.
+    if proc.pending(Ordering::Acquire) == 0 {
+        return;
+    }
+    inject_signal(&proc, ctx);
+}
 
+/// Inject one deliverable signal into `proc`'s trap frame, if there is one.
+///
+/// `proc` is passed in rather than looked up so a caller that already has the
+/// handle pays one `Arc` clone for the whole return path, not one per check.
+#[cfg(target_arch = "riscv64")]
+fn inject_signal(proc: &Process, ctx: &mut crate::arch::riscv::Context) -> bool {
     // --- 1. Peek at signal state and pick a candidate.  Drop the lock before
     // doing anything that touches the user's stack or scheduler state. ---
     let (signo, action, mask_before, saved_mask, alt_sp, alt_size, alt_flags, saved_onstack) = {
         let mut sig = proc.signal().irqsave_lock();
-        let pending = sig.sigpending & !sig.sigmask;
+        let pending = proc.pending(Ordering::Relaxed) & !sig.sigmask;
         if pending == 0 {
             return false;
         }
@@ -274,7 +319,10 @@ pub(crate) fn try_inject_signal(ctx: &mut crate::arch::riscv::Context) -> bool {
             return false;
         }
         let bit = signal_bit(signo);
-        sig.sigpending &= !bit; // consume — we're acting on it now
+        // Consume — we're acting on it now. Released after the payload is
+        // cleared so a `kill` that re-raises this number after we drop the
+        // guard leaves a bit behind for the next return to user mode.
+        proc.clear_pending(bit, Ordering::Release);
         sig.pending_info[signo as usize] = [0u8; 32];
         let action = sig.sigaction[signo as usize]; // Copy
         let handler = action.sa_handler;
@@ -453,10 +501,10 @@ fn queue_pending_signal_with_payload(proc: &Process, signo: i32, info: Option<[u
     {
         let mut sig = proc.signal().irqsave_lock();
         let bit = signal_bit(signo);
-        if sig.sigpending & bit == 0 {
+        if proc.pending(Ordering::Relaxed) & bit == 0 {
             sig.pending_info[signo as usize] = info.unwrap_or([0u8; 32]);
         }
-        sig.sigpending |= bit;
+        proc.raise_pending(bit, Ordering::Release);
     }
     // A thread inside this process may be parked in wait4(), which must
     // return -EINTR when a deliverable signal arrives. Wake waiters before
@@ -884,6 +932,19 @@ pub struct Process {
     limits: SpinLock<ProcessLimits>,
     // Signal handlers and pending state for this process.
     signal: SpinLock<SignalState>,
+    // Signals that have been delivered but not yet acted on, one bit per
+    // signal number.
+    //
+    // Deliberately *not* inside `signal`: every return to user mode asks
+    // "is there anything to deliver?", and that question must not cost a
+    // spin lock whose only other users are `kill`, `sigaction` and the timer
+    // wheel. The mask is the one piece of signal state with a lock-free
+    // reader on the hottest path in the kernel.
+    //
+    // Writers still hold `signal`, so a bit is set once and consumed once;
+    // this atomic is the single copy, not a mirror of one, which is what
+    // keeps the reader honest without a seqlock around it.
+    pending: AtomicU64,
     // Bumped and woken whenever a signal is queued so `sigsuspend` /
     // `sigtimedwait` sleepers re-check their pending set.
     signal_waker: AtomicUsize,
@@ -927,6 +988,7 @@ impl Process {
 
             limits: SpinLock::new(ProcessLimits::default()),
             signal: SpinLock::new(SignalState::new()),
+            pending: AtomicU64::new(0),
             signal_waker: AtomicUsize::new(0),
             group_exit: AtomicUsize::new(NO_GROUP_EXIT),
         });
@@ -950,7 +1012,6 @@ impl Process {
         // with no pending signals of its own.
         let parent_sig = parent.signal.irqsave_lock();
         let mut child_sig = *parent_sig;
-        child_sig.sigpending = 0;
         child_sig.pending_info = [[0u8; 32]; 64];
         child_sig.deferred_restore_valid = false;
         child_sig.deferred_restore_mask = 0;
@@ -972,6 +1033,7 @@ impl Process {
 
             limits: SpinLock::new(*parent.limits.irqsave_read()),
             signal: SpinLock::new(child_sig),
+            pending: AtomicU64::new(0),
             signal_waker: AtomicUsize::new(0),
             group_exit: AtomicUsize::new(NO_GROUP_EXIT),
         });
@@ -1025,6 +1087,32 @@ impl Process {
     /// reads/writes of the `sigaction[]` table or pending mask.
     pub(crate) fn signal(&self) -> &SpinLock<SignalState> {
         &self.signal
+    }
+
+    /// The pending-and-unacted-on signal mask.
+    ///
+    /// This is the lock-free half of the signal state, read on every return to
+    /// user mode. Writers hold [`Process::signal`] and use the load/store forms
+    /// here; the value is authoritative, so a reader that sees zero knows there
+    /// is nothing to deliver without taking that lock.
+    #[inline]
+    pub(crate) fn pending(&self, order: Ordering) -> u64 {
+        self.pending.load(order)
+    }
+
+    /// Set `bits` in the pending mask. The caller holds `signal`.
+    #[inline]
+    pub(crate) fn raise_pending(&self, bits: u64, order: Ordering) {
+        self.pending.fetch_or(bits, order);
+    }
+
+    /// Clear `bits` from the pending mask. The caller holds `signal`: the mask
+    /// is atomic, but the `pending_info` payload beside it is not, and a
+    /// consume that cleared a bit while another hart queued a payload would
+    /// leave the two disagreeing.
+    #[inline]
+    pub(crate) fn clear_pending(&self, bits: u64, order: Ordering) {
+        self.pending.fetch_and(!bits, order);
     }
 
     pub(crate) fn signal_waker(&self) -> &AtomicUsize {

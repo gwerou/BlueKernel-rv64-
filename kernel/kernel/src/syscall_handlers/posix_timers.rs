@@ -275,8 +275,11 @@ fn write_remaining_time(rmtp: *mut timespec, remaining_ns: i64) {
 
 /// A pending, unblocked signal with a real action interrupts interruptible
 /// sleeps. `SIG_IGN` is discarded by the kernel and must not wake a sleeper.
-fn has_deliverable_signal_state(sig: &SignalState) -> bool {
-    let pending = sig.sigpending & !sig.sigmask;
+///
+/// `pending` is passed in because it lives in an atomic on the process rather
+/// than in `SignalState` — see `Process::pending`.
+fn has_deliverable_signal_state(sig: &SignalState, pending: u64) -> bool {
+    let pending = pending & !sig.sigmask;
     if pending == 0 {
         return false;
     }
@@ -293,8 +296,15 @@ fn has_deliverable_signal_state(sig: &SignalState) -> bool {
 }
 
 fn has_deliverable_signal(proc: &Process) -> bool {
+    // One atomic read decides the asleep case: a sleeper wakes on every tick,
+    // and most of those ticks have nothing to deliver, so the lock is only
+    // taken when the mask says there is something behind it.
+    let pending = proc.pending(Ordering::Relaxed);
+    if pending == 0 {
+        return false;
+    }
     let sig = proc.signal().irqsave_lock();
-    has_deliverable_signal_state(&sig)
+    has_deliverable_signal_state(&sig, pending)
 }
 
 enum SleepTarget {
@@ -488,10 +498,7 @@ extern "C" fn posix_timer_worker() {
         for (timer_id, pid, signo) in due {
             if let Some(proc) = ProcessManager::get().process_table().get(Pid(pid)) {
                 let bit = process::signal_bit(signo);
-                let already_pending = {
-                    let sig = proc.signal().irqsave_lock();
-                    sig.sigpending & bit != 0
-                };
+                let already_pending = proc.pending(Ordering::Relaxed) & bit != 0;
                 process::queue_pending_signal(&proc, signo);
                 if already_pending {
                     let mut timers = POSIX_TIMERS.irqsave_lock();
@@ -699,19 +706,23 @@ mod tests {
     #[test]
     fn deliverable_signal_honors_mask_and_ignore() {
         let mut sig = SignalState::new();
-        sig.sigpending = process::signal_bit(libc::SIGALRM);
-        assert!(has_deliverable_signal_state(&sig));
+        let pending = process::signal_bit(libc::SIGALRM);
+        assert!(has_deliverable_signal_state(&sig, pending));
 
         sig.sigmask = process::signal_bit(libc::SIGALRM);
-        assert!(!has_deliverable_signal_state(&sig));
+        assert!(!has_deliverable_signal_state(&sig, pending));
 
         sig.sigmask = 0;
         sig.sigaction[libc::SIGALRM as usize].sa_handler = SIG_IGN_HANDLER;
-        assert!(!has_deliverable_signal_state(&sig));
+        assert!(!has_deliverable_signal_state(&sig, pending));
 
         sig.sigaction[libc::SIGALRM as usize].sa_handler = 0x1000;
-        assert!(has_deliverable_signal_state(&sig));
+        assert!(has_deliverable_signal_state(&sig, pending));
         sig.sigaction[libc::SIGALRM as usize].sa_handler = USER_SIG_IGN;
-        assert!(!has_deliverable_signal_state(&sig));
+        assert!(!has_deliverable_signal_state(&sig, pending));
+
+        // A mask in the process rather than in `SignalState` is the only
+        // input that can make an empty set look deliverable, and it does not.
+        assert!(!has_deliverable_signal_state(&sig, 0));
     }
 }
