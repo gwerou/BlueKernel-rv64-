@@ -346,6 +346,17 @@ impl Device for Tty {
     }
 
     fn write(&self, _pos: u64, buf: &[u8], is_nonblocking: bool) -> Result<usize, ErrorKind> {
+        // A `write(2)` is one record as far as the wire is concerned. Without
+        // this, a kernel record from another core lands in the middle of the
+        // caller's bytes — the pieces of both lines arrive shuffled and neither
+        // is what either writer wrote. Two threads retiring at the same moment
+        // is the shortest way to see it.
+        //
+        // A record reaches this same function while holding the lock, so that
+        // case is recognised and left alone rather than deadlocking on a
+        // non-reentrant spinlock.
+        let _console =
+            (!crate::console::recording_on_this_core()).then(crate::console::lock_output);
         let termios = *self.termios.lock();
         if termios.oflag.contains(Oflags::OPOST) {
             let mut processed_buf = Vec::new();

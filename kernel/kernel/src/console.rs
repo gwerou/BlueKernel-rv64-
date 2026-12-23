@@ -12,9 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{devices::console::get_console, sync::SpinLock};
+use crate::{
+    devices::console::get_console,
+    sync::{SpinLock, SpinLockGuard},
+};
 use blueos_infra::no_let_underscore::IgnoreResult;
-use core::{fmt, str};
+use core::{
+    fmt, str,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 /// Serialises whole-record console writes across SMP cores. Without this, two
 /// `kprintln!` from different hart's trap paths interleave mid-line and the
@@ -34,6 +40,24 @@ use core::{fmt, str};
 /// other cores exist.
 static CONSOLE_WRITE_LOCK: SpinLock<()> = SpinLock::new(());
 
+/// No core is inside a record.
+const NO_CORE: usize = usize::MAX;
+
+/// The core that is inside a record right now, or [`NO_CORE`].
+///
+/// A record prints by handing its pieces to the console device, and on this
+/// board that device is the tty — whose `write` takes the same lock a user
+/// `write(2)` does. Without this marker the record's own device write would
+/// reach for the lock it already holds.
+static RECORD_OWNER: AtomicUsize = AtomicUsize::new(NO_CORE);
+
+/// How long a record waits for the writer that holds the lock, or rather how
+/// many times it looks: a record that gave up on the first look splices into
+/// the line already on the wire, and two threads retiring at the same instant
+/// are enough to produce that. It must still never wait forever — the holder
+/// may be a panic that will not finish its line.
+const RECORD_WAIT_SPINS: usize = 20_000;
+
 /// Print one whole formatted record while holding the console write lock.
 ///
 /// Acquired with `try_irqsave_lock` rather than a blocking acquire: a core
@@ -41,8 +65,44 @@ static CONSOLE_WRITE_LOCK: SpinLock<()> = SpinLock::new(());
 /// because that record may never finish. Interleaved output in that narrow
 /// window is strictly better than a lockup on the panic path.
 pub fn write_record(args: core::fmt::Arguments<'_>) {
-    let _guard = CONSOLE_WRITE_LOCK.try_irqsave_lock();
+    let guard = wait_for_console();
+    let this_core = crate::arch::current_cpu_id();
+    // Restore the previous owner rather than clear it: a record printed from
+    // inside a record — the device write logging a warning, say — must leave
+    // the outer owner in place when the inner one finishes.
+    let previous = RECORD_OWNER.swap(this_core, Ordering::AcqRel);
     emit(args);
+    RECORD_OWNER.store(previous, Ordering::Release);
+    drop(guard);
+}
+
+/// Look for the console lock until it is free, the writer finishes, or the
+/// budget runs out. Returns `None` when the caller prints anyway — an
+/// interleaved line is strictly better than a console that never speaks.
+fn wait_for_console() -> Option<SpinLockGuard<'static, ()>> {
+    for _ in 0..RECORD_WAIT_SPINS {
+        if let Some(guard) = CONSOLE_WRITE_LOCK.try_irqsave_lock() {
+            return Some(guard);
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+/// Whether the lock, if it is held, is held by a record on this core — i.e. the
+/// caller *is* that record's device write and must not take it again.
+pub fn recording_on_this_core() -> bool {
+    RECORD_OWNER.load(Ordering::Acquire) == crate::arch::current_cpu_id()
+}
+
+/// Hold the console for one whole user `write(2)`.
+///
+/// Waits rather than tries: the caller is a thread that expects its bytes to
+/// arrive as one run, and the record it may be waiting for is short. The lock
+/// is taken before the tty's own termios lock so both writers acquire the two
+/// in the same order.
+pub fn lock_output() -> SpinLockGuard<'static, ()> {
+    CONSOLE_WRITE_LOCK.irqsave_lock()
 }
 
 fn emit(args: core::fmt::Arguments<'_>) {
