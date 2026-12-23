@@ -91,11 +91,32 @@ pub(crate) enum Stage {
     ///
     /// Inside [`Stage::Map`], on the same terms.
     MapWait = 8,
+    /// Nothing: two reads of the counter with no work between them.
+    ///
+    /// Every other stage is the difference of two `rdtime`s, so every other
+    /// stage includes whatever those two reads cost. That cost is not free and
+    /// its size is not obvious — in QEMU `rdtime` is a translated helper call,
+    /// on a plain core it is one CSR read — and every number in this file is
+    /// larger than the truth by it. Measured once per fault, on an empty
+    /// interval, it is also the smallest interval this probe can resolve.
+    Overhead = 9,
+    /// The same empty interval, taken at the end of the fault instead of the
+    /// start.
+    ///
+    /// The first two runs disagreed by 45% between guests of the same run, which
+    /// is not something an empty interval can do if the counter costs what the
+    /// counter costs, and the two differ only in where they run: the first one
+    /// follows the `compare_exchange` that claims the sample and lands in a
+    /// translation block that has just been left, while the second runs in a
+    /// warm one. If that is the whole story, the cold figure is an artefact of
+    /// the probe's own bookkeeping and the warm one is the cost every stage
+    /// actually pays.
+    OverheadLast = 10,
 }
 
 impl Stage {
     /// Number of stages, for the accumulator array.
-    const ALL: usize = 9;
+    const ALL: usize = 11;
 }
 
 /// Demand faults seen so far, including the ones passed over. The window is
@@ -126,6 +147,8 @@ fn me() -> usize {
 
 /// Accumulated ticks per stage, indexed by [`Stage`].
 static TICKS: [AtomicU64; Stage::ALL] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -177,9 +200,28 @@ pub(crate) fn sampling_here() -> bool {
     OWNER.load(Ordering::Relaxed) == me()
 }
 
+/// Prices the counter itself for this fault.
+///
+/// Called once per sample, right after the sample is claimed, so that every
+/// stage on the line can be read net of it. Does nothing when this fault is not
+/// the sampled one — [`Probe::begin`] is the gate.
+#[inline]
+pub(crate) fn sample_overhead() {
+    let _empty = Probe::begin(Stage::Overhead);
+}
+
+/// Prices the counter again at the end of the fault, in a warm block.
+#[inline]
+pub(crate) fn sample_overhead_last() {
+    let _empty = Probe::begin(Stage::OverheadLast);
+}
+
 /// Ends a sample that repaired its page: counts it, and prints the breakdown on
 /// the last one.
 pub(crate) fn end_fault() {
+    // The empty interval again, at the other end of the fault: see
+    // [`Stage::OverheadLast`].
+    sample_overhead_last();
     OWNER.store(0, Ordering::Release);
     if SAMPLED.fetch_add(1, Ordering::Relaxed) + 1 != SAMPLES {
         return;
@@ -187,7 +229,7 @@ pub(crate) fn end_fault() {
     let mean =
         |stage: Stage| TICKS[stage as usize].load(Ordering::Relaxed) * NS_PER_TICK / SAMPLES as u64;
     crate::kprintln!(
-        "fault-probe: {} demand faults after {}, ns each: find-vma {} alloc {} zero {} zero-again {} cow {} map {} flush {}, of which waiting on the lock: vma {} map {}",
+        "fault-probe: {} demand faults after {}, ns each: find-vma {} alloc {} zero {} zero-again {} cow {} map {} flush {}; of that, waiting on the lock: vma {} map {}; the counter itself: {} cold {} warm",
         SAMPLES,
         WARMUP,
         mean(Stage::FindVma),
@@ -199,6 +241,8 @@ pub(crate) fn end_fault() {
         mean(Stage::Flush),
         mean(Stage::VmaWait),
         mean(Stage::MapWait),
+        mean(Stage::Overhead),
+        mean(Stage::OverheadLast),
     );
 }
 

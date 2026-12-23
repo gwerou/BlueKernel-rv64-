@@ -596,6 +596,11 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                 // during boot, and their stages must not add up into one
                 // number. See `mm::fault_probe`.
                 let sampled = crate::mm::fault_probe::begin_fault();
+                if sampled {
+                    // Prices the counter before anything is priced with it: two
+                    // reads with no work in between.
+                    crate::mm::fault_probe::sample_overhead();
+                }
                 // Priced separately from the repair below: this is the lookup
                 // every fault pays before the kernel knows whether it can be
                 // repaired at all.
