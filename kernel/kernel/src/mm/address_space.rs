@@ -701,7 +701,7 @@ impl AddressSpace {
             return false;
         }
 
-        crate::arch::mmu::sync_kernel_mappings();
+        crate::arch::mmu::flush_tlb_page(page_va);
         true
     }
 
@@ -757,7 +757,7 @@ impl AddressSpace {
         if result.is_err() {
             return false;
         }
-        crate::arch::mmu::sync_kernel_mappings();
+        crate::arch::mmu::flush_tlb_page(page_va);
         true
     }
 

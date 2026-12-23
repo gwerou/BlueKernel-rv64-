@@ -228,7 +228,9 @@ pub fn try_handle_user_store_fault(va: usize) -> bool {
         if !replaced {
             return false;
         }
-        crate::arch::mmu::sync_kernel_mappings();
+        // Only this page's entry changed: drop its translation, keep the rest
+        // of what the hart had cached.
+        crate::arch::mmu::flush_tlb_page(page_va);
         return true;
     }
 
@@ -261,8 +263,9 @@ pub fn try_handle_user_store_fault(va: usize) -> bool {
         return false;
     }
 
-    // Invalidate cached translation; the retried store walks the fresh leaf.
-    crate::arch::mmu::sync_kernel_mappings();
+    // Invalidate the cached translation of this page; the retried store walks
+    // the fresh leaf.  Nothing else in the address space moved.
+    crate::arch::mmu::flush_tlb_page(page_va);
 
     true
 }
