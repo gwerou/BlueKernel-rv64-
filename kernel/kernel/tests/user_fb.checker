@@ -11,6 +11,7 @@
 // COUNT: \[exit_group\] thread .* code 0x46420001 == 1
 // COUNT: exit_group ok == 1
 // COUNT: perf ok fault [0-9]+ns touch [0-9]+ns syscall [0-9]+ns free [0-9]+ns == 1
+// COUNT: perf min-of 3 == 1
 // ASSERT-FAIL: eg thread survived
 // ASSERT-FAIL: \[exit\] thread .* code 0xdead
 // COUNT: \[exit\] thread .* code 0x7 == 1
@@ -42,4 +43,6 @@
 // than asserted because the numbers belong in the log: what has to hold is
 // that the measurement ran and was sound — a fault cheaper than a touch means
 // the kernel handed back pre-populated memory and priced nothing, which the
-// payload itself refuses.
+// payload itself refuses. Each number is the minimum of three passes and the
+// line says so (`perf min-of 3`): a loaded host stalls a pass now and then, and
+// a mean would carry those stalls into the number instead of the code.
