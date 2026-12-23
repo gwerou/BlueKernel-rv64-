@@ -647,10 +647,12 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                         scheduler::retire_me();
                     }
                 }
-            }
-            if sampled {
-                // Not repaired: returned unrecorded, see `abandon_fault`.
-                crate::mm::fault_probe::abandon_fault();
+                if sampled {
+                    // No VMA, or one that does not grant this access: the
+                    // sample saw only a prefix of the work and is returned
+                    // unrecorded rather than dragging the means down.
+                    crate::mm::fault_probe::abandon_fault();
+                }
             }
             // --- Last-ditch: fatal fault.  Try a registered signal handler
             // before committing to kill.  Only the crashy fault classes get a

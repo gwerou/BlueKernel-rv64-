@@ -355,7 +355,13 @@ impl Device for Tty {
         // A record reaches this same function while holding the lock, so that
         // case is recognised and left alone rather than deadlocking on a
         // non-reentrant spinlock.
-        let _console = crate::console::hold_output();
+        //
+        // Waits without a bound, unlike a record: the caller is a `write(2)` (or
+        // a kernel thread printing), the console is only held while one line is
+        // emitted, and the holder never waits for this caller. A budget here is
+        // what let a write splice itself into a record that was still being
+        // formatted on another core.
+        let _console = crate::console::hold_output_blocking();
         let termios = *self.termios.lock();
         if termios.oflag.contains(Oflags::OPOST) {
             let mut processed_buf = Vec::new();
