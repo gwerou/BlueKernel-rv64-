@@ -927,6 +927,12 @@ pub struct Process {
     // This process's open-file table.
     #[cfg(enable_vfs)]
     fd_manager: SpinLock<FdManager>,
+    // This process's filesystem environment (the working directory today).
+    // Threads of the process share it, `fork` gives the child a copy: the
+    // `struct fs_struct` split, so a `cd` in one process leaves the others
+    // where they were.
+    #[cfg(enable_vfs)]
+    fs_env: Arc<crate::vfs::fsenv::FsEnv>,
     // Resource limits (`getrlimit`/`setrlimit`). A process may only tighten
     // them, so this never changes after the kernel sets the defaults.
     limits: SpinLock<ProcessLimits>,
@@ -961,7 +967,8 @@ pub struct Process {
 // storage is never moved or dropped, and every field that can be touched
 // concurrently (`topology`, `threads`, `fd_manager`) is already guarded by a
 // `SpinLock` whose irqsave read/write guards serialize access. The remaining
-// fields (`pid`, `address_space`) are `Send + Sync`. So it is sound to move the owning
+// fields (`pid`, `address_space`, and `fs_env`, whose directory lives behind its
+// own `SpinMutex`) are `Send + Sync`. So it is sound to move the owning
 // `Arc<Process>` between threads and to share `&Process` across cores — which
 // the scheduler already relies on for the root process. This unlocks
 // `Once<Arc<Process>>` (the `root` field) and `Once<ProcessManager>` as
@@ -985,6 +992,9 @@ impl Process {
 
             #[cfg(enable_vfs)]
             fd_manager: SpinLock::new(FdManager::new()),
+
+            #[cfg(enable_vfs)]
+            fs_env: crate::vfs::fsenv::FsEnv::root(),
 
             limits: SpinLock::new(ProcessLimits::default()),
             signal: SpinLock::new(SignalState::new()),
@@ -1031,6 +1041,11 @@ impl Process {
             #[cfg(enable_vfs)]
             fd_manager: SpinLock::new(parent.fd_manager.irqsave_lock().clone()),
 
+            // The child starts in the directory it was forked in and then moves
+            // on its own; the parent's later `cd` does not follow it there.
+            #[cfg(enable_vfs)]
+            fs_env: parent.fs_env.duplicate(),
+
             limits: SpinLock::new(*parent.limits.irqsave_read()),
             signal: SpinLock::new(child_sig),
             pending: AtomicU64::new(0),
@@ -1046,6 +1061,13 @@ impl Process {
 
     pub fn pid(&self) -> Pid {
         self.pid
+    }
+
+    /// This process's filesystem environment — the working directory its
+    /// threads resolve relative paths against.
+    #[cfg(enable_vfs)]
+    pub fn fs_env(&self) -> &Arc<crate::vfs::fsenv::FsEnv> {
+        &self.fs_env
     }
 
     pub fn parent(&self) -> Option<Arc<Process>> {
@@ -1559,6 +1581,33 @@ mod tests {
 
         // Sanity: root is unaffected by being a weak parent here.
         assert_eq!(child.parent().map(|p| p.pid()), Some(ROOT_PID));
+    }
+
+    /// A `fork`ed child inherits the directory it was forked in, and from then
+    /// on the two processes move independently.
+    ///
+    /// This is what the `fs_env` field exists for: with one kernel-wide working
+    /// directory, either one `cd` moved the other process or the child could not
+    /// have its own at all.
+    #[test]
+    fn a_forked_child_gets_its_own_working_directory() {
+        let dir = c"/fsenv-fork";
+        assert_eq!(crate::vfs::syscalls::mkdir(dir.as_ptr(), 0o755), 0);
+
+        let parent = Process::new(ROOT_PID, Weak::new()).expect("Process::new failed");
+        let sub = crate::vfs::path::lookup_path("/fsenv-fork").expect("the test directory");
+        parent.fs_env().set_cwd(sub);
+
+        let child = Process::fork(Pid(0), &parent).expect("Process::fork failed");
+        assert_eq!(child.fs_env().cwd().get_full_path(), "/fsenv-fork");
+
+        let root = crate::vfs::path::lookup_path("/").expect("the root");
+        child.fs_env().set_cwd(root);
+        assert_eq!(child.fs_env().cwd().get_full_path(), "/");
+        // The parent is where it was: the child's move is its own.
+        assert_eq!(parent.fs_env().cwd().get_full_path(), "/fsenv-fork");
+
+        assert_eq!(crate::vfs::syscalls::rmdir(dir.as_ptr()), 0);
     }
 
     #[test]

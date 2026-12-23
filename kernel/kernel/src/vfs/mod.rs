@@ -34,6 +34,7 @@ mod fatfs;
 pub mod fd_manager;
 mod file;
 mod fs;
+pub mod fsenv;
 mod inode;
 pub(crate) mod inode_mode;
 mod mount;

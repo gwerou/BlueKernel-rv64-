@@ -29,11 +29,37 @@ use alloc::{
 };
 use spin::{Mutex as SpinMutex, Once};
 
-// FIXME: move WORKING_DIR to FsEnv
-static WORKING_DIR: Once<SpinMutex<Arc<Dcache>>> = Once::new();
+/// The working directory for callers that are not inside a process: kernel
+/// threads, the boot path, and the kernel's own unit tests.
+///
+/// A user process never touches this one — it has an [`FsEnv`] of its own (see
+/// [`crate::vfs::fsenv`]), which is what makes `cd` in one process leave every
+/// other process where it was. This static used to be the *only* working
+/// directory, one per kernel; the FIXME that asked for it to move into an
+/// `FsEnv` was answered by moving the per-process part out, and this is what is
+/// left for the contexts that have no process to hang it on.
+static KERNEL_WORKING_DIR: Once<SpinMutex<Arc<Dcache>>> = Once::new();
 
+/// The calling thread's process, when there is one to ask.
+///
+/// `init_vfs` runs before the scheduler, and until the scheduler is up there is
+/// no running thread whose process could be asked — boot code is kernel context
+/// and gets the kernel's own directory.
+#[cfg(enable_process)]
+fn caller_process() -> Option<Arc<crate::process::Process>> {
+    crate::scheduler::has_running_thread()
+        .then(crate::process::current_process)
+        .flatten()
+}
+
+/// The working directory of the calling thread's process, or the kernel's own
+/// when there is no process.
 pub fn get_working_dir() -> Arc<Dcache> {
-    WORKING_DIR
+    #[cfg(enable_process)]
+    if let Some(process) = caller_process() {
+        return process.fs_env().cwd();
+    }
+    KERNEL_WORKING_DIR
         .call_once(|| {
             let dir: &'static Arc<Dcache> = get_root_dir();
             SpinMutex::new(dir.clone())
@@ -42,8 +68,24 @@ pub fn get_working_dir() -> Arc<Dcache> {
         .clone()
 }
 
+/// Move the calling thread's process to `dir`, or the kernel's own working
+/// directory when there is no process.
+///
+/// A `chdir` in one thread of a process is visible to its siblings, which is
+/// what `CLONE_FS` means on Linux and what threads of one process expect; a
+/// `fork`ed child gets a copy instead (see [`crate::vfs::fsenv::FsEnv::duplicate`]).
 pub fn set_working_dir(dir: Arc<Dcache>) -> Result<(), Error> {
-    let mut working_dir = WORKING_DIR.get().unwrap().lock();
+    #[cfg(enable_process)]
+    if let Some(process) = caller_process() {
+        process.fs_env().set_cwd(dir);
+        return Ok(());
+    }
+    let mut working_dir = KERNEL_WORKING_DIR
+        .call_once(|| {
+            let dir: &'static Arc<Dcache> = get_root_dir();
+            SpinMutex::new(dir.clone())
+        })
+        .lock();
     *working_dir = dir;
     Ok(())
 }

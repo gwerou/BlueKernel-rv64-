@@ -48,6 +48,14 @@ pub use idle::{
 pub mod wait_queue;
 
 static READY_CORES: AtomicU8 = AtomicU8::new(0);
+/// Set by [`init`] once `RUNNING_THREADS` holds real threads.
+///
+/// Boot code runs long before that — `init_vfs` is deliberately ahead of the
+/// scheduler — and anything that asks "which thread is running?" in that window
+/// would read an uninitialised slot. Callers that only *want* the answer when
+/// there is one (the VFS asking for a process's working directory) ask this
+/// first.
+static SCHEDULER_INITIALISED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -101,6 +109,9 @@ pub(crate) fn init() {
     idle::init_idle_threads();
     global_scheduler::init();
     init_timers();
+    // Only now does every core's `RUNNING_THREADS` slot hold a real thread, so
+    // only now can "which thread is running" be answered at all.
+    SCHEDULER_INITIALISED.store(true, Ordering::Release);
 }
 
 fn init_timers() {
@@ -543,6 +554,15 @@ pub fn wake_up_all_with_error(mut w: SpinLockGuard<'_, WaitQueue>, err: i32) -> 
 
 pub fn is_schedule_ready() -> bool {
     READY_CORES.load(Ordering::Acquire) != 0
+}
+
+/// Is there a running thread to ask about?
+///
+/// `false` before [`init`] has filled `RUNNING_THREADS`: every caller in that
+/// window is boot code running in kernel context, with no process of its own.
+#[inline]
+pub fn has_running_thread() -> bool {
+    SCHEDULER_INITIALISED.load(Ordering::Acquire)
 }
 
 pub fn wait_and_then_start_schedule() {
