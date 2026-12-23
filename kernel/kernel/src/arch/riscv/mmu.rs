@@ -744,6 +744,31 @@ pub fn flush_tlb() {
     }
 }
 
+/// Drop the cached translation of one virtual page on this hart.
+///
+/// The demand-fault path changes exactly one leaf: a page that had no
+/// translation a moment ago has one now, and the retried store has to see it.
+/// A full flush would also throw away the stack, the code and everything else
+/// the hart had cached, and the very next instruction re-walks three levels to
+/// get them back — so a program faulting in N pages pays N times for
+/// translations it never invalidated.
+///
+/// `rs2 = 0` leaves the ASID unfiltered. With ASIDs unused (always 0) that is
+/// the same set of entries a full flush would drop, restricted to `va`; the
+/// instruction ignores the offset bits inside the page.
+///
+/// Other harts are not covered, exactly as with [`flush_tlb`]: a hart that
+/// never had a translation for this page has nothing stale to drop.
+#[inline]
+pub fn flush_tlb_page(va: usize) {
+    // Sv39 pages are 4 KiB, and the instruction ignores the offset bits
+    // inside a page anyway — the assert is about the caller's intent.
+    debug_assert_eq!(va & 0xfff, 0);
+    unsafe {
+        core::arch::asm!("sfence.vma {va}, zero", va = in(reg) va, options(nostack));
+    }
+}
+
 /// Read the current `satp` register value.  Useful for fault handlers that
 /// need to discover which user page table root maps the faulting VA.
 ///
