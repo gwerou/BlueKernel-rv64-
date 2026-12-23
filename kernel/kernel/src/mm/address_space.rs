@@ -651,22 +651,33 @@ impl AddressSpace {
     /// failure and the fault handler must fall through to the fatal arm.
     #[cfg(all(paging, target_arch = "riscv64"))]
     pub(crate) fn demand_zero_page(&self, fault_va: usize, vma_flags: MemFlags) -> bool {
-        let phys = match BUDDY_ALLOC.alloc_pages_phys_addr(0) {
-            Some(p) => p,
-            None => return false,
+        use crate::mm::fault_probe::{Probe, Stage};
+
+        let phys = {
+            let _alloc = Probe::begin(Stage::Alloc);
+            match BUDDY_ALLOC.alloc_pages_phys_addr(0) {
+                Some(p) => p,
+                None => return false,
+            }
         };
 
         // Zero-fill the frame through the kernel direct map (phys == virt in
         // M-mode).
-        unsafe {
-            let dst =
-                crate::mm::kernel_phys_to_virt(PhysicalAddress::new(phys)).into_raw() as *mut u8;
-            core::ptr::write_bytes(dst, 0, PageEntry::PAGE_SIZE);
+        {
+            let _zero = Probe::begin(Stage::Zero);
+            unsafe {
+                let dst = crate::mm::kernel_phys_to_virt(PhysicalAddress::new(phys)).into_raw()
+                    as *mut u8;
+                core::ptr::write_bytes(dst, 0, PageEntry::PAGE_SIZE);
+            }
         }
 
         // Register with the COW refcount table.  Refcount starts at 1 — this
         // page is initially private to this address space.
-        cow::share_frame(phys);
+        {
+            let _cow = Probe::begin(Stage::Cow);
+            cow::share_frame(phys);
+        }
 
         // Build attributes from the VMA flags we're installing.  USER is
         // implicit for every user mapping here.
@@ -680,6 +691,7 @@ impl AddressSpace {
         let virt = VirtualAddress::new(page_va);
 
         let result = {
+            let _map = Probe::begin(Stage::Map);
             let mut state = self.state.irqsave_lock();
             // SAFETY: we hold `state` exclusively and the address space is
             // inactive from the perspective of other CPUs.  The destination is
@@ -701,7 +713,10 @@ impl AddressSpace {
             return false;
         }
 
-        crate::arch::mmu::flush_tlb_page(page_va);
+        {
+            let _flush = Probe::begin(Stage::Flush);
+            crate::arch::mmu::flush_tlb_page(page_va);
+        }
         true
     }
 

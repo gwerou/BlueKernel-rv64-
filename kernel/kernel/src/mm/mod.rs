@@ -37,6 +37,9 @@ pub mod memory_bank;
 pub mod paging;
 
 #[cfg(all(paging, target_arch = "riscv64"))]
+pub mod fault_probe;
+
+#[cfg(all(paging, target_arch = "riscv64"))]
 pub mod user_access;
 
 #[derive(Debug, Clone, Copy, PartialEq)]

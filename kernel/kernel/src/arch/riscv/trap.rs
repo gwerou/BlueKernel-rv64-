@@ -592,8 +592,24 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                 let fault_va = mtval;
                 let thread = scheduler::current_thread_ref();
                 use crate::mm::MemFlags;
-                if let Some(proc) = thread.process()
-                    && let Some(vma) = proc.address_space().find_containing(fault_va)
+                // One sample at a time, one fault at a time: four harts fault
+                // during boot, and their stages must not add up into one
+                // number. See `mm::fault_probe`.
+                let sampled = crate::mm::fault_probe::begin_fault();
+                // Priced separately from the repair below: this is the lookup
+                // every fault pays before the kernel knows whether it can be
+                // repaired at all.
+                let resolved = {
+                    let _find = crate::mm::fault_probe::Probe::begin(
+                        crate::mm::fault_probe::Stage::FindVma,
+                    );
+                    thread.process().and_then(|proc| {
+                        proc.address_space()
+                            .find_containing(fault_va)
+                            .map(|vma| (proc, vma))
+                    })
+                };
+                if let Some((proc, vma)) = resolved
                     && (vma.flags().contains(MemFlags::ANONYMOUS) || vma.backing().is_device())
                 {
                     // Only a missing leaf is repairable here, and only when the
@@ -611,7 +627,13 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                         if proc.address_space().demand_page(fault_va, vma) {
                             // Repaired — `mepc` still points at the faulting
                             // instruction and the hart retries on return.
+                            if sampled {
+                                crate::mm::fault_probe::end_fault();
+                            }
                             return sp;
+                        }
+                        if sampled {
+                            crate::mm::fault_probe::abandon_fault();
                         }
                         // OOM — fall through and kill.
                         crate::kearly_println!(
@@ -625,6 +647,10 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                         scheduler::retire_me();
                     }
                 }
+            }
+            if sampled {
+                // Not repaired: returned unrecorded, see `abandon_fault`.
+                crate::mm::fault_probe::abandon_fault();
             }
             // --- Last-ditch: fatal fault.  Try a registered signal handler
             // before committing to kill.  Only the crashy fault classes get a
