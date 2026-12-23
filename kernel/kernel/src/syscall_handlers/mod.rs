@@ -1725,6 +1725,9 @@ syscall_table! {
     (Getgid, sys_getgid),
     (Getegid, sys_getegid),
     (Getgroups, sys_getgroups),
+    // Thread creation. The futex above makes a contended lock sleep; this is
+    // what gives it a second thread to contend with.
+    (Clone, sys_clone),
 }
 
 #[cfg(not(enable_syscall))]

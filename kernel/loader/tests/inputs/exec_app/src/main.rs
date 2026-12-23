@@ -222,6 +222,10 @@ fn openat_smoke() -> u32 {
     if waited != 0 {
         return 0x4655_0000 | waited;
     }
+    let spawned = threads_smoke();
+    if spawned != 0 {
+        return 0x5448_0000 | spawned;
+    }
     let booted = uefi_smoke();
     if booted != 0 {
         return 0x5545_0000 | booted;
@@ -1655,6 +1659,188 @@ fn futex_smoke() -> u32 {
         return 6 | (((-bitset) as u32 & 0xff) << 8);
     }
     seed_line(b"futex ok\n")
+}
+
+/// `clone(2)`: a second thread, and the futex wake that crosses between them.
+///
+/// `0` means pass; the caller folds a failure into `0x5448_0000 | code`.
+///
+/// The word `pthread_join` waits on is the interesting part. `clone` names it
+/// with `CLONE_CHILD_CLEARTID`, the kernel zeroes it as the last thing the
+/// child does and wakes the queue, so the parent's `FUTEX_WAIT` returns because
+/// of the death rather than because of its timeout — the difference between a
+/// join and a poll.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn threads_smoke() -> u32 {
+    /// `clone(2)`, `futex(2)`, `gettid(2)`, `exit(2)`, `clock_gettime(2)`.
+    const CLONE: usize = 220;
+    const FUTEX: usize = 98;
+    const GETTID: usize = 178;
+    const EXIT: usize = 93;
+    const CLOCK_GETTIME: usize = 113;
+    const CLOCK_MONOTONIC: usize = 1;
+    /// The sharing flags every thread needs, then the tid words.
+    const CLONE_VM: usize = 0x0000_0100;
+    const CLONE_FS: usize = 0x0000_0200;
+    const CLONE_FILES: usize = 0x0000_0400;
+    const CLONE_SIGHAND: usize = 0x0000_0800;
+    const CLONE_THREAD: usize = 0x0001_0000;
+    const CLONE_SYSVSEM: usize = 0x0004_0000;
+    const CLONE_PARENT_SETTID: usize = 0x0010_0000;
+    const CLONE_CHILD_SETTID: usize = 0x0100_0000;
+    const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
+    const FUTEX_WAIT: usize = 0;
+    const FUTEX_WAKE: usize = 1;
+    const EAGAIN: isize = -11;
+    /// How long the parent waits for the child to exist before calling it a
+    /// failure: generous, so a loaded runner is slow rather than wrong.
+    const BUDGET_NS: i64 = 1_000_000_000;
+
+    /// The child's stack, 16-byte aligned as the ABI requires.
+    #[repr(align(16))]
+    struct Stack([u8; 16 * 1024]);
+    static mut STACK: Stack = Stack([0; 16 * 1024]);
+    /// What the child saw, so the parent can tell it ran at all.
+    static mut CHILD_RAN: u32 = 0;
+    /// A local of the child's, so the parent can tell *where* it ran.
+    static mut CHILD_STACK_PTR: usize = 0;
+    /// The tid the child read back for itself.
+    static mut CHILD_SAW_TID: u32 = 0;
+    /// The tid the kernel published for the child before it could run.
+    static mut CHILD_TID: u32 = 0;
+    /// The word the child waits on and the parent wakes.
+    static mut WORD: u32 = 0;
+    /// The word the kernel clears when the child dies.
+    static mut JOIN: u32 = 0;
+
+    let parent_tid = bk_syscall!(GETTID) as isize;
+    if parent_tid <= 0 {
+        return 1;
+    }
+    let stack_base = addr_of_mut!(STACK) as usize;
+    let stack_top = stack_base + 16 * 1024;
+    let word = addr_of_mut!(WORD) as usize;
+    let join = addr_of_mut!(JOIN) as usize;
+    let flags = CLONE_VM
+        | CLONE_FS
+        | CLONE_FILES
+        | CLONE_SIGHAND
+        | CLONE_THREAD
+        | CLONE_SYSVSEM
+        | CLONE_PARENT_SETTID
+        | CLONE_CHILD_SETTID
+        | CLONE_CHILD_CLEARTID;
+    let child = bk_syscall!(
+        CLONE,
+        flags,
+        stack_top,
+        addr_of_mut!(CHILD_TID) as usize,
+        join,
+        0usize
+    ) as isize;
+
+    /// The child's whole life, in its own function.
+    ///
+    /// It must not touch a local of the frame that called `clone`: its `sp` was
+    /// replaced before the `ecall` returned, so any sp-relative load in the
+    /// caller's frame would read the stack it was handed rather than the state
+    /// of the thread that made the call. Everything here therefore comes from a
+    /// static or from a system call, which is exactly the discipline a libc's
+    /// clone trampoline follows.
+    #[inline(never)]
+    fn child_thread_body() -> ! {
+        const FUTEX: usize = 98;
+        const GETTID: usize = 178;
+        const EXIT: usize = 93;
+        const FUTEX_WAIT: usize = 0;
+        /// Why this thread ends, and what the join therefore has to observe.
+        const CHILD_CODE: usize = 7;
+
+        let tid = bk_syscall!(GETTID) as isize;
+        // A local of this function's own frame, which is on the new stack.
+        let probe = 0u8;
+        let published = unsafe { CHILD_TID as isize };
+        unsafe {
+            CHILD_RAN = 0x7a11_0000 | (tid > 0 && tid == published) as u32;
+            CHILD_STACK_PTR = &probe as *const u8 as usize;
+            CHILD_SAW_TID = tid as u32;
+        }
+        // Sleep until the parent wakes this word. No timeout: the parent has a
+        // deadline of its own, so a lost wakeup surfaces as the parent's
+        // failure instead of this thread waking up and carrying on regardless.
+        let _ = bk_syscall!(
+            FUTEX,
+            addr_of_mut!(WORD) as usize,
+            FUTEX_WAIT,
+            0usize,
+            0usize
+        );
+        bk_syscall!(EXIT, CHILD_CODE);
+        unreachable!("exit(2) does not return to the calling thread");
+    }
+
+    if child == 0 {
+        // The child resumes right here with `a0 == 0` — this is the one syscall
+        // whose return value is the answer to "am I the parent?".
+        child_thread_body()
+    }
+    if child < 0 {
+        return 2 | (((-child) as u32 & 0xff) << 8);
+    }
+    // 1. `CLONE_PARENT_SETTID`/`CLONE_CHILD_SETTID`: the tid is published in the
+    //    caller's address space before the child can run. That the child's own
+    //    `gettid` agreed with it also proves the two threads share memory.
+    unsafe {
+        if CHILD_TID != child as u32 {
+            return 3 | ((CHILD_TID & 0xff) << 8);
+        }
+    }
+
+    // 2. The child has to reach its `FUTEX_WAIT` before this wake can report
+    //    anyone. A wake that reports one is therefore proof that a *second*
+    //    thread queued on the word and that this call released it — the
+    //    cross-thread handshake `pthread_cond_signal` is built on.
+    let mut released = 0;
+    let mut now = [0u8; 16];
+    let _ = bk_syscall!(CLOCK_GETTIME, CLOCK_MONOTONIC, now.as_mut_ptr() as usize);
+    let deadline = timespec_ns(&now).saturating_add(BUDGET_NS);
+    while timespec_ns(&now) < deadline {
+        released = bk_syscall!(FUTEX, word, FUTEX_WAKE, 1usize) as isize;
+        if released != 0 {
+            break;
+        }
+        let _ = bk_syscall!(CLOCK_GETTIME, CLOCK_MONOTONIC, now.as_mut_ptr() as usize);
+    }
+    if released != 1 {
+        return 4 | (((-released) as u32 & 0xff) << 8);
+    }
+    // The child was waiting on `0`; publish one so anything that looks at the
+    // word afterwards sees the value the wake was for.
+    unsafe { WORD = 1 };
+
+    // 3. The join: the kernel clears the word and wakes it as the child dies.
+    //    `EAGAIN` means the child got there first and the word is already zero —
+    //    indistinguishable from success from this side, and the value check
+    //    below is what the test actually rests on.
+    let joined = bk_syscall!(FUTEX, join, FUTEX_WAIT, child as usize, 0usize) as isize;
+    if joined != 0 && joined != EAGAIN {
+        return 5 | (((-joined) as u32 & 0xff) << 8);
+    }
+    unsafe {
+        if JOIN != 0 {
+            return 6;
+        }
+        if (CHILD_RAN & 0xff) != 1 {
+            return 7 | ((CHILD_RAN & 0xff) << 8);
+        }
+        if CHILD_SAW_TID != child as u32 {
+            return 8;
+        }
+        if CHILD_STACK_PTR < stack_base || CHILD_STACK_PTR >= stack_top {
+            return 9;
+        }
+    }
+    seed_line(b"threads ok\n")
 }
 
 /// `0` means pass; the caller folds a failure into `0x5041_0000 | code`.

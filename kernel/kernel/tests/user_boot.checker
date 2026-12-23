@@ -1,6 +1,6 @@
 // TOTAL-TIMEOUT: 300
 // NEWLINE-TIMEOUT: 120
-// ASSERT-SUCC: thread .* user retired
+// SUCCEED-ON-COUNTS
 // ASSERT-FAIL: Oops:
 // ASSERT-FAIL: user .* — killing process
 // COUNT: \[input\] input0: keyboard ".*", [1-9][0-9]* keys, 0 axes, evdev 13/0, polled == 1
@@ -8,6 +8,7 @@
 // SEND-AFTER: init_user_app: spawned user process :: hi\r
 // SEND-AFTER: ^RAW :: k
 // COUNT: \[exit\] thread .* code 0x4f4b0000 == 1
+// COUNT: \[exit\] thread .* code 0x7 == 1
 // COUNT: writev ok == 1
 // COUNT: clock ok [0-9][0-9]*ms == 1
 // COUNT: isa ok [0-9][0-9]*B == 1
@@ -17,8 +18,14 @@
 // COUNT: id ok [1-9][0-9]* [0-9][0-9]* == 1
 // COUNT: paths ok == 1
 // COUNT: futex ok == 1
+// COUNT: threads ok == 1
+// COUNT: thread .* user retired == 2
 //
-// Wait for the retirement line before checking the spawn count: ASSERT-SUCC
-// stops reading immediately, so asserting on the earlier spawn line would race
-// the exit. `kernel_image` stays in the idle loop after the payload exits, and
-// the checker terminates QEMU once both events have been observed.
+// SUCCEED-ON-COUNTS rather than ASSERT-SUCC: the payload now has two user
+// threads, so the first `user retired` line belongs to the thread the payload
+// spawned, not to the program. An ASSERT-SUCC on that line would stop reading
+// while the markers after it were still unprinted. Counting the retirements and
+// every marker keeps the same "the payload finished, not just started" check
+// without depending on which thread gets there first. `kernel_image` stays in
+// the idle loop after the payload exits, and the checker terminates QEMU once
+// every count is satisfied.

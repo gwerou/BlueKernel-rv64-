@@ -366,6 +366,15 @@ pub struct Thread {
     // action or a fatal user fault; 0 for a normal exit. `cleanup_retired_thread`
     // turns a nonzero value into a wait4 signal status instead of an exit code.
     term_signal: AtomicU32,
+    /// The user word to clear when this thread dies (`CLONE_CHILD_CLEARTID`,
+    /// `set_tid_address`).
+    ///
+    /// A joiner's `pthread_join` is a `futex(2)` wait on exactly this word: the
+    /// kernel zeroes it and wakes the queue as the last thing the thread does,
+    /// so the value reaching zero *is* the death notification. Kept as an
+    /// address, not a reference, because the word lives in the owner's address
+    /// space ([`crate::sync::atomic_wait::clear_word_and_wake`]).
+    clear_child_tid: Option<usize>,
     /// User-mode thread exit cleanup: (trampoline, cleanup, argument, exit sp).
     /// `ExitThread` from U-mode redirects to `trampoline` once so `cleanup`
     /// runs in U-mode on a separate stack before the thread actually retires.
@@ -488,6 +497,26 @@ impl Thread {
     #[inline]
     pub fn exit_code(&self) -> u32 {
         self.exit_code.load(Ordering::Relaxed)
+    }
+
+    /// Register the user word to zero when this thread dies.
+    ///
+    /// Called from `clone(2)` with `CLONE_CHILD_CLEARTID` and from
+    /// `set_tid_address(2)`; a later registration replaces an earlier one, and
+    /// `0` cancels it (which is what the ABI asks for: a null pointer means
+    /// "no word").
+    #[inline]
+    pub fn set_clear_child_tid(&mut self, addr: usize) {
+        self.clear_child_tid = (addr != 0).then_some(addr);
+    }
+
+    /// Take the registered clear-word address, leaving the thread without one.
+    ///
+    /// Taking rather than reading keeps the retirement path single-shot: a
+    /// second call cannot clear a word some other thread has since reused.
+    #[inline]
+    pub fn take_clear_child_tid(&mut self) -> Option<usize> {
+        self.clear_child_tid.take()
     }
 
     /// Record that this thread is dying from `signo` (a signal's default
@@ -723,6 +752,7 @@ impl Thread {
             wait_error: AtomicI32::new(0),
             exit_code: AtomicU32::new(0),
             term_signal: AtomicU32::new(0),
+            clear_child_tid: None,
             #[cfg(all(user_mode, target_arch = "riscv64"))]
             user_exit: None,
             #[cfg(round_robin)]

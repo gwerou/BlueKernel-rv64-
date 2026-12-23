@@ -23,25 +23,22 @@
 //! first pair asks for, so answering `ENOSYS` — what the table did while it held
 //! only the file and memory calls — was throwing away state it had.
 //!
-//! Two of the four take a pointer the kernel cannot honour yet, and both are
-//! accepted rather than refused:
+//! Two of the four take a pointer, and the two are treated differently:
 //!
-//! * Clearing the `set_tid_address` word is a `futex(2)` wake, and the wake
-//!   half exists now ([`super::sys_futex`]) but the exit path does not call it:
-//!   the pointer is still dropped, so a joiner waiting on that word sees a wait
-//!   that does not complete from this side. That is a missing guarantee, not a
-//!   failure of the call: the thread still dies, and everything that does not
-//!   join on the word behaves the same.
+//! * Clearing the `set_tid_address` word is the death notification
+//!   `pthread_join` blocks on, and the kernel can now deliver it: the pointer
+//!   is stored on the thread, and the retirement path zeroes the word and wakes
+//!   its queue (see [`crate::sync::atomic_wait::clear_word_and_wake`]). This is
+//!   the same mechanism `clone(2)`'s `CLONE_CHILD_CLEARTID` uses, because it is
+//!   the same guarantee.
 //! * `set_robust_list` registers the repair list for robust mutexes. The futex
 //!   operations that walk it (`FUTEX_LOCK_PI`, `FUTEX_CMP_REQUEUE_PI`) are
 //!   still `ENOSYS`, so the registration succeeds and changes nothing; a dead
-//!   owner loses the mutex repair, which is again a guarantee the kernel does
-//!   not claim.
-//!
-//! Both would be `ENOSYS` under a strict reading, but `ENOSYS` is worse for the
-//! caller: pthreads takes its "no kernel support" fallback on *every* lock
-//! operation for the life of the process, while `0` costs only the recovery
-//! path on a thread that dies holding a lock.
+//!   owner loses the mutex repair, which is a guarantee the kernel does not
+//!   claim. Refusing the call would be worse than accepting it: pthreads takes
+//!   its "no kernel support" fallback on *every* lock operation for the life of
+//!   the process, while accepting costs only the recovery path on a thread that
+//!   dies holding a lock.
 
 use crate::error;
 
@@ -113,9 +110,17 @@ pub(crate) mod sys_gettid {
 pub(crate) mod sys_set_tid_address {
     use crate::syscall_handlers::Context;
 
-    /// Returns the calling thread's id, which is what Linux returns here; the
-    /// registered pointer is not stored (see the module comment).
-    pub fn handle_context(_ctx: &Context) -> usize {
+    /// Stores `tidptr` as the word to clear at thread exit and returns the
+    /// calling thread's id, which is what Linux returns here.
+    ///
+    /// The pointer is not validated: a word that is unreadable at exit simply
+    /// never gets its wake, which is the same observable outcome as a caller
+    /// that passed a bad pointer to `futex(2)` and never got woken.
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, tidptr, usize);
+        crate::scheduler::current_thread()
+            .lock()
+            .set_clear_child_tid(tidptr);
         super::thread_id() as usize
     }
 }

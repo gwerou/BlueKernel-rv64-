@@ -80,6 +80,47 @@ static_arc! {
     SYNC_ENTRIES(SpinLock<Head>, SpinLock::new(Head::new())),
 }
 
+/// The queue key for a word that lives in a user address space.
+///
+/// Two processes can map unrelated words at the same virtual address, and a
+/// wake in one must not reach the other: folding the address-space root into
+/// the key keeps them apart, and the same word in the same process always
+/// produces the same key.
+///
+/// Lives here rather than in the `futex(2)` handler because the thread
+/// retirement path wakes the same queue for a `CLONE_CHILD_CLEARTID` word: one
+/// derivation, so a joiner cannot end up queued on a key the clearer never
+/// computes.
+pub(crate) fn user_word_key(root: usize, addr: usize) -> usize {
+    root.rotate_left(17) ^ addr
+}
+
+/// Zero a user word and wake everyone waiting on it.
+///
+/// This is the death notification `pthread_join` blocks on: the thread
+/// group's last act is to clear the word `set_tid_address(2)` or
+/// `clone(CLONE_CHILD_CLEARTID)` named, and a waiter's `FUTEX_WAIT` on the old
+/// value returns because of the wake below, not because of a timeout.
+///
+/// Best effort by design: a word that has already gone away (the address space
+/// is torn down under the dying thread) leaves nothing to notify, and a failure
+/// to notify must not stop the thread from dying.
+///
+/// Only the target with a user address space has such a word; elsewhere the
+/// caller has nothing to register in the first place.
+#[cfg(all(paging, target_arch = "riscv64"))]
+pub fn clear_word_and_wake(root: usize, addr: usize) {
+    if addr & (core::mem::size_of::<u32>() - 1) != 0 {
+        return;
+    }
+    if crate::mm::user_access::copy_to_user(root, addr, &0u32.to_ne_bytes()).is_err() {
+        return;
+    }
+    // The count is `usize::MAX`: every waiter on this word is joining the same
+    // thread, so there is no reason to wake fewer than all of them.
+    let _ = atomic_wake_at(user_word_key(root, addr), usize::MAX);
+}
+
 /// Wait on the word at `addr` unless it no longer holds `val`.
 ///
 /// The word itself is read through `current`, not through a reference: a

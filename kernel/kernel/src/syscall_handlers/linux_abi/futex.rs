@@ -47,7 +47,7 @@
 use crate::{
     error,
     mm::user_access,
-    sync::atomic_wait::{atomic_wait_at, atomic_wake_at},
+    sync::atomic_wait::{atomic_wait_at, atomic_wake_at, user_word_key as word_key},
     syscall_handlers::posix_timers,
     time::Tick,
 };
@@ -72,16 +72,6 @@ struct LinuxTimespec {
 }
 
 const NS_PER_SEC: i64 = 1_000_000_000;
-
-/// The queue key for a word.
-///
-/// Two processes can map unrelated words at the same virtual address, and a
-/// wake in one must not reach the other: folding the address-space root into
-/// the key keeps them apart, and the same word in the same process always
-/// produces the same key.
-fn word_key(root: usize, uaddr: usize) -> usize {
-    root.rotate_left(17) ^ uaddr
-}
 
 /// Read the 32-bit word a futex call names.
 ///
