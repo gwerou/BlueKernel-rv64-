@@ -12,7 +12,7 @@
 // COUNT: exit_group ok == 1
 // COUNT: perf ok fault [0-9]+ns touch [0-9]+ns syscall [0-9]+ns free [0-9]+ns calib [0-9]+ns/1k == 1
 // COUNT: perf min-of 3 == 1
-// COUNT: fault-probe: 8 demand faults after 100, ns each: find-vma [0-9]+ alloc [0-9]+ zero [0-9]+ zero-again [0-9]+ cow [0-9]+ map [0-9]+ flush [0-9]+, of which waiting on the lock: vma [0-9]+ map [0-9]+ == 1
+// COUNT: fault-probe: 8 demand faults after 100, ns each: find-vma [0-9]+ alloc [0-9]+ zero [0-9]+ zero-again [0-9]+ cow [0-9]+ map [0-9]+ flush [0-9]+; of that, waiting on the lock: vma [0-9]+ map [0-9]+; the counter itself: [0-9]+ cold [0-9]+ warm == 1
 // ASSERT-FAIL: eg thread survived
 // ASSERT-FAIL: \[exit\] thread .* code 0xdead
 // COUNT: \[exit\] thread .* code 0x7 == 1
