@@ -165,6 +165,15 @@ fn decode(
             return Err(error::code::EINVAL.to_errno() as isize);
         }
     }
+    // A flag that names a word to write needs a word to write. Address zero is
+    // not in any user mapping here, and taking it as "no word" would answer a
+    // request the caller did not make.
+    if flags & CLONE_PARENT_SETTID != 0 && parent_tid == 0 {
+        return Err(error::code::EINVAL.to_errno() as isize);
+    }
+    if flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0 && child_tid == 0 {
+        return Err(error::code::EINVAL.to_errno() as isize);
+    }
     Ok(Request {
         stack,
         tls: (flags & CLONE_SETTLS != 0).then_some(tls),
@@ -387,9 +396,20 @@ mod tests {
 
     #[test]
     fn the_thread_pointer_is_carried_only_when_asked_for() {
-        let request = decode(THREAD | CLONE_SETTLS, 0x1_0000, 0, 0, 0x3000).expect("tls clone");
+        let request = decode(SHARING | CLONE_SETTLS, 0x1_0000, 0, 0, 0x3000).expect("tls clone");
         assert_eq!(request.tls, Some(0x3000));
-        assert_eq!(request.parent_tid, None);
+        let plain = decode(SHARING, 0x1_0000, 0, 0, 0x3000).expect("no tls");
+        assert_eq!(plain.tls, None);
+    }
+
+    #[test]
+    fn a_tid_flag_needs_a_word_to_write() {
+        // Address zero is not a user word here; a caller that named it asked
+        // for something this call cannot carry out.
+        let no_parent = decode(THREAD, 0x1_0000, 0, 0x2004, 0).err();
+        let no_child = decode(THREAD, 0x1_0000, 0x2000, 0, 0).err();
+        assert_eq!(no_parent, Some(error::code::EINVAL.to_errno() as isize));
+        assert_eq!(no_child, Some(error::code::EINVAL.to_errno() as isize));
     }
 
     #[test]
