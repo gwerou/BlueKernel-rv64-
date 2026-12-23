@@ -762,6 +762,14 @@ fn stat_smoke() -> u32 {
 #[cfg(all(target_arch = "riscv64", linux_abi_payload))]
 const NS_PER_SEC: i64 = 1_000_000_000;
 
+/// How many times the boot measurement repeats before taking the best of them.
+///
+/// Module level because the number is printed on the `perf ok` line, which is
+/// written by a different function than the one that runs the passes. Three is
+/// enough for the minimum to survive one stalled pass without tripling the
+/// step's cost beyond a blink.
+const PERF_PASSES: usize = 3;
+
 /// `struct timespec` as two little-endian i64 words.
 #[cfg(all(target_arch = "riscv64", linux_abi_payload))]
 fn timespec_bytes(buffer: &mut [u8; 16], seconds: i64, nanos: i64) {
@@ -2417,6 +2425,13 @@ fn exit_group_smoke(folded: u32) -> ! {
 /// can be correct and still install a page more expensively than it needs to
 /// be, and nothing in the boot check would say so.
 ///
+/// Each number is the *minimum* of [`PERF_PASSES`] passes over the same work, not
+/// the mean.  A VM under a loaded CI host produces occasional multi-millisecond
+/// stalls that have nothing to do with the code being measured; a mean carries
+/// them, a minimum does not.  The cost of taking the minimum is that the number
+/// describes the best case — which is exactly what makes it comparable between
+/// two builds, where the noise is different but the floor is the same.
+///
 /// Four numbers, each one a cost the kernel owns:
 ///
 /// * `fault` — a store into a fresh page. The trap, the frame, the leaf, the
@@ -2466,66 +2481,94 @@ fn perf_smoke() -> u32 {
         now
     }
 
-    let len = PAGES * PAGE;
-    let at = bk_syscall!(
-        MMAP,
-        0usize,
-        len,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        NO_FD,
-        0usize
-    ) as isize;
-    if at <= 0 {
-        return 1 | (((-at) as u32 & 0xff) << 8);
-    }
-    let base = at as usize;
+    /// One pass: map, fault, touch, call, unmap. Returns the four costs in
+    /// nanoseconds per page or per call, or an error code.
+    fn pass() -> Result<(u64, u64, u64, u64), u32> {
+        let len = PAGES * PAGE;
+        let at = bk_syscall!(
+            MMAP,
+            0usize,
+            len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            NO_FD,
+            0usize
+        ) as isize;
+        if at <= 0 {
+            return Err(1 | (((-at) as u32 & 0xff) << 8));
+        }
+        let base = at as usize;
 
-    // 1. First touch: every page takes a demand fault and the handler installs
-    //    its leaf.
-    let fault_start = ticks();
-    for index in 0..PAGES {
-        // SAFETY: one byte inside a 2 MiB writable mapping the kernel placed,
-        // one page apart as the loop counts.
-        unsafe { ((base + index * PAGE) as *mut u8).write_volatile(index as u8) };
-    }
-    let fault_end = ticks();
+        // 1. First touch: every page takes a demand fault and the handler
+        //    installs its leaf.
+        let fault_start = ticks();
+        for index in 0..PAGES {
+            // SAFETY: one byte inside a 2 MiB writable mapping the kernel
+            // placed, one page apart as the loop counts.
+            unsafe { ((base + index * PAGE) as *mut u8).write_volatile(index as u8) };
+        }
+        let fault_end = ticks();
 
-    // 2. Second pass over the same pages: present, so no fault. Whatever this
-    //    costs is the loop's own overhead.
-    let touch_start = ticks();
-    for index in 0..PAGES {
-        // SAFETY: same mapping, still writable, same page as above.
-        unsafe { ((base + index * PAGE) as *mut u8).write_volatile(index as u8 ^ 0xff) };
-    }
-    let touch_end = ticks();
+        // 2. Second pass over the same pages: present, so no fault. Whatever
+        //    this costs is the loop's own overhead.
+        let touch_start = ticks();
+        for index in 0..PAGES {
+            // SAFETY: same mapping, still writable, same page as above.
+            unsafe { ((base + index * PAGE) as *mut u8).write_volatile(index as u8 ^ 0xff) };
+        }
+        let touch_end = ticks();
 
-    // 3. A system call that does almost nothing, to price the trap itself.
-    let call_start = ticks();
-    let mut sink = 0usize;
-    for _ in 0..CALLS {
-        // Summed, not xor-ed: an even count of one repeated id would cancel
-        // itself out and the sanity check below could not tell.
-        sink = sink.wrapping_add(bk_syscall!(GETTID));
-    }
-    let call_end = ticks();
+        // 3. A system call that does almost nothing, to price the trap itself.
+        let call_start = ticks();
+        let mut sink = 0usize;
+        for _ in 0..CALLS {
+            // Summed, not xor-ed: an even count of one repeated id would
+            // cancel itself out and the sanity check below could not tell.
+            sink = sink.wrapping_add(bk_syscall!(GETTID));
+        }
+        let call_end = ticks();
 
-    // 4. Tear the range down: the same leaves walked again, frames released.
-    let free_start = ticks();
-    let freed = bk_syscall!(MUNMAP, base, len) as isize;
-    let free_end = ticks();
+        // 4. Tear the range down: the same leaves walked again, frames
+        //    released.
+        let free_start = ticks();
+        let freed = bk_syscall!(MUNMAP, base, len) as isize;
+        let free_end = ticks();
 
-    if freed != 0 {
-        return 2 | (((-freed) as u32 & 0xff) << 8);
+        if freed != 0 {
+            return Err(2 | (((-freed) as u32 & 0xff) << 8));
+        }
+        if sink == 0 {
+            // `gettid` answered nothing at all, so the call loop priced
+            // nothing.
+            return Err(3);
+        }
+        Ok((
+            (fault_end - fault_start) * NS_PER_TICK / PAGES as u64,
+            (touch_end - touch_start) * NS_PER_TICK / PAGES as u64,
+            (call_end - call_start) * NS_PER_TICK / CALLS as u64,
+            (free_end - free_start) * NS_PER_TICK / PAGES as u64,
+        ))
     }
-    if sink == 0 {
-        // `gettid` answered nothing at all, so the call loop priced nothing.
-        return 3;
+
+    let mut best: Option<(u64, u64, u64, u64)> = None;
+    for _ in 0..PERF_PASSES {
+        let sample = match pass() {
+            Ok(sample) => sample,
+            Err(code) => return code,
+        };
+        best = Some(match best {
+            None => sample,
+            Some(cur) => (
+                cur.0.min(sample.0),
+                cur.1.min(sample.1),
+                cur.2.min(sample.2),
+                cur.3.min(sample.3),
+            ),
+        });
     }
-    let faults = (fault_end - fault_start) * NS_PER_TICK / PAGES as u64;
-    let touches = (touch_end - touch_start) * NS_PER_TICK / PAGES as u64;
-    let calls = (call_end - call_start) * NS_PER_TICK / CALLS as u64;
-    let frees = (free_end - free_start) * NS_PER_TICK / PAGES as u64;
+    let Some((faults, touches, calls, frees)) = best else {
+        return 5;
+    };
     if faults <= touches {
         // A fault did not cost more than touching an already-present page:
         // the mapping was handed back pre-populated, so this measured the loop
@@ -2570,7 +2613,9 @@ fn seed_perf_marker(faults: u64, touches: u64, calls: u64, frees: u64) -> u32 {
     len = append_decimal(&mut line, len, calls);
     push(&mut line, &mut len, b"ns free ");
     len = append_decimal(&mut line, len, frees);
-    push(&mut line, &mut len, b"ns\n");
+    push(&mut line, &mut len, b"ns perf min-of ");
+    len = append_decimal(&mut line, len, PERF_PASSES as u64);
+    push(&mut line, &mut len, b"\n");
     let written = bk_syscall!(WRITE, fd as usize, line.as_ptr() as usize, len) as isize;
     let _ = bk_syscall!(CLOSE, fd as usize);
     if written != len as isize {
