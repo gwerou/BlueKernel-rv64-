@@ -18,6 +18,7 @@ pub(super) mod futex;
 pub(super) mod sys_brk;
 pub(super) mod sys_close;
 pub(super) mod sys_cwd;
+pub(super) mod sys_exec;
 pub(super) mod sys_exit;
 pub(super) mod sys_getdents64;
 pub(super) mod sys_identity;
@@ -47,6 +48,7 @@ pub(crate) use sys_identity::{
 // `exit` and `exit_group` share one module for the same reason as the pairs
 // above: the table names the inner module, and both calls end the thread.
 pub(crate) use sys_cwd::{sys_chdir, sys_fchdir, sys_getcwd};
+pub(crate) use sys_exec::sys_execve;
 pub(crate) use sys_exit::sys_exit_group;
 // `fork` reaps through the same `wait4` the native table uses, so the two
 // cannot disagree about `WNOHANG` or about when a waiter is woken.

@@ -67,6 +67,14 @@ static mut ZEROED: u32 = 0;
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> u32 {
     unsafe {
+        // The `execve` step replaces this image with the same program read from
+        // the FAT image, so the image that comes up from that call is this
+        // `_start` again. The marker file is how it knows to stop: parsing the
+        // startup frame for an `argv` entry would test argument passing, and
+        // the step is about the image swap.
+        #[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+        exec_child_short_path();
+
         #[cfg(all(target_arch = "riscv64", not(loader_test_exec), not(linux_abi_payload)))]
         fork_smoke();
 
@@ -247,6 +255,10 @@ fn openat_smoke() -> u32 {
     let forked = fork_smoke();
     if forked != 0 {
         return 0x464b_0000 | forked;
+    }
+    let replaced = exec_smoke();
+    if replaced != 0 {
+        return 0x4558_0000 | replaced;
     }
     let booted = uefi_smoke();
     if booted != 0 {
@@ -1943,6 +1955,151 @@ fn threads_smoke() -> u32 {
         return 15;
     }
     seed_line(b"threads ok\n")
+}
+
+/// Marker a re-executed image looks for, and deletes before it reports.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+const EXEC_MARKER: &[u8] = b"/bl-exec-child\0";
+
+/// Where the program that `execve` loads lives.
+///
+/// The board attaches the populated FAT image with the very same payload on it,
+/// so this is a real file read through the VFS — not the bytes welded into the
+/// kernel that started this process.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+const EXEC_PROGRAM: &[u8] = b"/fat/exec_app.elf\0";
+
+/// The short path taken by the image that `execve` brought up.
+///
+/// A mark file, not an `argv` entry: this payload never parses the startup frame
+/// and the step is about the image swap, not about argument passing. The marker
+/// is removed here so the filesystem is left the way it was found.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn exec_child_short_path() {
+    /// `openat(2)`, `close(2)`, `unlinkat(2)`, `exit(2)`.
+    const OPENAT: usize = 56;
+    const CLOSE: usize = 57;
+    const UNLINKAT: usize = 35;
+    const EXIT: usize = 93;
+    const AT_FDCWD: isize = -100;
+    const O_RDONLY: usize = 0;
+
+    let fd = bk_syscall!(OPENAT, AT_FDCWD, EXEC_MARKER.as_ptr(), O_RDONLY, 0usize) as isize;
+    if fd < 0 {
+        return;
+    }
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    let _ = bk_syscall!(UNLINKAT, AT_FDCWD, EXEC_MARKER.as_ptr(), 0usize);
+    let _ = seed_line(b"exec ok\n");
+    bk_syscall!(EXIT, 0x45usize);
+    // `exit` does not return; park if it ever did.
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// `execve(2)`: a forked child stops running its parent's code.
+///
+/// The child marks the filesystem, then replaces its image with the program on
+/// the FAT image. If the call worked the child never returns; the image that
+/// comes up reads the marker, deletes it, prints `exec ok` and exits `0x45`,
+/// which is the status the parent reads back through `wait4`. A `0x45` in the
+/// parent's status window can only come from a process that ran a *different*
+/// image: the child this payload forked would otherwise have exited with a code
+/// of its own choosing.
+///
+/// `0` means pass; the caller folds a failure into `0x4558_0000 | code`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn exec_smoke() -> u32 {
+    /// `openat(2)`, `close(2)`, `clone(2)`, `wait4(2)`, `exit(2)`,
+    /// `execve(2)`.
+    const OPENAT: usize = 56;
+    const CLOSE: usize = 57;
+    const CLONE: usize = 220;
+    const WAIT4: usize = 260;
+    const EXIT: usize = 93;
+    const EXECVE: usize = 221;
+    /// `O_WRONLY | O_CREAT`.
+    const O_WRONLY_CREAT: usize = 0o101;
+    const SIGCHLD: usize = 17;
+    const AT_FDCWD: isize = -100;
+
+    // The program has to be there before a child can be asked to run it: this
+    // profile boots the payload from the kernel image and mounts the FAT only
+    // for programs, so a missing file means the step is inapplicable rather
+    // than that the call failed.
+    let probe = bk_syscall!(OPENAT, AT_FDCWD, EXEC_PROGRAM.as_ptr(), 0usize, 0usize) as isize;
+    if probe < 0 {
+        return 1 | (((-probe) as u32 & 0xff) << 8);
+    }
+    let _ = bk_syscall!(CLOSE, probe as usize);
+
+    let pid = bk_syscall!(CLONE, SIGCHLD, 0usize, 0usize, 0usize, 0usize) as isize;
+    if pid < 0 {
+        return 2 | (((-pid) as u32 & 0xff) << 8);
+    }
+    if pid == 0 {
+        // The child. Leave the mark the new image will look for, then stop being
+        // this program.
+        let mark = bk_syscall!(
+            OPENAT,
+            AT_FDCWD,
+            EXEC_MARKER.as_ptr(),
+            O_WRONLY_CREAT,
+            0o644usize
+        ) as isize;
+        if mark < 0 {
+            bk_syscall!(EXIT, 0x41usize);
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        let _ = bk_syscall!(CLOSE, mark as usize);
+        let argv = [EXEC_PROGRAM.as_ptr() as usize, 0usize];
+        let replaced = bk_syscall!(EXECVE, EXEC_PROGRAM.as_ptr(), argv.as_ptr(), 0usize) as isize;
+        // `execve` returns only on failure; report the errno so the parent can
+        // name it instead of timing out on a child that never got anywhere.
+        // `0x80` keeps this apart from the `0x40`-range codes above, which the
+        // success path uses bits of.
+        bk_syscall!(EXIT, (0x80 | ((-replaced) as usize & 0x3f)) as usize);
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    // The parent. The status has to be the one the *new* image chose.
+    let mut status: u32 = 0;
+    let waited = bk_syscall!(
+        WAIT4,
+        pid as usize,
+        addr_of_mut!(status) as usize,
+        0usize,
+        0usize
+    ) as isize;
+    if waited != pid {
+        return 3 | (((-waited) as u32 & 0xff) << 8);
+    }
+    if status & 0x7f != 0 {
+        return 4 | ((status & 0x7f) << 8);
+    }
+    let child_code = (status >> 8) & 0xff;
+    // The success code first, so a failure encoding below cannot shadow it.
+    if child_code == 0x45 {
+        let marked = seed_line(b"execve ok\n");
+        if marked != 0 {
+            return 8 | ((marked as u32 & 0xff) << 8);
+        }
+        return 0;
+    }
+    // The child's own report of why it never got to `0x45`: `0x41` the marker,
+    // `0x80 | errno` the syscall, anything else the image it ended up in.
+    if child_code == 0x41 {
+        return 5;
+    }
+    if child_code & 0x80 != 0 {
+        return 6 | ((child_code & 0x3f) << 8);
+    }
+    7 | (child_code << 8)
 }
 
 /// `clone(2)` without `CLONE_VM` — the call every C library's `fork` is built
