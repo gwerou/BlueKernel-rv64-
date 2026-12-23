@@ -244,6 +244,10 @@ fn openat_smoke() -> u32 {
     if spawned != 0 {
         return 0x5448_0000 | spawned;
     }
+    let forked = fork_smoke();
+    if forked != 0 {
+        return 0x464b_0000 | forked;
+    }
     let booted = uefi_smoke();
     if booted != 0 {
         return 0x5545_0000 | booted;
@@ -1939,6 +1943,111 @@ fn threads_smoke() -> u32 {
         return 15;
     }
     seed_line(b"threads ok\n")
+}
+
+/// `clone(2)` without `CLONE_VM` — the call every C library's `fork` is built
+/// from — and the `wait4(2)` that reaps the child.
+///
+/// The step proves the process, not the thread: the child starts in the same
+/// directory, moves itself, and the parent is still where it was. A thread
+/// (`CLONE_VM`) shares one `FsEnv` by construction, so only a second *process*
+/// can tell a per-process working directory from a per-kernel one. The status
+/// the child exits with travels through `wait4`, which also proves the zombie
+/// stayed in the table until somebody asked for it.
+///
+/// `0` means pass; the caller folds a failure into `0x464b_0000 | code`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn fork_smoke() -> u32 {
+    /// `clone(2)`, `wait4(2)`, `exit(2)`, `chdir(2)`, `mkdirat(2)`,
+    /// `unlinkat(2)`.
+    const CLONE: usize = 220;
+    const WAIT4: usize = 260;
+    const EXIT: usize = 93;
+    const CHDIR: usize = 49;
+    const MKDIRAT: usize = 34;
+    const UNLINKAT: usize = 35;
+    /// The exit signal `fork` passes in the low byte of its flags.
+    const SIGCHLD: usize = 17;
+    const AT_FDCWD: isize = -100;
+    const AT_REMOVEDIR: usize = 0x200;
+    /// Roots for the parent and the child, made before the fork: the child can
+    /// run the moment `clone` returns.
+    const PARENT_DIR: &[u8] = b"/bl-fork-parent\0";
+    const CHILD_DIR: &[u8] = b"/bl-fork-child\0";
+    const ROOT: &[u8] = b"/\0";
+    /// What the child exits with, so the parent can match the status word to
+    /// the child it expects rather than to any child.
+    const CHILD_STATUS: u32 = 0x40;
+
+    if bk_syscall!(MKDIRAT, AT_FDCWD, PARENT_DIR.as_ptr(), 0o755) as isize != 0 {
+        return 1;
+    }
+    if bk_syscall!(MKDIRAT, AT_FDCWD, CHILD_DIR.as_ptr(), 0o755) as isize != 0 {
+        return 2;
+    }
+    if bk_syscall!(CHDIR, PARENT_DIR.as_ptr()) as isize != 0 {
+        return 3;
+    }
+
+    let pid = bk_syscall!(CLONE, SIGCHLD, 0usize, 0usize, 0usize, 0usize) as isize;
+    if pid < 0 {
+        return 4 | (((-pid) as u32 & 0xff) << 8);
+    }
+    if pid == 0 {
+        // The child. It resumes here with `a0 = 0`, on its own copy of the
+        // parent's stack, in the parent's working directory.
+        let mut code = 0u32;
+        if !cwd_is(b"/bl-fork-parent\0") {
+            code = 1;
+        } else if bk_syscall!(CHDIR, CHILD_DIR.as_ptr()) as isize != 0 {
+            code = 2;
+        } else if !cwd_is(b"/bl-fork-child\0") {
+            code = 3;
+        }
+        bk_syscall!(EXIT, (CHILD_STATUS | code) as usize);
+        // `exit` does not return; park if it ever did.
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    // The parent. Its own directory must not have followed the child.
+    if !cwd_is(b"/bl-fork-parent\0") {
+        return 5;
+    }
+    let mut status: u32 = 0;
+    let waited = bk_syscall!(
+        WAIT4,
+        pid as usize,
+        addr_of_mut!(status) as usize,
+        0usize,
+        0usize
+    ) as isize;
+    if waited != pid {
+        return 6 | (((-waited) as u32 & 0xff) << 8);
+    }
+    // A normal exit leaves the low seven bits clear; the status the child chose
+    // is in bits 8..15. A child that died from a signal would have set them.
+    if status & 0x7f != 0 {
+        return 7 | ((status & 0x7f) << 8);
+    }
+    let child_code = (status >> 8) & 0xff;
+    if child_code != CHILD_STATUS {
+        return 8 | (child_code << 8);
+    }
+
+    // Put the tree back, so a second run of the payload in the same boot does
+    // not trip over its own leftovers.
+    if bk_syscall!(CHDIR, ROOT.as_ptr()) as isize != 0 {
+        return 9;
+    }
+    if bk_syscall!(UNLINKAT, AT_FDCWD, CHILD_DIR.as_ptr(), AT_REMOVEDIR) as isize != 0 {
+        return 10;
+    }
+    if bk_syscall!(UNLINKAT, AT_FDCWD, PARENT_DIR.as_ptr(), AT_REMOVEDIR) as isize != 0 {
+        return 11;
+    }
+    seed_line(b"fork ok\n")
 }
 
 /// Is the calling process's working directory `path` (which includes its NUL)?

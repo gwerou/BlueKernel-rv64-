@@ -23,12 +23,13 @@
 // COUNT: paths ok == 1
 // COUNT: futex ok == 1
 // COUNT: threads ok == 1
-// COUNT: thread .* user retired == 3
+// COUNT: fork ok == 1
+// COUNT: thread .* user retired == 4
 //
-// SUCCEED-ON-COUNTS rather than ASSERT-SUCC: the payload now has three user
-// threads — the program's own, the one the `clone` step spawns, and the one the
-// `exit_group` step spawns — so the first `user retired` line belongs to a
-// spawned thread, not to the program. An ASSERT-SUCC on that line would stop
+// SUCCEED-ON-COUNTS rather than ASSERT-SUCC: the payload now has four user
+// threads — the program's own, the one the `clone` step spawns, the one the
+// `exit_group` step spawns, and the child the `fork` step starts — so the first
+// `user retired` line belongs to a spawned thread, not to the program. An ASSERT-SUCC on that line would stop
 // reading while the markers after it were still unprinted. Counting the
 // retirements and every marker keeps the same "the payload finished, not just
 // started" check without depending on which thread gets there first.

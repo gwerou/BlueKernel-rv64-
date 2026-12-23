@@ -59,6 +59,12 @@ fn report(marker: &str, code: i32) {
 
 #[inline]
 pub fn do_exit(code: i32) -> ! {
+    // The status has to be on the thread *before* it retires: the last thread of
+    // a process commits that thread's `exit_code` to the zombie, and `wait4`
+    // reads the status word from there. Without this line `exit(0x40)` and
+    // `exit(0)` are the same to a parent — which is only observable now that
+    // `wait4` exists, and was invisible while nothing could reap a process.
+    crate::scheduler::current_thread_ref().set_exit_code(code as u32);
     report("exit", code);
     crate::scheduler::retire_me();
     unreachable!("retire_me() must not return to the exiting thread")

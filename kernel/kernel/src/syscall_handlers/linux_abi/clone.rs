@@ -37,10 +37,16 @@
 //! * The namespace flags (`CLONE_NEW*`) ask for a new mount/pid/net/... view.
 //!   There is one namespace, so a call that received one would see the whole
 //!   system — `EINVAL`.
-//! * A clone without `CLONE_VM` is a process clone, i.e. `fork`, whose child
-//!   does **not** return through this frame's continuation but starts at the
-//!   caller-supplied function. Answering it with a thread would run the wrong
-//!   code at the wrong address — `ENOSYS` until `fork` is wired to this number.
+//! * A clone without `CLONE_VM` is a process clone, i.e. `fork(2)`. There is no
+//!   `__NR_fork` on riscv64 — the generic table gave it up and every C library
+//!   builds `fork` out of this call — so a table that refuses it cannot start a
+//!   second process at all. The child resumes at the same continuation the
+//!   parent returns to, on a copy of the parent's stack, with `a0 = 0`; it does
+//!   not start at a caller-supplied function, which is why `stack` has to be
+//!   zero here ([`decode_fork`]). Only the process-wide resources are copied
+//!   rather than shared, so a clone that asks to *share* the descriptor table
+//!   or the working directory is refused instead of being given a private copy
+//!   it did not ask for.
 //!
 //! The flags that *are* accepted (`CLONE_VM`, `CLONE_FS`, `CLONE_FILES`,
 //! `CLONE_SIGHAND`, `CLONE_THREAD`, `CLONE_SYSVSEM`) all describe sharing this
@@ -52,6 +58,13 @@ use crate::{error, mm::user_access};
 
 /// Share the address space: the flag that makes this a thread.
 const CLONE_VM: u64 = 0x0000_0100;
+/// The low byte of `clone`'s flags is the signal sent to the parent when the
+/// child dies. `fork(2)` passes `SIGCHLD` there.
+const CSIGNAL: u64 = 0x0000_00ff;
+/// `SIGCHLD`, the only exit signal this kernel reports.
+const SIGCHLD: u64 = 17;
+/// Make the child a sibling of the caller instead of its child.
+const CLONE_PARENT: u64 = 0x0000_8000;
 /// Share the working directory.
 const CLONE_FS: u64 = 0x0000_0200;
 /// Share the descriptor table.
@@ -90,6 +103,21 @@ const NAMESPACES: u64 = 0x0200_0000  // NEWCGROUP
     | 0x4000_0000                     // NEWNET
     | 0x8000_0000; // NEWIO
 
+/// What the call asks for.
+///
+/// A `clone` is one number with two shapes, and they are not variations of each
+/// other: one makes a thread inside the caller's process, the other makes a new
+/// process. Deciding which is the whole job of [`decode`]; the two branches
+/// below share nothing but the return convention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    /// A thread sharing the caller's address space.
+    Thread(Request),
+    /// A second process with copies of the caller's memory, descriptors and
+    /// working directory: `fork(2)`.
+    Process,
+}
+
 /// What the flags ask for, once the two refusal classes are out of the way.
 ///
 /// Only the target with a user address space reads the fields back; elsewhere
@@ -119,14 +147,14 @@ struct Request {
 /// - [`error::code::EINVAL`] — a namespace flag, a missing `CLONE_VM`/
 ///   `CLONE_THREAD`, a misaligned or absent child stack, or a flag this table
 ///   does not know.
-/// - [`error::code::ENOSYS`] — `CLONE_VFORK`, or a process clone (`fork`).
+/// - [`error::code::ENOSYS`] — `CLONE_VFORK`.
 fn decode(
     flags: u64,
     stack: usize,
     parent_tid: usize,
     child_tid: usize,
     tls: usize,
-) -> Result<Request, isize> {
+) -> Result<Target, isize> {
     if flags & NAMESPACES != 0 {
         return Err(error::code::EINVAL.to_errno() as isize);
     }
@@ -136,9 +164,8 @@ fn decode(
         return Err(error::code::ENOSYS.to_errno() as isize);
     }
     if flags & CLONE_VM == 0 {
-        // `fork(2)`: the child starts at the caller's function, not at this
-        // frame's continuation, so this handler cannot answer it.
-        return Err(error::code::ENOSYS.to_errno() as isize);
+        // No shared address space: this is `fork(2)`, a second process.
+        return decode_fork(flags, stack);
     }
     if flags & CLONE_THREAD == 0 {
         // A thread outside the caller's thread group would need its own pid and
@@ -174,13 +201,72 @@ fn decode(
     if flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0 && child_tid == 0 {
         return Err(error::code::EINVAL.to_errno() as isize);
     }
-    Ok(Request {
+    Ok(Target::Thread(Request {
         stack,
         tls: (flags & CLONE_SETTLS != 0).then_some(tls),
         parent_tid: (flags & CLONE_PARENT_SETTID != 0).then_some(parent_tid),
         child_tid: (flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0).then_some(child_tid),
         clear_child_tid: flags & CLONE_CHILD_CLEARTID != 0,
-    })
+    }))
+}
+
+/// Decide whether a clone without `CLONE_VM` is a `fork` this kernel can honour.
+///
+/// The child of a `fork` is a copy: it resumes at the parent's continuation
+/// with the parent's registers and its own copy of the memory, so every flag
+/// that would make it *share* something would have to be carried out, and every
+/// flag that would move it onto a new stack would make it start somewhere the
+/// parent did not ask it to start. Neither is a detail a program can survive
+/// being wrong about, so each is refused rather than approximated.
+///
+/// # Errors
+/// - [`error::code::EINVAL`] — `CLONE_THREAD`/`CLONE_SIGHAND` (a thread must
+///   share the address space), `CLONE_FS`/`CLONE_FILES` (a fork copies them),
+///   `CLONE_PARENT` (the child would be a sibling), the stack/tls/tid flags (a
+///   fork keeps the parent's stack and returns through this frame), a non-zero
+///   `stack`, an exit signal other than `SIGCHLD`, or a flag this table does
+///   not know.
+fn decode_fork(flags: u64, stack: usize) -> Result<Target, isize> {
+    // A thread in the caller's group has to share the address space; Linux says
+    // so too (`CLONE_SIGHAND` without `CLONE_VM` is `EINVAL` there).
+    if flags & (CLONE_THREAD | CLONE_SIGHAND) != 0 {
+        return Err(error::code::EINVAL.to_errno() as isize);
+    }
+    // These ask for sharing this branch deliberately does not do: `Process::fork`
+    // hands the child a *copy* of the descriptor table and of the filesystem
+    // environment. Answering with a copy would leave a program that meant to
+    // share them writing to a descriptor its sibling cannot see.
+    if flags & (CLONE_FS | CLONE_FILES) != 0 {
+        return Err(error::code::EINVAL.to_errno() as isize);
+    }
+    // The child would be reparented to the caller's parent, which would leave
+    // the caller unable to `wait4` for it.
+    if flags & CLONE_PARENT != 0 {
+        return Err(error::code::EINVAL.to_errno() as isize);
+    }
+    // A new stack, a thread pointer or a tid word are all "start somewhere
+    // else" instructions, and a fork starts at the parent's continuation on the
+    // parent's stack.
+    if flags & ADDRESSING != 0 {
+        return Err(error::code::EINVAL.to_errno() as isize);
+    }
+    if flags & !CSIGNAL != 0 {
+        return Err(error::code::EINVAL.to_errno() as isize);
+    }
+    // Linux ignores `stack` without `CLONE_VM`; taking a non-zero one as
+    // "ignored" would silently run the child on the parent's stack while the
+    // caller believed it had given it a fresh one.
+    if stack != 0 {
+        return Err(error::code::EINVAL.to_errno() as isize);
+    }
+    // The low byte names the signal the parent gets when the child dies. This
+    // kernel reports `SIGCHLD`; a caller waiting for anything else would wait
+    // forever, so a different request is refused.
+    let signal = flags & CSIGNAL;
+    if signal != 0 && signal != SIGCHLD {
+        return Err(error::code::EINVAL.to_errno() as isize);
+    }
+    Ok(Target::Process)
 }
 
 /// Publish a tid word into the caller's address space.
@@ -196,8 +282,11 @@ fn publish(root: usize, addr: usize, tid: u32) -> Result<(), error::Error> {
 ///
 /// # Errors
 /// - Everything [`decode`] refuses.
-/// - [`error::code::EPERM`] — the caller has no process.
-/// - [`error::code::EAGAIN`] — the process refused another thread.
+/// - [`error::code::EPERM`] — the caller has no process (`fork` included: a
+///   kernel thread has no address space to copy).
+/// - [`error::code::EAGAIN`] — the process refused another thread, or the
+///   child could not be queued.
+/// - [`error::code::ENOMEM`] — `fork` could not duplicate the address space.
 pub(crate) fn do_clone(
     flags: u64,
     stack: usize,
@@ -209,7 +298,22 @@ pub(crate) fn do_clone(
     // request is `EINVAL` on every target, and only a well-formed one that this
     // target cannot honour is `ENOSYS`.
     let request = match decode(flags, stack, parent_tid, child_tid, tls) {
-        Ok(request) => request,
+        Ok(Target::Thread(request)) => request,
+        Ok(Target::Process) => {
+            // A process clone is `fork`, which this kernel already implements
+            // for the native table: the child process gets a duplicated
+            // address space (COW), a copied descriptor table and its own
+            // `FsEnv`. Reusing it keeps one implementation of "duplicate this
+            // process" instead of two that would drift apart.
+            #[cfg(all(user_mode, target_arch = "riscv64"))]
+            {
+                return crate::syscall_handlers::fork_impl() as isize;
+            }
+            #[cfg(not(all(user_mode, target_arch = "riscv64")))]
+            {
+                return error::code::ENOSYS.to_errno() as isize;
+            }
+        }
         Err(errno) => return errno,
     };
     // Nothing below needs an address space beyond the caller's own: the tid
@@ -380,13 +484,27 @@ mod tests {
     use super::*;
     use blueos_test_macro::test;
 
+    /// The thread-shaped answer, so the flag tests below can read fields.
+    fn decode_thread(
+        flags: u64,
+        stack: usize,
+        parent_tid: usize,
+        child_tid: usize,
+        tls: usize,
+    ) -> Result<Request, isize> {
+        match decode(flags, stack, parent_tid, child_tid, tls)? {
+            Target::Thread(request) => Ok(request),
+            Target::Process => panic!("expected a thread clone"),
+        }
+    }
+
     /// `pthread_create`'s flags on this ABI: share everything, join on the
     /// child's tid word.
     const THREAD: u64 = SHARING | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
 
     #[test]
     fn a_thread_request_decodes() {
-        let request = decode(THREAD, 0x1_0000, 0x2000, 0x2004, 0).expect("thread clone");
+        let request = decode_thread(THREAD, 0x1_0000, 0x2000, 0x2004, 0).expect("thread clone");
         assert_eq!(request.stack, 0x1_0000);
         assert_eq!(request.parent_tid, Some(0x2000));
         assert_eq!(request.child_tid, Some(0x2004));
@@ -396,9 +514,10 @@ mod tests {
 
     #[test]
     fn the_thread_pointer_is_carried_only_when_asked_for() {
-        let request = decode(SHARING | CLONE_SETTLS, 0x1_0000, 0, 0, 0x3000).expect("tls clone");
+        let request =
+            decode_thread(SHARING | CLONE_SETTLS, 0x1_0000, 0, 0, 0x3000).expect("tls clone");
         assert_eq!(request.tls, Some(0x3000));
-        let plain = decode(SHARING, 0x1_0000, 0, 0, 0x3000).expect("no tls");
+        let plain = decode_thread(SHARING, 0x1_0000, 0, 0, 0x3000).expect("no tls");
         assert_eq!(plain.tls, None);
     }
 
@@ -406,26 +525,51 @@ mod tests {
     fn a_tid_flag_needs_a_word_to_write() {
         // Address zero is not a user word here; a caller that named it asked
         // for something this call cannot carry out.
-        let no_parent = decode(THREAD, 0x1_0000, 0, 0x2004, 0).err();
-        let no_child = decode(THREAD, 0x1_0000, 0x2000, 0, 0).err();
+        let no_parent = decode_thread(THREAD, 0x1_0000, 0, 0x2004, 0).err();
+        let no_child = decode_thread(THREAD, 0x1_0000, 0x2000, 0, 0).err();
         assert_eq!(no_parent, Some(error::code::EINVAL.to_errno() as isize));
         assert_eq!(no_child, Some(error::code::EINVAL.to_errno() as isize));
     }
 
     #[test]
-    fn a_process_clone_is_not_a_thread() {
-        // `fork(2)`: the child starts at the caller's function, not at this
-        // frame's continuation, so answering it here would run the wrong code.
+    fn a_clone_without_clone_vm_is_a_fork() {
+        // What every C library's `fork` passes: the exit signal, nothing else.
+        assert_eq!(decode(SIGCHLD, 0, 0, 0, 0), Ok(Target::Process));
+        // A zero exit signal is "no notification", which this kernel also
+        // satisfies: it reports `SIGCHLD` and nothing else was asked for.
+        assert_eq!(decode(0, 0, 0, 0, 0), Ok(Target::Process));
+    }
+
+    #[test]
+    fn a_fork_cannot_be_asked_to_share_or_to_move_the_child() {
+        let inv = Some(error::code::EINVAL.to_errno() as isize);
+        // Sharing the descriptor table or the working directory: a fork copies
+        // them, so a caller that meant to share would lose writes.
+        assert_eq!(decode(SIGCHLD | CLONE_FILES, 0, 0, 0, 0).err(), inv);
+        assert_eq!(decode(SIGCHLD | CLONE_FS, 0, 0, 0, 0).err(), inv);
+        // A thread has to share the address space.
+        assert_eq!(decode(SIGCHLD | CLONE_THREAD, 0, 0, 0, 0).err(), inv);
+        assert_eq!(decode(SIGCHLD | CLONE_SIGHAND, 0, 0, 0, 0).err(), inv);
+        // A stack, a thread pointer or a tid word all say "start elsewhere".
+        assert_eq!(decode(SIGCHLD, 0x1_0000, 0, 0, 0).err(), inv);
+        assert_eq!(decode(SIGCHLD | CLONE_SETTLS, 0, 0, 0, 0x3000).err(), inv);
         assert_eq!(
-            decode(17, 0, 0, 0, 0),
-            Err(error::code::ENOSYS.to_errno() as isize)
+            decode(SIGCHLD | CLONE_CHILD_SETTID, 0, 0, 0x2000, 0).err(),
+            inv
         );
+        // The child would be the caller's sibling, which nobody could wait for.
+        assert_eq!(decode(SIGCHLD | CLONE_PARENT, 0, 0, 0, 0).err(), inv);
+        // This kernel reports `SIGCHLD`; a parent waiting for `SIGUSR1` would
+        // wait forever.
+        assert_eq!(decode(10, 0, 0, 0, 0).err(), inv);
+        // A flag this table does not know, in a fork as much as in a thread.
+        assert_eq!(decode(SIGCHLD | 0x1000, 0, 0, 0, 0).err(), inv);
     }
 
     #[test]
     fn vfork_is_refused_instead_of_run_unsuspended() {
         assert_eq!(
-            decode(SHARING | CLONE_VFORK, 0x1_0000, 0, 0, 0),
+            decode_thread(SHARING | CLONE_VFORK, 0x1_0000, 0, 0, 0),
             Err(error::code::ENOSYS.to_errno() as isize)
         );
     }
@@ -435,13 +579,13 @@ mod tests {
         // `CLONE_NEWPID`: there is one namespace, so a call that "received" one
         // would see the whole system.
         assert_eq!(
-            decode(SHARING | 0x2000_0000, 0x1_0000, 0, 0, 0),
+            decode_thread(SHARING | 0x2000_0000, 0x1_0000, 0, 0, 0),
             Err(error::code::EINVAL.to_errno() as isize)
         );
         // `CLONE_PIDFD` (0x1000): a flag this table does not know. Ignoring it
         // would hand back weaker semantics than the caller asked for.
         assert_eq!(
-            decode(THREAD | 0x1000, 0x1_0000, 0, 0, 0),
+            decode_thread(THREAD | 0x1000, 0x1_0000, 0, 0, 0),
             Err(error::code::EINVAL.to_errno() as isize)
         );
     }
@@ -451,22 +595,22 @@ mod tests {
         // Without `CLONE_THREAD` the child would need its own pid and signal
         // disposition; that is a different call.
         assert_eq!(
-            decode(SHARING & !CLONE_THREAD, 0x1_0000, 0, 0, 0),
+            decode_thread(SHARING & !CLONE_THREAD, 0x1_0000, 0, 0, 0),
             Err(error::code::EINVAL.to_errno() as isize)
         );
         // The trap-return path restores `sp` verbatim: no stack, or a
         // misaligned one, and every libc prologue misbehaves.
         assert_eq!(
-            decode(THREAD, 0, 0, 0, 0),
+            decode_thread(THREAD, 0, 0, 0, 0),
             Err(error::code::EINVAL.to_errno() as isize)
         );
         assert_eq!(
-            decode(THREAD, 0x1_0008, 0, 0, 0),
+            decode_thread(THREAD, 0x1_0008, 0, 0, 0),
             Err(error::code::EINVAL.to_errno() as isize)
         );
         // The tid words are 32-bit and have to be addressable as such.
         assert_eq!(
-            decode(THREAD, 0x1_0000, 0x2002, 0, 0),
+            decode_thread(THREAD, 0x1_0000, 0x2002, 0, 0),
             Err(error::code::EINVAL.to_errno() as isize)
         );
     }

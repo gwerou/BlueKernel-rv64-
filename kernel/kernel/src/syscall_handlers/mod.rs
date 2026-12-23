@@ -1730,8 +1730,14 @@ syscall_table! {
     (Getegid, sys_getegid),
     (Getgroups, sys_getgroups),
     // Thread creation. The futex above makes a contended lock sleep; this is
-    // what gives it a second thread to contend with.
+    // what gives it a second thread to contend with. Without `CLONE_VM` the
+    // same number makes a second *process* instead — there is no `__NR_fork`
+    // on riscv64, so this is the only way a C library's `fork` reaches the
+    // kernel.
     (Clone, sys_clone),
+    // And this is what reaps that process: a zombie stays in the table until
+    // its status has been read exactly once.
+    (Wait4, sys_wait4),
     // The working directory. Without it a program on this ABI cannot `cd`,
     // cannot ask where it is, and — since `openat` resolved paths from the root
     // only — cannot open a file by a relative name at all.
