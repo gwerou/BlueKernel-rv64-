@@ -40,47 +40,82 @@ use core::{
 /// other cores exist.
 static CONSOLE_WRITE_LOCK: SpinLock<()> = SpinLock::new(());
 
-/// No core is inside a record.
+/// No core owns the console.
 const NO_CORE: usize = usize::MAX;
 
-/// The core that is inside a record right now, or [`NO_CORE`].
+/// The core that owns the console right now, or [`NO_CORE`].
 ///
 /// A record prints by handing its pieces to the console device, and on this
 /// board that device is the tty — whose `write` takes the same lock a user
-/// `write(2)` does. Without this marker the record's own device write would
-/// reach for the lock it already holds.
-static RECORD_OWNER: AtomicUsize = AtomicUsize::new(NO_CORE);
+/// `write(2)` does. Without this the device write of the owner would reach for
+/// the lock it already holds, and a non-reentrant spinlock would stop the core
+/// that is supposed to print. Only the owner ever writes this, and there is one
+/// owner, so the value never disagrees with the lock.
+static CONSOLE_OWNER: AtomicUsize = AtomicUsize::new(NO_CORE);
 
-/// How long a record waits for the writer that holds the lock, or rather how
-/// many times it looks: a record that gave up on the first look splices into
-/// the line already on the wire, and two threads retiring at the same instant
-/// are enough to produce that. It must still never wait forever — the holder
-/// may be a panic that will not finish its line.
-const RECORD_WAIT_SPINS: usize = 20_000;
-
-/// Print one whole formatted record while holding the console write lock.
+/// How many times a writer looks for the lock before printing anyway.
 ///
-/// Acquired with `try_irqsave_lock` rather than a blocking acquire: a core
-/// that panics while another core is mid-record must still be able to print,
-/// because that record may never finish. Interleaved output in that narrow
-/// window is strictly better than a lockup on the panic path.
-pub fn write_record(args: core::fmt::Arguments<'_>) {
-    let guard = wait_for_console();
-    let this_core = crate::arch::current_cpu_id();
-    // Restore the previous owner rather than clear it: a record printed from
-    // inside a record — the device write logging a warning, say — must leave
-    // the outer owner in place when the inner one finishes.
-    let previous = RECORD_OWNER.swap(this_core, Ordering::AcqRel);
-    emit(args);
-    RECORD_OWNER.store(previous, Ordering::Release);
-    drop(guard);
+/// A writer that gave up on the first look spliced into the line already on the
+/// wire, and two threads retiring at the same instant are enough to produce
+/// that. It must still never wait without a bound: the owner may be a panic
+/// that will never finish its line, and a console that has stopped speaking is
+/// worse than one duplicated line.
+const CONSOLE_WAIT_SPINS: usize = 8_192;
+
+/// The console, for as long as this guard lives.
+///
+/// Nothing else writes to the console in that time, so an unbroken run of bytes
+/// reaches the wire in order — which is what makes a line a line. Taking it when
+/// this core already owns the console is a no-op, and that is what lets a record
+/// print from inside a device write, or a device write log a warning, without
+/// the two deadlocking on each other.
+#[must_use]
+pub struct OutputGuard {
+    lock: Option<SpinLockGuard<'static, ()>>,
+    /// Whether *this* guard took the lock, as opposed to finding the console
+    /// already held by a writer further up this same core's stack.
+    owned: bool,
+    previous_owner: usize,
 }
 
-/// Look for the console lock until it is free, the writer finishes, or the
-/// budget runs out. Returns `None` when the caller prints anyway — an
-/// interleaved line is strictly better than a console that never speaks.
+impl OutputGuard {
+    fn none() -> Self {
+        Self {
+            lock: None,
+            owned: false,
+            previous_owner: NO_CORE,
+        }
+    }
+
+    fn take() -> Self {
+        let lock = wait_for_console();
+        let owned = lock.is_some();
+        let previous_owner = if owned {
+            CONSOLE_OWNER.swap(crate::arch::current_cpu_id(), Ordering::AcqRel)
+        } else {
+            NO_CORE
+        };
+        Self {
+            lock,
+            owned,
+            previous_owner,
+        }
+    }
+}
+
+impl Drop for OutputGuard {
+    fn drop(&mut self) {
+        if self.owned {
+            CONSOLE_OWNER.store(self.previous_owner, Ordering::Release);
+        }
+    }
+}
+
+/// Look for the console lock until it is free, the owner finishes, or the budget
+/// runs out. `None` means this caller prints without the lock: a mangled line
+/// beats a core that cannot report why it stopped.
 fn wait_for_console() -> Option<SpinLockGuard<'static, ()>> {
-    for _ in 0..RECORD_WAIT_SPINS {
+    for _ in 0..CONSOLE_WAIT_SPINS {
         if let Some(guard) = CONSOLE_WRITE_LOCK.try_irqsave_lock() {
             return Some(guard);
         }
@@ -89,20 +124,35 @@ fn wait_for_console() -> Option<SpinLockGuard<'static, ()>> {
     None
 }
 
-/// Whether the lock, if it is held, is held by a record on this core — i.e. the
-/// caller *is* that record's device write and must not take it again.
-pub fn recording_on_this_core() -> bool {
-    RECORD_OWNER.load(Ordering::Acquire) == crate::arch::current_cpu_id()
+/// Whether this core already owns the console.
+fn console_owned_here() -> bool {
+    CONSOLE_OWNER.load(Ordering::Acquire) == crate::arch::current_cpu_id()
 }
 
-/// Hold the console for one whole user `write(2)`.
+/// Take the console for one whole user `write(2)`.
 ///
-/// Waits rather than tries: the caller is a thread that expects its bytes to
-/// arrive as one run, and the record it may be waiting for is short. The lock
-/// is taken before the tty's own termios lock so both writers acquire the two
-/// in the same order.
-pub fn lock_output() -> SpinLockGuard<'static, ()> {
-    CONSOLE_WRITE_LOCK.irqsave_lock()
+/// A `write(2)` is one record as far as the wire is concerned: the caller handed
+/// over bytes and expects them to arrive as they were written, and the pieces of
+/// two lines are not interchangeable. The caller keeps the guard for the whole
+/// write.
+pub fn hold_output() -> OutputGuard {
+    if console_owned_here() {
+        // A record is printing through this very call, or a device write is
+        // logging at us; the console is already ours, and taking it again would
+        // stop the only core that can release it.
+        return OutputGuard::none();
+    }
+    OutputGuard::take()
+}
+
+/// Print one whole formatted record while owning the console.
+///
+/// The wait is bounded rather than a blocking acquire: a core that panics while
+/// another core is mid-record must still be able to print, because that record
+/// may never finish.
+pub fn write_record(args: core::fmt::Arguments<'_>) {
+    let _guard = hold_output();
+    emit(args);
 }
 
 fn emit(args: core::fmt::Arguments<'_>) {
@@ -140,11 +190,12 @@ macro_rules! kearly_println {
 pub struct Console;
 impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        // Deliberately unlocked: the whole-record lock is taken once by
-        // `write_record` (i.e. by `kprintln!`). Locking here as well would
-        // self-deadlock on the non-reentrant spinlock, and locking here
-        // instead would only serialise individual `write_str` chunks — two
-        // harts could still interleave between two chunks of one line.
+        // Deliberately unlocked: `write_record` takes the console once for the
+        // whole record, and the device write it makes is recognised as the
+        // owner's own. Locking here as well would stop the one core that can
+        // release the lock, and locking here *instead* would serialise only
+        // individual `write_str` chunks — two harts could still interleave
+        // between two chunks of one line.
         get_console().write(0, s.as_bytes(), true).ignore_result();
         Ok(())
     }

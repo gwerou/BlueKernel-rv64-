@@ -335,20 +335,6 @@ pub fn retire_me() -> ! {
         use blueos_infra::no_let_underscore::IgnoreResult;
         crate::vfs::trace_thread_close(retiring.clone()).ignore_result();
     }
-    // Zero the join word before anything else: a `pthread_join` is a futex wait
-    // on it, and the wake it needs is a scheduler yield, which has to happen
-    // while this thread can still be preempted (the machinery below disables
-    // IRQs and preemption for the transition to RETIRED). The thread lock is
-    // dropped before the wake: waking takes the queue lock and may switch away,
-    // and this thread must not be found locked by its own switch.
-    #[cfg(all(paging, target_arch = "riscv64"))]
-    let join_word = retiring.lock().take_clear_child_tid();
-    #[cfg(all(paging, target_arch = "riscv64"))]
-    if let Some(addr) = join_word
-        && let Ok(root) = crate::mm::user_access::current_root()
-    {
-        crate::sync::atomic_wait::clear_word_and_wake(root, addr);
-    }
     // Disable local IRQ before releasing mutexes and transitioning the thread
     // to RETIRED. release_all_mutexes → reset → wake_up_all may wake a
     // higher-priority waiter, which triggers yield_me_now_or_later. Without
@@ -360,6 +346,24 @@ pub fn retire_me() -> ! {
     // Prevent the current thread from being preempted and switched to another
     // task during release_all_mutexes.
     retiring.disable_preempt();
+    // Zero the join word now that this thread can no longer be switched away:
+    // `pthread_join` is a futex wait on the word, so the last act of the thread
+    // is to clear it and wake the queue. The wake asks for a reschedule, and
+    // doing that any earlier hands the core to another thread while this one is
+    // half retired — it comes back READY rather than RUNNING, the transition
+    // below silently fails in a release build, and the retirement that sends
+    // SIGCHLD to the parent never happens. With preemption off the wake only
+    // marks the switch pending, and `next_ready_thread` below picks up whoever
+    // it woke. The thread lock is dropped before the wake: waking takes the
+    // queue lock, and this thread must not be found locked by its own switch.
+    #[cfg(all(paging, target_arch = "riscv64"))]
+    let join_word = retiring.lock().take_clear_child_tid();
+    #[cfg(all(paging, target_arch = "riscv64"))]
+    if let Some(addr) = join_word
+        && let Ok(root) = crate::mm::user_access::current_root()
+    {
+        crate::sync::atomic_wait::clear_word_and_wake(root, addr);
+    }
     // Detach this thread's WaitEntry from its blocked host wait_queue and
     // clear pending_blocker; a leaked Arc<PendRef> otherwise resurfaces as a
     // slab-misalign free after Thread recycling.

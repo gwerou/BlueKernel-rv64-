@@ -355,8 +355,7 @@ impl Device for Tty {
         // A record reaches this same function while holding the lock, so that
         // case is recognised and left alone rather than deadlocking on a
         // non-reentrant spinlock.
-        let _console =
-            (!crate::console::recording_on_this_core()).then(crate::console::lock_output);
+        let _console = crate::console::hold_output();
         let termios = *self.termios.lock();
         if termios.oflag.contains(Oflags::OPOST) {
             let mut processed_buf = Vec::new();
