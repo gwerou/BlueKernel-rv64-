@@ -24,7 +24,9 @@
 // COUNT: futex ok == 1
 // COUNT: threads ok == 1
 // COUNT: fork ok == 1
-// COUNT: thread .* user retired == 4
+// COUNT: exec ok == 1
+// COUNT: execve ok == 1
+// COUNT: thread .* user retired == 5
 //
 // SUCCEED-ON-COUNTS rather than ASSERT-SUCC: the payload now has four user
 // threads — the program's own, the one the `clone` step spawns, the one the

@@ -1738,6 +1738,10 @@ syscall_table! {
     // And this is what reaps that process: a zombie stays in the table until
     // its status has been read exactly once.
     (Wait4, sys_wait4),
+    // Replacing the image of the process `fork` made. Without this number a
+    // child can only run the parent's code, so `fork` was the last half of a
+    // `fork`+`exec` that could not be completed.
+    (Execve, sys_execve),
     // The working directory. Without it a program on this ABI cannot `cd`,
     // cannot ask where it is, and — since `openat` resolved paths from the root
     // only — cannot open a file by a relative name at all.
