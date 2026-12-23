@@ -335,6 +335,20 @@ pub fn retire_me() -> ! {
         use blueos_infra::no_let_underscore::IgnoreResult;
         crate::vfs::trace_thread_close(retiring.clone()).ignore_result();
     }
+    // Zero the join word before anything else: a `pthread_join` is a futex wait
+    // on it, and the wake it needs is a scheduler yield, which has to happen
+    // while this thread can still be preempted (the machinery below disables
+    // IRQs and preemption for the transition to RETIRED). The thread lock is
+    // dropped before the wake: waking takes the queue lock and may switch away,
+    // and this thread must not be found locked by its own switch.
+    #[cfg(all(paging, target_arch = "riscv64"))]
+    let join_word = retiring.lock().take_clear_child_tid();
+    #[cfg(all(paging, target_arch = "riscv64"))]
+    if let Some(addr) = join_word
+        && let Ok(root) = crate::mm::user_access::current_root()
+    {
+        crate::sync::atomic_wait::clear_word_and_wake(root, addr);
+    }
     // Disable local IRQ before releasing mutexes and transitioning the thread
     // to RETIRED. release_all_mutexes → reset → wake_up_all may wake a
     // higher-priority waiter, which triggers yield_me_now_or_later. Without

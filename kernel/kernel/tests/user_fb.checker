@@ -1,6 +1,6 @@
 // TOTAL-TIMEOUT: 300
 // NEWLINE-TIMEOUT: 120
-// ASSERT-SUCC: thread .* user retired
+// SUCCEED-ON-COUNTS
 // ASSERT-FAIL: Oops:
 // ASSERT-FAIL: user .* — killing process
 // COUNT: \[fb\] fb0: virtio-gpu [1-9][0-9]*x[1-9][0-9]*, [0-9]+ bytes at 0x[0-9a-f]+, scanout attached == 1
@@ -9,6 +9,13 @@
 // SEND-AFTER: init_user_app: spawned user process :: hi\r
 // SEND-AFTER: ^RAW :: k
 // COUNT: \[exit\] thread .* code 0x46420001 == 1
+// COUNT: \[exit\] thread .* code 0x7 == 1
+// COUNT: threads ok == 1
+// COUNT: thread .* user retired == 2
+//
+// The payload spawns a thread before it reaches the framebuffer arm, so the
+// first `user retired` line is that thread's: the check counts both retirements
+// and every marker instead of stopping at the first one (SUCCEED-ON-COUNTS).
 //
 // This runner attaches a virtio-gpu, so the payload takes the framebuffer arm:
 // it opens /dev/fb0, maps one page of it with MAP_SHARED, writes a pixel and
