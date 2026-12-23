@@ -84,7 +84,15 @@ pub extern "C" fn _start() -> u32 {
         // damaged image keeps its own status instead of masking the failure.
         #[cfg(all(target_arch = "riscv64", linux_abi_payload))]
         let result = if result == (INITIAL_VALUE ^ WRITTEN_VALUE) {
-            openat_smoke()
+            let folded = openat_smoke();
+            // The measurement runs last, after every other step has faulted in
+            // whatever it needs, so the pages it pays for are its own.  A
+            // failure reports itself instead of hiding behind whichever status
+            // the payload already had.
+            match perf_smoke() {
+                0 => folded,
+                code => 0x5045_0000 | code, // "PE" — the measurement itself failed
+            }
         } else {
             0x4441_0000 // "DA" — initialized data did not survive the load
         };
@@ -2400,6 +2408,175 @@ fn exit_group_smoke(folded: u32) -> ! {
     seed_line(b"exit_group ok\n");
     bk_syscall!(94usize, folded as usize);
     unreachable!("exit_group should not return");
+}
+
+/// Where the time goes, measured from user space: `perf ok fault <ns>ns ...`.
+///
+/// Every other step in this payload answers "does it work?". This one answers
+/// "what does it cost?", because the two questions drift apart: a fault handler
+/// can be correct and still install a page more expensively than it needs to
+/// be, and nothing in the boot check would say so.
+///
+/// Four numbers, each one a cost the kernel owns:
+///
+/// * `fault` — a store into a fresh page. The trap, the frame, the leaf, the
+///   flush, and the retried store, per page.
+/// * `touch` — a store into a page that is already present. This is the loop's
+///   own cost, so `fault - touch` is what the kernel charges per fault.
+/// * `syscall` — `gettid(2)`, the least work any handler in the table does:
+///   trap in, read a number, return to user mode. Every system call pays this.
+/// * `free` — `munmap(2)` of the same range: the same 512 leaves walked again,
+///   frames released.
+///
+/// The timebase is read with `rdtime` in U-mode, which this port delegates
+/// (`mcounteren.TM`), so a measurement cannot be contaminated by the trap it is
+/// trying to count. QEMU `virt` runs a 10 MHz counter, one tick per 100 ns; the
+/// CI runner is that machine. Every check below is a *ratio*, so a port with a
+/// different counter still compares the same way.
+///
+/// `0` means pass; the caller folds a failure into `0x5045_0000 | code`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn perf_smoke() -> u32 {
+    /// `mmap(2)`, `munmap(2)` and `gettid(2)` on the RISC-V / asm-generic table.
+    const MMAP: usize = 222;
+    const MUNMAP: usize = 215;
+    const GETTID: usize = 178;
+    const PROT_READ: usize = 1;
+    const PROT_WRITE: usize = 2;
+    const MAP_PRIVATE: usize = 2;
+    const MAP_ANONYMOUS: usize = 0x20;
+    /// No descriptor: `-1` in the syscall's own width.
+    const NO_FD: usize = usize::MAX;
+    const PAGE: usize = 4096;
+    /// 2 MiB of fresh anonymous memory: enough faults that per-fault cost is
+    /// what the loop measures, small enough that the step is a blink (a page
+    /// fault that took a millisecond would still finish inside a second).
+    const PAGES: usize = 512;
+    /// Enough calls that the two timer reads at the ends are noise.
+    const CALLS: usize = 4_000;
+    /// QEMU `virt`'s `timebase-frequency`: 10 MHz, so 100 ns per tick.
+    const NS_PER_TICK: u64 = 100;
+
+    #[inline(always)]
+    fn ticks() -> u64 {
+        let now: u64;
+        // SAFETY: the counter is a read-only CSR and this port delegates
+        // `time` to U-mode; `rdtime` has no side effects on memory or state.
+        unsafe { core::arch::asm!("rdtime {now}", now = out(reg) now, options(nomem, nostack)) };
+        now
+    }
+
+    let len = PAGES * PAGE;
+    let at = bk_syscall!(
+        MMAP,
+        0usize,
+        len,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        NO_FD,
+        0usize
+    ) as isize;
+    if at <= 0 {
+        return 1 | (((-at) as u32 & 0xff) << 8);
+    }
+    let base = at as usize;
+
+    // 1. First touch: every page takes a demand fault and the handler installs
+    //    its leaf.
+    let fault_start = ticks();
+    for index in 0..PAGES {
+        // SAFETY: one byte inside a 2 MiB writable mapping the kernel placed,
+        // one page apart as the loop counts.
+        unsafe { ((base + index * PAGE) as *mut u8).write_volatile(index as u8) };
+    }
+    let fault_end = ticks();
+
+    // 2. Second pass over the same pages: present, so no fault. Whatever this
+    //    costs is the loop's own overhead.
+    let touch_start = ticks();
+    for index in 0..PAGES {
+        // SAFETY: same mapping, still writable, same page as above.
+        unsafe { ((base + index * PAGE) as *mut u8).write_volatile(index as u8 ^ 0xff) };
+    }
+    let touch_end = ticks();
+
+    // 3. A system call that does almost nothing, to price the trap itself.
+    let call_start = ticks();
+    let mut sink = 0usize;
+    for _ in 0..CALLS {
+        // Summed, not xor-ed: an even count of one repeated id would cancel
+        // itself out and the sanity check below could not tell.
+        sink = sink.wrapping_add(bk_syscall!(GETTID));
+    }
+    let call_end = ticks();
+
+    // 4. Tear the range down: the same leaves walked again, frames released.
+    let free_start = ticks();
+    let freed = bk_syscall!(MUNMAP, base, len) as isize;
+    let free_end = ticks();
+
+    if freed != 0 {
+        return 2 | (((-freed) as u32 & 0xff) << 8);
+    }
+    if sink == 0 {
+        // `gettid` answered nothing at all, so the call loop priced nothing.
+        return 3;
+    }
+    let faults = (fault_end - fault_start) * NS_PER_TICK / PAGES as u64;
+    let touches = (touch_end - touch_start) * NS_PER_TICK / PAGES as u64;
+    let calls = (call_end - call_start) * NS_PER_TICK / CALLS as u64;
+    let frees = (free_end - free_start) * NS_PER_TICK / PAGES as u64;
+    if faults <= touches {
+        // A fault did not cost more than touching an already-present page:
+        // the mapping was handed back pre-populated, so this measured the loop
+        // and nothing else.
+        return 4;
+    }
+    seed_perf_marker(faults, touches, calls, frees)
+}
+
+/// Write the four measured costs to the console as one `perf ok ...` line.
+///
+/// The exit code says the measurement itself was sound; this says what the
+/// numbers were, which is the part worth having in a CI log. A runner without a
+/// serial console skips the marker rather than failing.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn seed_perf_marker(faults: u64, touches: u64, calls: u64, frees: u64) -> u32 {
+    /// `write(2)` and `close(2)`.
+    const WRITE: usize = 64;
+    const CLOSE: usize = 57;
+    /// `O_RDWR`: the console is only written to here.
+    const O_RDWR: usize = 2;
+
+    fn push(line: &mut [u8], len: &mut usize, text: &[u8]) {
+        line[*len..*len + text.len()].copy_from_slice(text);
+        *len += text.len();
+    }
+
+    let fd = openat_with(b"/dev/ttyS0\0", O_RDWR);
+    if fd == -2 {
+        return 0;
+    }
+    if fd < 0 {
+        return 1;
+    }
+    let mut line = [0u8; 128];
+    let mut len = 0;
+    push(&mut line, &mut len, b"perf ok fault ");
+    len = append_decimal(&mut line, len, faults);
+    push(&mut line, &mut len, b"ns touch ");
+    len = append_decimal(&mut line, len, touches);
+    push(&mut line, &mut len, b"ns syscall ");
+    len = append_decimal(&mut line, len, calls);
+    push(&mut line, &mut len, b"ns free ");
+    len = append_decimal(&mut line, len, frees);
+    push(&mut line, &mut len, b"ns\n");
+    let written = bk_syscall!(WRITE, fd as usize, line.as_ptr() as usize, len) as isize;
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    if written != len as isize {
+        return 2;
+    }
+    0
 }
 
 #[panic_handler]
