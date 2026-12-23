@@ -64,17 +64,27 @@ pub(crate) enum Stage {
     Alloc = 1,
     /// Zeroing the frame through the direct map.
     Zero = 2,
+    /// The same clear, run again immediately on the same frame.
+    ///
+    /// Never part of a fault: it exists to say whether [`Stage::Zero`] is bound
+    /// by the stores or by the memory behind them. A frame from the buddy
+    /// allocator is cold — nothing has read or written it recently — while the
+    /// second clear runs over lines this hart has just written. If the second
+    /// one is much cheaper, the cost is the cold memory and no store loop can
+    /// fix it; if the two are close, it is the instructions and a wider store
+    /// will.
+    ZeroAgain = 3,
     /// Registering the frame with the COW refcount table.
-    Cow = 3,
+    Cow = 4,
     /// Building the leaf and walking the page table to it.
-    Map = 4,
+    Map = 5,
     /// `sfence.vma` for the one page.
-    Flush = 5,
+    Flush = 6,
 }
 
 impl Stage {
     /// Number of stages, for the accumulator array.
-    const ALL: usize = 6;
+    const ALL: usize = 7;
 }
 
 /// Demand faults seen so far, including the ones passed over. The window is
@@ -105,6 +115,7 @@ fn me() -> usize {
 
 /// Accumulated ticks per stage, indexed by [`Stage`].
 static TICKS: [AtomicU64; Stage::ALL] = [
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -143,6 +154,16 @@ pub(crate) fn begin_fault() -> bool {
         .is_ok()
 }
 
+/// Whether this hart holds the sample right now.
+///
+/// For work that is only worth doing because it is being measured — the second
+/// clear of a frame, which exists to separate two costs — the caller asks first
+/// rather than relying on a [`Probe`] that may not be taken.
+#[inline]
+pub(crate) fn sampling_here() -> bool {
+    OWNER.load(Ordering::Relaxed) == me()
+}
+
 /// Ends a sample that repaired its page: counts it, and prints the breakdown on
 /// the last one.
 pub(crate) fn end_fault() {
@@ -153,12 +174,13 @@ pub(crate) fn end_fault() {
     let mean =
         |stage: Stage| TICKS[stage as usize].load(Ordering::Relaxed) * NS_PER_TICK / SAMPLES as u64;
     crate::kprintln!(
-        "fault-probe: {} demand faults after {}, ns each: find-vma {} alloc {} zero {} cow {} map {} flush {}",
+        "fault-probe: {} demand faults after {}, ns each: find-vma {} alloc {} zero {} zero-again {} cow {} map {} flush {}",
         SAMPLES,
         WARMUP,
         mean(Stage::FindVma),
         mean(Stage::Alloc),
         mean(Stage::Zero),
+        mean(Stage::ZeroAgain),
         mean(Stage::Cow),
         mean(Stage::Map),
         mean(Stage::Flush),

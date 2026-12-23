@@ -10,9 +10,9 @@
 // SEND-AFTER: ^RAW :: k
 // COUNT: \[exit_group\] thread .* code 0x46420001 == 1
 // COUNT: exit_group ok == 1
-// COUNT: perf ok fault [0-9]+ns touch [0-9]+ns syscall [0-9]+ns free [0-9]+ns == 1
+// COUNT: perf ok fault [0-9]+ns touch [0-9]+ns syscall [0-9]+ns free [0-9]+ns calib [0-9]+ns/1k == 1
 // COUNT: perf min-of 3 == 1
-// COUNT: fault-probe: 8 demand faults after 100, ns each: find-vma [0-9]+ alloc [0-9]+ zero [0-9]+ cow [0-9]+ map [0-9]+ flush [0-9]+ == 1
+// COUNT: fault-probe: 8 demand faults after 100, ns each: find-vma [0-9]+ alloc [0-9]+ zero [0-9]+ zero-again [0-9]+ cow [0-9]+ map [0-9]+ flush [0-9]+ == 1
 // ASSERT-FAIL: eg thread survived
 // ASSERT-FAIL: \[exit\] thread .* code 0xdead
 // COUNT: \[exit\] thread .* code 0x7 == 1
@@ -47,3 +47,10 @@
 // payload itself refuses. Each number is the minimum of three passes and the
 // line says so (`perf min-of 3`): a loaded host stalls a pass now and then, and
 // a mean would carry those stalls into the number instead of the code.
+//
+// `calib` is the harness's own speed: 4000 iterations of arithmetic on a pair
+// of registers, no page touched and no trap taken, reported in nanoseconds per
+// thousand iterations. The runner is shared between jobs and its speed moves
+// by tens of percent from run to run, so two runs may only be compared after
+// dividing by their own `calib`. The rest of the line is per page or per call,
+// which is what makes that division meaningful.
