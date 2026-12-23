@@ -1748,6 +1748,19 @@ fn threads_smoke() -> u32 {
     /// failure: generous, so a loaded runner is slow rather than wrong.
     const BUDGET_NS: i64 = 1_000_000_000;
 
+    /// `chdir`/`getcwd`/`mkdirat`/`unlinkat` for the `CLONE_FS` step below.
+    const CHDIR: usize = 49;
+    const GETCWD: usize = 17;
+    const MKDIRAT: usize = 34;
+    const UNLINKAT: usize = 35;
+    const AT_FDCWD: isize = -100;
+    const AT_REMOVEDIR: usize = 0x200;
+    /// Where the child moves the process to. Created here so the step does not
+    /// depend on which filesystems this board mounts.
+    const THREAD_DIR: &[u8; 15] = b"/bl-thread-cwd\0";
+    /// What the child's own `chdir` returned, so a failure names its cause.
+    static mut CHILD_CHDIR: isize = 0;
+
     /// The child's stack, 16-byte aligned as the ABI requires.
     #[repr(align(16))]
     struct Stack([u8; 16 * 1024]);
@@ -1765,6 +1778,12 @@ fn threads_smoke() -> u32 {
     /// The word the kernel clears when the child dies.
     static mut JOIN: u32 = 0;
 
+    // The directory the child will move into, made before the clone: the child
+    // can run the moment `clone` returns, so nothing it needs may be created
+    // after that.
+    if bk_syscall!(MKDIRAT, AT_FDCWD, THREAD_DIR.as_ptr(), 0o755) as isize != 0 {
+        return 10;
+    }
     let parent_tid = bk_syscall!(GETTID) as isize;
     if parent_tid <= 0 {
         return 1;
@@ -1817,6 +1836,11 @@ fn threads_smoke() -> u32 {
             CHILD_STACK_PTR = &probe as *const u8 as usize;
             CHILD_SAW_TID = tid as u32;
         }
+        // Move the *process*, not just this thread: `CLONE_FS` means the child
+        // and the parent share one working directory. The parent reads it back
+        // after this thread is queued on the futex, which is why the move has
+        // to happen before the wait.
+        unsafe { CHILD_CHDIR = bk_syscall!(CHDIR, THREAD_DIR.as_ptr()) as isize };
         // Sleep until the parent wakes this word. No timeout: the parent has a
         // deadline of its own, so a lost wakeup surfaces as the parent's
         // failure instead of this thread waking up and carrying on regardless.
@@ -1870,6 +1894,25 @@ fn threads_smoke() -> u32 {
     // word afterwards sees the value the wake was for.
     unsafe { WORD = 1 };
 
+    // 2b. `CLONE_FS`: the child's `chdir` moved the working directory this
+    //     thread resolves relative paths against. A per-thread directory would
+    //     leave the parent where it was.
+    unsafe {
+        if CHILD_CHDIR != 0 {
+            return 11 | ((CHILD_CHDIR as u32 & 0xff) << 8);
+        }
+    }
+    if !cwd_is(THREAD_DIR) {
+        return 12;
+    }
+    // Put the process back at the root for the steps that follow.
+    if bk_syscall!(CHDIR, b"/\0".as_ptr()) as isize != 0 {
+        return 13;
+    }
+    if !cwd_is(b"/\0") {
+        return 14;
+    }
+
     // 3. The join: the kernel clears the word and wakes it as the child dies.
     //    `EAGAIN` means the child got there first and the word is already zero —
     //    indistinguishable from success from this side, and the value check
@@ -1892,7 +1935,32 @@ fn threads_smoke() -> u32 {
             return 9;
         }
     }
+    if bk_syscall!(UNLINKAT, AT_FDCWD, THREAD_DIR.as_ptr(), AT_REMOVEDIR) as isize != 0 {
+        return 15;
+    }
     seed_line(b"threads ok\n")
+}
+
+/// Is the calling process's working directory `path` (which includes its NUL)?
+///
+/// The compare is a loop on purpose: a slice `==` would link `memcmp`, which
+/// this freestanding payload does not provide.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn cwd_is(path: &[u8]) -> bool {
+    const GETCWD: usize = 17;
+    let mut buf = [0u8; 64];
+    let n = bk_syscall!(GETCWD, buf.as_mut_ptr() as usize, buf.len()) as isize;
+    if n != path.len() as isize {
+        return false;
+    }
+    let mut i = 0;
+    while i < path.len() {
+        if buf[i] != path[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// `0` means pass; the caller folds a failure into `0x5041_0000 | code`.

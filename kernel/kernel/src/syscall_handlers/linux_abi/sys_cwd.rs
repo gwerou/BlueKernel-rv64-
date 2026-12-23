@@ -32,10 +32,10 @@
 //!   is `ENOTDIR`, because a working directory that is a file breaks every
 //!   relative lookup that follows.
 //!
-//! The working directory is still one per kernel rather than one per process
-//! (`vfs::path`'s `FIXME: move WORKING_DIR to FsEnv`). That is what the VFS
-//! offers today; giving each process its own is the next step and does not
-//! change this translation.
+//! The directory itself now belongs to the process: `Process` owns an
+//! [`FsEnv`](crate::vfs::fsenv::FsEnv), threads share it (`CLONE_FS`), and
+//! `fork` gives the child a copy, so a `cd` here moves one process rather than
+//! the whole kernel.
 
 use crate::{error, mm::user_access, vfs::syscalls as vfs_syscalls};
 
