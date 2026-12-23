@@ -80,20 +80,53 @@ static_arc! {
     SYNC_ENTRIES(SpinLock<Head>, SpinLock::new(Head::new())),
 }
 
+/// Wait on the word at `addr` unless it no longer holds `val`.
+///
+/// The word itself is read through `current`, not through a reference: a
+/// caller can name a word the kernel cannot dereference directly, such as a
+/// thread's `futex(2)` word inside a user address space. `current` must return
+/// the word's value as of the moment it is called, and it is called twice —
+/// once to answer the fast path, once with [`SYNC_ENTRIES`] held, which is what
+/// closes the race between "the value is still `val`" and "this thread is
+/// queued": a waker takes the same lock, so it either sees this thread or this
+/// thread sees the new value.
+///
+/// `current` runs with IRQs disabled on the second call, so it must not sleep
+/// or block; a page-table walk and a load is what it is meant to be.
+///
+/// # Errors
+/// - [`code::EAGAIN`] — the word is not `val` any more (or never was).
+/// - [`code::ETIMEDOUT`] — `timeout` ticks elapsed without a wake.
+pub fn atomic_wait_at(
+    addr: usize,
+    current: impl FnMut() -> usize,
+    val: usize,
+    timeout: Tick,
+) -> Result<(), Error> {
+    atomic_wait_inner(addr, current, val, timeout)
+}
+
 pub fn atomic_wait(atom: &AtomicUsize, val: usize, timeout: Tick) -> Result<(), Error> {
-    let current_val = atom.load(Ordering::Acquire);
-    if current_val != val {
+    let addr = atom as *const _ as usize;
+    atomic_wait_inner(addr, || atom.load(Ordering::Acquire), val, timeout)
+}
+
+fn atomic_wait_inner(
+    addr: usize,
+    mut current: impl FnMut() -> usize,
+    val: usize,
+    timeout: Tick,
+) -> Result<(), Error> {
+    if current() != val {
         return Err(code::EAGAIN);
     }
     // We should not wait in IRQ.
     let mut w = EntryListHead::lock();
     // Make the second check.
-    let current_val = atom.load(Ordering::Acquire);
-    if current_val != val {
+    if current() != val {
         return Err(code::EAGAIN);
     }
     let mut entry = None;
-    let addr = atom as *const _ as usize;
     for e in ArcListIterator::new(w.get_list_mut(), None) {
         if e.addr() == addr {
             entry = Some(e);
@@ -139,10 +172,19 @@ pub fn atomic_wait(atom: &AtomicUsize, val: usize, timeout: Tick) -> Result<(), 
 }
 
 pub fn atomic_wake(atom: &AtomicUsize, how_many: usize) -> Result<usize, Error> {
+    atomic_wake_at(atom as *const _ as usize, how_many)
+}
+
+/// Wake up to `how_many` threads waiting on the word at `addr`.
+///
+/// The counterpart of [`atomic_wait_at`]: it takes the address instead of a
+/// reference, so a caller whose word lives in user memory can wake the threads
+/// that queued on it. Returns how many were woken, which is what `futex(2)`
+/// reports.
+pub fn atomic_wake_at(addr: usize, how_many: usize) -> Result<usize, Error> {
     if how_many == 0 {
         return Ok(0);
     }
-    let addr = atom as *const _ as usize;
     #[cfg(debugging_scheduler)]
     crate::trace!(
         "[TH:0x{:x}] Waking up @ 0x{:x}",

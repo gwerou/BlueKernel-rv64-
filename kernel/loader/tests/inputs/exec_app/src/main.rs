@@ -218,6 +218,10 @@ fn openat_smoke() -> u32 {
     if managed != 0 {
         return 0x5041_0000 | managed;
     }
+    let waited = futex_smoke();
+    if waited != 0 {
+        return 0x4655_0000 | waited;
+    }
     let booted = uefi_smoke();
     if booted != 0 {
         return 0x5545_0000 | booted;
@@ -1568,6 +1572,91 @@ fn seed_numbers(prefix: &[u8], values: &[usize]) -> u32 {
 /// The paths live under `/`, which the initramfs unpacks into the tmpfs root, so
 /// every runner that boots an image can run this.
 ///
+/// `futex(2)` — the wait/wake pair every userspace lock sleeps in.
+///
+/// This ABI has no `clone(2)` yet, so the test cannot put a second thread on the
+/// word to do the waking. What it can prove without one is every answer the call
+/// gives: a value that does not match must not block, a wake with nobody queued
+/// reports zero, a real wait ends in `ETIMEDOUT` at the timeout it asked for, and
+/// the operations this kernel does not implement are refused rather than
+/// approximated.
+///
+/// `0` means pass; the caller folds a failure into `0x4655_0000 | code`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn futex_smoke() -> u32 {
+    /// `futex(2)` and the clock the elapsed time is measured on.
+    const FUTEX: usize = 98;
+    const CLOCK_GETTIME: usize = 113;
+    const CLOCK_MONOTONIC: usize = 1;
+    /// Operations and flags, as the Linux header spells them.
+    const FUTEX_WAIT: usize = 0;
+    const FUTEX_WAKE: usize = 1;
+    const FUTEX_WAIT_BITSET: usize = 9;
+    const FUTEX_PRIVATE_FLAG: usize = 128;
+    /// The answers, as the negative values a raw syscall returns.
+    const EAGAIN: isize = -11;
+    const ETIMEDOUT: isize = -110;
+    const EINVAL: isize = -22;
+    const ENOSYS: isize = -38;
+    /// The wait: long enough to be unmistakably a sleep, short enough that the
+    /// boot check barely notices it.
+    const WAIT_NS: i64 = 30_000_000;
+
+    // The word a lock would use. Its address is what the kernel queues on, so it
+    // has to be a real, writable, four-byte-aligned object in this process.
+    static mut WORD: u32 = 5;
+    let word = addr_of_mut!(WORD) as usize;
+
+    // 1. A word that no longer holds the expected value must not block. This is
+    //    the check that makes a lost wakeup impossible, so it has to be the
+    //    cheap path and not a wait that times out.
+    let stale = bk_syscall!(FUTEX, word, FUTEX_WAIT, 4usize, 0usize) as isize;
+    if stale != EAGAIN {
+        return 1 | (((-stale) as u32 & 0xff) << 8);
+    }
+    // 2. Waking a word nobody waits on reports zero woken, not an error.
+    let nobody = bk_syscall!(FUTEX, word, FUTEX_WAKE, 1usize) as isize;
+    if nobody != 0 {
+        return 2 | (((-nobody) as u32 & 0xff) << 8);
+    }
+    // 3. A real wait: queue, sleep and timer, measured on both sides so a call
+    //    that returned early cannot pass on its return value alone.
+    let mut request = [0u8; 16];
+    timespec_bytes(&mut request, 0, WAIT_NS);
+    let mut before = [0u8; 16];
+    let _ = bk_syscall!(CLOCK_GETTIME, CLOCK_MONOTONIC, before.as_mut_ptr() as usize);
+    let timed_out =
+        bk_syscall!(FUTEX, word, FUTEX_WAIT, 5usize, request.as_ptr() as usize) as isize;
+    let mut after = [0u8; 16];
+    let _ = bk_syscall!(CLOCK_GETTIME, CLOCK_MONOTONIC, after.as_mut_ptr() as usize);
+    if timed_out != ETIMEDOUT {
+        return 3 | (((-timed_out) as u32 & 0xff) << 8);
+    }
+    let elapsed = timespec_ns(&after).saturating_sub(timespec_ns(&before));
+    if elapsed < WAIT_NS / 2 {
+        return 4 | (((elapsed / 1_000_000) as u32 & 0xff) << 8);
+    }
+    // 4. The word has to be four-byte aligned: an unaligned one would need a
+    //    read-modify-write that no instruction here provides.
+    let skewed = bk_syscall!(FUTEX, word + 2, FUTEX_WAIT, 5usize, 0usize) as isize;
+    if skewed != EINVAL {
+        return 5;
+    }
+    // 5. An operation this kernel does not implement is refused instead of being
+    //    answered with the nearest one it does have.
+    let bitset = bk_syscall!(
+        FUTEX,
+        word,
+        FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG,
+        0usize,
+        request.as_ptr() as usize
+    ) as isize;
+    if bitset != ENOSYS {
+        return 6 | (((-bitset) as u32 & 0xff) << 8);
+    }
+    seed_line(b"futex ok\n")
+}
+
 /// `0` means pass; the caller folds a failure into `0x5041_0000 | code`.
 #[cfg(all(target_arch = "riscv64", linux_abi_payload))]
 fn path_smoke() -> u32 {
@@ -1669,17 +1758,25 @@ fn path_smoke() -> u32 {
     if bogus != -22 {
         return 9 | (((-bogus) as u32 & 0xff) << 8);
     }
-    seed_path_marker()
+    // 10. A path with no terminator inside `PATH_MAX` is `ENAMETOOLONG`, and the
+    //     number has to be Linux's 36: this kernel's own numbering calls it 91,
+    //     which Linux defines as `ESTALE`.
+    let mut long = [b'/'; 300];
+    long[299] = 0;
+    let too_long = bk_syscall!(OPENAT, AT_FDCWD, long.as_ptr(), O_RDONLY, 0usize) as isize;
+    if too_long != -36 {
+        return 14 | (((-too_long) as u32 & 0xff) << 8);
+    }
+    seed_line(b"paths ok\n")
 }
 
-/// Print `paths ok` on the serial console.
+/// Print one completed line on the serial console.
 ///
-/// The exit code already proves the lifecycle worked; this line makes the check
-/// visible in the log next to the others, and tells a reader which step of the
-/// boot produced it. A runner without a serial console skips the marker rather
-/// than failing.
+/// The exit code already proves the step worked; this line makes it visible in
+/// the log next to the others. A runner without a serial console skips the
+/// marker rather than failing.
 #[cfg(all(target_arch = "riscv64", linux_abi_payload))]
-fn seed_path_marker() -> u32 {
+fn seed_line(line: &[u8]) -> u32 {
     /// `write(2)` and `close(2)`.
     const WRITE: usize = 64;
     const CLOSE: usize = 57;
@@ -1693,7 +1790,6 @@ fn seed_path_marker() -> u32 {
     if fd < 0 {
         return 1;
     }
-    let line = b"paths ok\n";
     let written = bk_syscall!(WRITE, fd as usize, line.as_ptr() as usize, line.len()) as isize;
     let _ = bk_syscall!(CLOSE, fd as usize);
     if written != line.len() as isize {

@@ -310,11 +310,18 @@ macro_rules! syscall_table {
     ($(($nr:tt, $mod:ident),)*) => {
         pub(crate) fn dispatch_syscall(ctx: &Context) -> usize {
             use linux_syscalls::LinuxSysno;
-            match ctx.nr {
+            let ret = match ctx.nr {
                 $(val if val == LinuxSysno::$nr as usize =>
-                    return $crate::syscalls::$mod::handle_context(ctx) as usize,)*
-                _ => return usize::MAX,
-            }
+                    $crate::syscalls::$mod::handle_context(ctx) as usize,)*
+                // Linux answers a number it does not implement with `ENOSYS`,
+                // which is also the nearest true answer: the number exists in
+                // Linux and this kernel has not built it.
+                _ => -(libc::ENOSYS as isize) as usize,
+            };
+            // Every call returns through here, which is where the kernel's
+            // errno numbering becomes Linux's; doing it per handler would leave
+            // the next handler to get it wrong.
+            $crate::syscall_handlers::linux_abi::errno::from_native(ret)
         }
     };
 }
@@ -1689,6 +1696,10 @@ syscall_table! {
     (Gettid, sys_gettid),
     (SetTidAddress, sys_set_tid_address),
     (SetRobustList, sys_set_robust_list),
+    // The pair `pthread_mutex_lock` needs on its slow path: a lock that has to
+    // wait and an unlock that has to wake. Without it every contended
+    // acquisition falls back to spinning for a whole time slice.
+    (Futex, sys_futex),
     (Uname, sys_uname),
     (Writev, sys_writev),
     (Newfstatat, sys_newfstatat),
