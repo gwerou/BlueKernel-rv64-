@@ -656,9 +656,10 @@ pub fn summary() -> alloc::string::String {
 ///
 /// An S-mode kernel/payload needs the companion `scounteren` gate as well,
 /// because U-mode reads traverse both `mcounteren` and `scounteren` when the
-/// S extension is implemented. M-mode boot keeps its original sequence here;
-/// `arch::riscv::smode::open_counters_to_supervisor` prepares both CSRs for
-/// the future S-mode path.
+/// S extension is implemented. This function opens only the M-mode gate;
+/// `arch::riscv::user::bootstrap` opens the second one through
+/// `arch::riscv::smode::open_counters_to_supervisor` whenever `misa.S` says
+/// the hart has it, so a U-mode `rdtime` on QEMU `virt` does not trap.
 ///
 /// # Safety
 ///

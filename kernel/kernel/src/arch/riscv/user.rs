@@ -23,7 +23,7 @@
 //! `boot::boot_dtb_addr`, ...) resolves exactly as before.
 
 use super::{
-    bootstrap_csr_setup, isa, mmu, pmp, Context, MSTATUS_FS_INITIAL, MSTATUS_MPIE,
+    bootstrap_csr_setup, isa, mmu, pmp, smode, Context, MSTATUS_FS_INITIAL, MSTATUS_MPIE,
     MSTATUS_MPP_MASK, MSTATUS_MPP_U,
 };
 use crate::mm::PhysicalAddress;
@@ -227,6 +227,18 @@ pub(crate) extern "C" fn bootstrap(hart_id: usize, dtb: usize) {
     //
     // SAFETY: early boot on this hart; no thread can be in U-mode yet.
     unsafe { isa::delegate_counters_to_user() };
+
+    // With S-mode implemented the delegation above is only half of it: a U-mode
+    // counter read passes `mcounteren` *and* then `scounteren`, which hardware
+    // resets to zero. QEMU `virt` reports `misa.S`, so without this every
+    // `rdtime` in a user program is an illegal instruction — the trap the first
+    // half was supposed to save. There is no S-mode kernel here to open the
+    // second gate later, so it has to happen in this same window.
+    if isa::Isa::read().has(isa::Extension::S) {
+        // SAFETY: `misa.S` says `scounteren` exists on this hart, and this is
+        // still before any thread can run in U-mode.
+        unsafe { smode::open_counters_to_supervisor() };
+    }
 
     bootstrap_csr_setup();
 }
