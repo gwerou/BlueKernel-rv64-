@@ -33,12 +33,6 @@ use crate::{
 };
 use core::{mem::size_of, time::Duration};
 
-/// `newfstatat` resolves a relative path against this descriptor.
-const AT_FDCWD: i32 = -100;
-
-/// Longest accepted path, terminator included; same cap as `openat`.
-const PATH_MAX: usize = 256;
-
 /// The asm-generic LP64 `struct stat`.
 ///
 /// Field order and widths are the ABI, not a preference: `mode` sits at offset
@@ -127,35 +121,36 @@ fn write_out(root: usize, buf: usize, stat: &LinuxStat) -> isize {
 /// `newfstatat(2)`. `path == 0` means "the descriptor itself", which is how the
 /// call expresses `fstat` when the caller has no path.
 ///
+/// The path is read through [`super::sys_path::read_user_path`], the same entry
+/// point `openat` uses, so a relative path resolves against `dirfd` here exactly
+/// as it does there — `stat("f")` after a `chdir` sees the file the caller
+/// means instead of being refused.
+///
 /// # Errors
-/// - [`error::code::EINVAL`] — the path is empty, relative, or `dirfd` is not
-///   `AT_FDCWD`; `flags` other than 0 are refused because `AT_SYMLINK_NOFOLLOW`
-///   and `AT_NO_AUTOMOUNT` have no meaning here yet.
+/// - [`error::code::EINVAL`] — the path is null, or `flags` is not 0:
+///   `AT_SYMLINK_NOFOLLOW` and `AT_NO_AUTOMOUNT` have no meaning here yet.
 /// - [`error::code::EFAULT`] — the path or the result leaves user memory.
+/// - [`error::code::EBADF`] / [`error::code::ENOTDIR`] — `dirfd` is neither
+///   `AT_FDCWD` nor an open directory.
 /// - [`error::code::ENOENT`] — the path does not resolve.
 pub fn do_newfstatat(dirfd: i32, path: usize, buf: usize, flags: usize) -> isize {
     if buf == 0 {
         return error::code::EFAULT.to_errno() as isize;
     }
+    if path == 0 {
+        return do_fstat(dirfd, buf);
+    }
+    if flags != 0 {
+        return error::code::EINVAL.to_errno() as isize;
+    }
     let root = match user_access::current_root() {
         Ok(root) => root,
         Err(e) => return e.to_errno() as isize,
     };
-    if path == 0 {
-        return do_fstat(dirfd, buf);
-    }
-    if dirfd != AT_FDCWD || flags != 0 {
-        return error::code::EINVAL.to_errno() as isize;
-    }
-    let mut buffer = [0u8; PATH_MAX];
-    let len = match user_access::copy_string_from_user(root, &mut buffer, path) {
-        Ok(len) => len,
-        Err(e) => return e.to_errno() as isize,
+    let (buffer, len) = match super::sys_path::read_user_path(dirfd, path) {
+        Ok(path) => path,
+        Err(errno) => return errno,
     };
-    if len == 0 || buffer[0] != b'/' {
-        return error::code::EINVAL.to_errno() as isize;
-    }
-    buffer[len] = 0;
     let name = match core::str::from_utf8(&buffer[..len]) {
         Ok(name) => name,
         Err(_) => return error::code::EINVAL.to_errno() as isize,

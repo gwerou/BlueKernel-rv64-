@@ -1029,6 +1029,12 @@ pub fn fstatfs(fd: i32, buf: *mut Statfs) -> c_int {
     0
 }
 
+/// Change the working directory to `path`.
+///
+/// Resolution is the same one `open` uses, so a relative `path` is taken
+/// against the current working directory and `..` walks up. A path that does
+/// not resolve is `ENOENT`, and a path that resolves to something that is not a
+/// directory is `ENOTDIR` — the two answers a shell's `cd` has to tell apart.
 pub fn chdir(path: *const c_char) -> c_int {
     if path.is_null() {
         return -libc::EINVAL;
@@ -1041,11 +1047,48 @@ pub fn chdir(path: *const c_char) -> c_int {
 
     let dir_entry = match path::lookup_path(path_str) {
         Some(entry) => entry,
-        None => return -libc::EINVAL,
+        None => return -libc::ENOENT,
     };
+    // `set_working_dir` takes any node, so without this check `cd somefile`
+    // would succeed and every later relative lookup would fail with ENOTDIR.
+    if dir_entry.type_() != InodeFileType::Directory {
+        return -libc::ENOTDIR;
+    }
 
     match path::set_working_dir(dir_entry.clone()) {
         Ok(_) => 0,
+        Err(e) => e.to_errno(),
+    }
+}
+
+/// The directory a descriptor names, for the calls that resolve a path against
+/// one (`openat` and friends) and for `fchdir`.
+///
+/// # Errors
+/// - [`code::EBADF`] — no descriptor `fd`, or it is not backed by a file.
+/// - [`code::ENOTDIR`] — the descriptor names something that is not a directory.
+pub fn dir_of_fd(fd: i32) -> Result<Arc<Dcache>, crate::error::Error> {
+    current_fd!(fd_manager, err: Err(code::EBADF));
+    let Some(ops) = fd_manager.get_file_ops(fd) else {
+        return Err(code::EBADF);
+    };
+    let Some(file) = ops.downcast_ref::<File>() else {
+        return Err(code::EBADF);
+    };
+    let dir = file.dcache();
+    if dir.type_() != InodeFileType::Directory {
+        return Err(code::ENOTDIR);
+    }
+    Ok(dir)
+}
+
+/// `fchdir(2)`: make the directory open on `fd` the working directory.
+pub fn fchdir(fd: i32) -> c_int {
+    match dir_of_fd(fd) {
+        Ok(dir) => match path::set_working_dir(dir) {
+            Ok(_) => 0,
+            Err(e) => e.to_errno(),
+        },
         Err(e) => e.to_errno(),
     }
 }
@@ -1485,8 +1528,22 @@ mod tests {
             assert_eq!(path, CStr::from_ptr(TEST_DIR));
         }
 
+        // A path that does not resolve is `ENOENT`, not `EINVAL`: a caller
+        // telling "no such directory" apart from "bad argument" is exactly what
+        // a shell's `cd` does with the answer.
         let result = chdir(TEST_SUB_DIR);
-        assert_eq!(result, code::EINVAL.to_errno());
+        assert_eq!(result, code::ENOENT.to_errno());
+
+        // A path that resolves to something other than a directory is
+        // `ENOTDIR`. `set_working_dir` takes any node, so without the type
+        // check `cd file` would succeed and every later relative lookup would
+        // fail with the same `ENOTDIR` against the wrong call.
+        let fd = open(TEST_PATH, libc::O_CREAT | libc::O_WRONLY, 0o644);
+        assert!(fd > 0);
+        let result = chdir(TEST_PATH);
+        assert_eq!(result, code::ENOTDIR.to_errno());
+        assert_eq!(close(fd), code::EOK.to_errno());
+        assert_eq!(unlink(TEST_PATH), code::EOK.to_errno());
 
         let result = rmdir(TEST_DIR);
         assert_eq!(result, code::EOK.to_errno());

@@ -1732,6 +1732,12 @@ syscall_table! {
     // Thread creation. The futex above makes a contended lock sleep; this is
     // what gives it a second thread to contend with.
     (Clone, sys_clone),
+    // The working directory. Without it a program on this ABI cannot `cd`,
+    // cannot ask where it is, and — since `openat` resolved paths from the root
+    // only — cannot open a file by a relative name at all.
+    (Chdir, sys_chdir),
+    (Fchdir, sys_fchdir),
+    (Getcwd, sys_getcwd),
 }
 
 #[cfg(not(enable_syscall))]

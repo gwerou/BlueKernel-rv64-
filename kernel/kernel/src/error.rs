@@ -41,6 +41,7 @@ pub mod code {
     pub const EISDIR: super::Error = super::Error(-libc::EISDIR);
     pub const ENOTEMPTY: super::Error = super::Error(-libc::ENOTEMPTY);
     pub const ENAMETOOLONG: super::Error = super::Error(-libc::ENAMETOOLONG);
+    pub const ERANGE: super::Error = super::Error(-libc::ERANGE);
     pub const EACCES: super::Error = super::Error(-libc::EACCES);
     pub const ESPIPE: super::Error = super::Error(-libc::ESPIPE);
     pub const EPIPE: super::Error = super::Error(-libc::EPIPE);
@@ -76,6 +77,7 @@ const ENOTDIR_STR: &CStr = c"Not a directory ";
 const EISDIR_STR: &CStr = c"Is a directory ";
 const ENOTEMPTY_STR: &CStr = c"Directory not empty ";
 const ENAMETOOLONG_STR: &CStr = c"File name too long";
+const ERANGE_STR: &CStr = c"Numerical result out of range";
 const ESPIPE_STR: &CStr = c"Invalid seek";
 const EOVERFLOW_STR: &CStr = c"Value too large to be stored in data type";
 const ELOOP_STR: &CStr = c"Too many symbolic links encountered";
@@ -122,6 +124,7 @@ impl Error {
             code::ENOTEMPTY => ENOTEMPTY_STR,
             code::ENODEV => ENODEV_STR,
             code::ENAMETOOLONG => ENAMETOOLONG_STR,
+            code::ERANGE => ERANGE_STR,
             code::ESPIPE => ESPIPE_STR,
             code::EOVERFLOW => EOVERFLOW_STR,
             code::ELOOP => ELOOP_STR,
