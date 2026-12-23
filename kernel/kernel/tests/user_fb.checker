@@ -10,6 +10,7 @@
 // SEND-AFTER: ^RAW :: k
 // COUNT: \[exit_group\] thread .* code 0x46420001 == 1
 // COUNT: exit_group ok == 1
+// COUNT: perf ok fault [0-9]+ns touch [0-9]+ns syscall [0-9]+ns free [0-9]+ns == 1
 // ASSERT-FAIL: eg thread survived
 // ASSERT-FAIL: \[exit\] thread .* code 0xdead
 // COUNT: \[exit\] thread .* code 0x7 == 1
@@ -33,3 +34,12 @@
 //
 // Prose goes last on purpose: the directive parser stops at the first line it
 // does not recognise.
+//
+// The `perf ok` line is the cost side of the same boot: 2 MiB of fresh
+// anonymous memory touched page by page (`fault`), touched again once present
+// (`touch`), a `gettid(2)` loop (`syscall`) and the `munmap(2)` that follows
+// (`free`), each in nanoseconds per page or per call. It is counted rather
+// than asserted because the numbers belong in the log: what has to hold is
+// that the measurement ran and was sound — a fault cheaper than a touch means
+// the kernel handed back pre-populated memory and priced nothing, which the
+// payload itself refuses.
