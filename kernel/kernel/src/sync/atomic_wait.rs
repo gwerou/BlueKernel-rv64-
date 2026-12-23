@@ -117,8 +117,10 @@ pub fn clear_word_and_wake(root: usize, addr: usize) {
         return;
     }
     // The count is `usize::MAX`: every waiter on this word is joining the same
-    // thread, so there is no reason to wake fewer than all of them.
-    let _ = atomic_wake_at(user_word_key(root, addr), usize::MAX);
+    // thread, so there is no reason to wake fewer than all of them. A failure
+    // is not acted on — the thread is dying either way, and the joiner's own
+    // timeout is what has to cover a queue that has already gone.
+    let _woken = atomic_wake_at(user_word_key(root, addr), usize::MAX);
 }
 
 /// Wait on the word at `addr` unless it no longer holds `val`.
