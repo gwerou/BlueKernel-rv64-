@@ -23,6 +23,7 @@ pub(super) mod sys_exit;
 pub(super) mod sys_getdents64;
 pub(super) mod sys_identity;
 pub(super) mod sys_ioctl;
+pub(super) mod sys_link;
 pub(super) mod sys_munmap;
 pub(super) mod sys_openat;
 pub(super) mod sys_path;
@@ -52,6 +53,7 @@ pub(crate) use sys_exec::sys_execve;
 pub(crate) use sys_exit::sys_exit_group;
 // `fork` reaps through the same `wait4` the native table uses, so the two
 // cannot disagree about `WNOHANG` or about when a waiter is woken.
+pub(crate) use sys_link::{sys_linkat, sys_readlinkat, sys_renameat2, sys_symlinkat};
 pub(crate) use sys_path::{sys_faccessat, sys_mkdirat, sys_unlinkat};
 pub(crate) use sys_stat::{sys_fstat, sys_newfstatat};
 pub(crate) use sys_wait::sys_wait4;

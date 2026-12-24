@@ -1720,6 +1720,14 @@ syscall_table! {
     (Mkdirat, sys_mkdirat),
     (Unlinkat, sys_unlinkat),
     (Faccessat, sys_faccessat),
+    // The rest of the path API. The VFS could already create a symlink, link
+    // one name to another inode and rename across a directory, but nothing
+    // built for Linux could reach those, so `mv`, `ln -s` and `tar -x` had no
+    // way to move a tree or point at it.
+    (Symlinkat, sys_symlinkat),
+    (Linkat, sys_linkat),
+    (Readlinkat, sys_readlinkat),
+    (Renameat2, sys_renameat2),
     // POSIX process identity. A shell exports `$PPID`, `id(1)` and `$UID` are
     // the first thing a startup script reads, and `getgroups` is what a
     // set-uid test calls before deciding it is privileged.
