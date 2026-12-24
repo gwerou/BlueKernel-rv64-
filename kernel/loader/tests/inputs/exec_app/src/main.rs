@@ -2211,6 +2211,7 @@ fn fileio_smoke() -> u32 {
     const OPENAT: usize = 56;
     const CLOSE: usize = 57;
     const LSEEK: usize = 62;
+    const WRITE: usize = 64;
     const READV: usize = 65;
     const PREAD64: usize = 67;
     const PWRITE64: usize = 68;
