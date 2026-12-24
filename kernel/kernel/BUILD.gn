@@ -304,6 +304,9 @@ if (_initramfs_enabled) {
   _abi_elf_label = "//shell:abi_demo_user"
   _abi_elf_path =
       get_label_info(_abi_elf_label, "root_out_dir") + "/bin/abi_demo_user"
+  _std_elf_label = "//shell:std_smoke_user"
+  _std_elf_path =
+      get_label_info(_std_elf_label, "root_out_dir") + "/bin/std_smoke_user"
 
   _initramfs_out = "${target_gen_dir}/initramfs.cpio"
   action("initramfs") {
@@ -315,6 +318,7 @@ if (_initramfs_enabled) {
       _fb_paint_elf_path,
       _rng_elf_path,
       _abi_elf_path,
+      _std_elf_path,
     ]
     deps = [
       _abi_elf_label,
@@ -322,6 +326,7 @@ if (_initramfs_enabled) {
       _fb_paint_elf_label,
       _rng_elf_label,
       _shell_elf_label,
+      _std_elf_label,
     ]
     args = [
       "--output",
@@ -338,6 +343,8 @@ if (_initramfs_enabled) {
       "/bin/rng-demo=" + rebase_path(_rng_elf_path),
       "--file",
       "/bin/abi-demo=" + rebase_path(_abi_elf_path),
+      "--file",
+      "/bin/std-smoke=" + rebase_path(_std_elf_path),
     ]
   }
 

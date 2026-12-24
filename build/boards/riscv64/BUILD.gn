@@ -72,6 +72,7 @@ blueos_board("riscv64") {
       "//shell:run_shell_solo_check",
       "//shell:run_abi_demo_check",
       "//shell:run_fb_paint_check",
+      "//shell:run_std_smoke_check",
       "//shell:run_shell_solo_small_check",
     ]
   }

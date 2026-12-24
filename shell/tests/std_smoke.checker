@@ -1,0 +1,26 @@
+// TOTAL-TIMEOUT: 240
+// NEWLINE-TIMEOUT: 120
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
+// ASSERT-FAIL: user .* — killing process
+// ASSERT-FAIL: execve: loader pipeline failed
+// ASSERT-FAIL: Unknown command
+// COUNT: Hello, shell! == 1
+// COUNT: std ok == 1
+// COUNT: std sum 30 == 1
+// COUNT: std join 1,4,9,16 == 1
+// SEND-AFTER: Hello, shell! :: /bin/std-smoke\r
+//
+// An ordinary Rust binary on the single-file image: `/bin/std-smoke` is
+// linked against the prebuilt `riscv64-vivo-blueos` standard library and
+// started by the shell through fork/execve, so the CRT, the auxiliary vector,
+// the allocator, formatting and the exit path all have to work before the
+// three lines appear.
+//
+// `std ok` proves stdio reached the console; `std sum 30` proves a `Vec` and
+// an iterator, so the allocator; `std join 1,4,9,16` proves growable heap
+// strings and `format!`. A Wayland client sits on exactly this floor.
+//
+// Prose goes last on purpose: the directive parser stops at the first line it
+// does not recognise.
