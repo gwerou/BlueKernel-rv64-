@@ -1760,6 +1760,15 @@ syscall_table! {
     (RtSigprocmask, sys_rt_sigprocmask),
     (Kill, sys_kill),
     (Tgkill, sys_tgkill),
+    // The descriptor table, as a program sees it. A shell builds every
+    // pipeline out of `pipe2` + `dup2` + `execve`, and every redirection out of
+    // `dup3`; a program that cannot `lseek` cannot read a table file or an
+    // archive. All five reuse the native table's implementation.
+    (Pipe2, sys_pipe2),
+    (Dup, sys_dup),
+    (Dup3, sys_dup3),
+    (Fcntl, sys_fcntl),
+    (Lseek, sys_lseek),
     // The working directory. Without it a program on this ABI cannot `cd`,
     // cannot ask where it is, and — since `openat` resolved paths from the root
     // only — cannot open a file by a relative name at all.
