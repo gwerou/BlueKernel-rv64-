@@ -2254,9 +2254,9 @@ fn signals_smoke() -> u32 {
     // 1. Install the handler, and read the old one back: the query half of the
     //    call has to answer `SIG_DFL` (0) for a signal nobody touched.
     let action = Action {
-        handler: on_usr1 as usize,
+        handler: on_usr1 as *const () as usize,
         flags: 0,
-        restorer: restorer as usize,
+        restorer: restorer as *const () as usize,
         mask: 0,
     };
     let mut previous = Action {
