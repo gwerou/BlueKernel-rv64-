@@ -253,6 +253,169 @@ pub fn do_tgkill(tgid: i32, tid: i32, sig: i32) -> isize {
     0
 }
 
+/// The 24 bytes of Linux's `stack_t`: `ss_sp`, `ss_flags`, padding, `ss_size`.
+const STACK_T_SIZE: usize = 24;
+
+/// `struct stack_t`, laid out the way riscv64 Linux lays it out.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StackT {
+    ss_sp: usize,
+    ss_flags: i32,
+    // The four padding bytes `#[repr(C)]` inserts between `ss_flags` and
+    // `ss_size` are exactly Linux's, so this struct is the 24 bytes a caller
+    // passes. `ss_size` is a `size_t` at offset 16.
+    ss_size: usize,
+}
+
+/// One native-endian `usize` read out of a staged structure.
+fn word(bytes: &[u8], at: usize) -> usize {
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&bytes[at..at + 8]);
+    usize::from_ne_bytes(buf)
+}
+
+/// One native-endian `i32` read out of a staged structure.
+fn dword(bytes: &[u8], at: usize) -> i32 {
+    let mut buf = [0u8; 4];
+    buf.copy_from_slice(&bytes[at..at + 4]);
+    i32::from_ne_bytes(buf)
+}
+
+/// `sigaltstack(2)` — the stack a `SIGSEGV` handler runs on.
+///
+/// The point of the alternate stack is that a handler for stack overflow must
+/// not run on the stack that overflowed, which is why every runtime with a
+/// guard page installs one before it trusts its own fault handling. Either
+/// pointer may be null: a null `ss` asks what is installed, a null `old_ss`
+/// installs without asking.
+///
+/// # Errors
+/// - [`error::code::EPERM`] — the caller has no process, or a handler is
+///   currently running on the alternate stack (`POSIX` forbids changing it
+///   then).
+/// - [`error::code::EINVAL`] — flags other than `SS_DISABLE`, or an enabled
+///   stack with a null base or zero size.
+/// - [`error::code::EFAULT`] — either structure leaves the caller's memory.
+pub fn do_sigaltstack(ss: usize, old_ss: usize) -> isize {
+    let root = match user_access::current_root() {
+        Ok(root) => root,
+        Err(e) => return e.to_errno() as isize,
+    };
+    let mut requested = crate::syscall_handlers::sigaltstack {
+        ss_sp: core::ptr::null_mut(),
+        ss_flags: 0,
+        ss_size: 0,
+    };
+    if ss != 0 {
+        let mut bytes = [0u8; STACK_T_SIZE];
+        if let Err(e) = user_access::copy_from_user(root, &mut bytes, ss) {
+            return e.to_errno() as isize;
+        }
+        requested = crate::syscall_handlers::sigaltstack {
+            ss_sp: word(&bytes, 0) as *mut core::ffi::c_void,
+            ss_flags: dword(&bytes, 8),
+            ss_size: word(&bytes, 16),
+        };
+    }
+    let mut outgoing = crate::syscall_handlers::sigaltstack {
+        ss_sp: core::ptr::null_mut(),
+        ss_flags: 0,
+        ss_size: 0,
+    };
+    let ret = crate::syscall_handlers::posix_signals::sigaltstack(
+        if ss == 0 {
+            core::ptr::null()
+        } else {
+            &requested
+        },
+        if old_ss == 0 {
+            core::ptr::null_mut()
+        } else {
+            &mut outgoing
+        },
+    );
+    if ret != 0 {
+        return ret as isize;
+    }
+    if old_ss != 0 {
+        let mut bytes = [0u8; STACK_T_SIZE];
+        bytes[0..8].copy_from_slice(&(outgoing.ss_sp as usize).to_ne_bytes());
+        bytes[8..12].copy_from_slice(&outgoing.ss_flags.to_ne_bytes());
+        bytes[16..24].copy_from_slice(&outgoing.ss_size.to_ne_bytes());
+        if let Err(e) = user_access::copy_to_user(root, old_ss, &bytes) {
+            return e.to_errno() as isize;
+        }
+    }
+    0
+}
+
+/// `rt_sigprocmask`'s pending twin: the signals that are blocked *and* pending.
+///
+/// Linux reports the intersection, not the whole pending set — a program asking
+/// "is a signal waiting for me" is asking about the ones it cannot receive yet.
+///
+/// # Errors
+/// - [`error::code::EPERM`] — the caller has no process.
+/// - [`error::code::EFAULT`] — the set leaves the caller's memory.
+/// - [`error::code::EINVAL`] — a `sigsetsize` other than 8.
+pub fn do_rt_sigpending(set: usize, sigsetsize: usize) -> isize {
+    if sigsetsize != SIGSET_SIZE {
+        return error::code::EINVAL.to_errno() as isize;
+    }
+    let Some(proc) = process::current_process() else {
+        return error::code::EPERM.to_errno() as isize;
+    };
+    let root = match user_access::current_root() {
+        Ok(root) => root,
+        Err(e) => return e.to_errno() as isize,
+    };
+    let blocked;
+    {
+        let sig = proc.signal().irqsave_lock();
+        blocked = sig.sigmask;
+    }
+    let waiting = proc.pending(core::sync::atomic::Ordering::Acquire) & blocked;
+    if set != 0
+        && let Err(e) = user_access::copy_to_user(root, set, &waiting.to_ne_bytes())
+    {
+        return e.to_errno() as isize;
+    }
+    0
+}
+
+/// `rt_sigsuspend(set)` — wait with a temporary mask.
+///
+/// The call replaces the caller's mask with `set` for the duration of one
+/// wait, then returns `EINTR` once a signal is deliverable — the handler runs
+/// on the way back to user mode, and the *original* mask is restored when the
+/// handler returns through `rt_sigreturn`. That deferred restore is the whole
+/// reason this is not `sigprocmask` followed by a sleep.
+///
+/// # Errors
+/// - [`error::code::EINVAL`] — a `sigsetsize` other than 8, or a null set.
+/// - [`error::code::EFAULT`] — the set leaves the caller's memory.
+/// - [`error::code::EPERM`] — the caller has no process.
+/// - [`error::code::EINTR`] — the only success path: a signal arrived.
+pub fn do_rt_sigsuspend(set: usize, sigsetsize: usize) -> isize {
+    if sigsetsize != SIGSET_SIZE {
+        return error::code::EINVAL.to_errno() as isize;
+    }
+    if set == 0 {
+        return error::code::EINVAL.to_errno() as isize;
+    }
+    let root = match user_access::current_root() {
+        Ok(root) => root,
+        Err(e) => return e.to_errno() as isize,
+    };
+    let mut bytes = [0u8; SIGSET_SIZE];
+    if let Err(e) = user_access::copy_from_user(root, &mut bytes, set) {
+        return e.to_errno() as isize;
+    }
+    let mask = u64::from_ne_bytes(bytes);
+    crate::syscall_handlers::posix_signals::sigsuspend(&mask) as isize
+}
+
 pub(crate) mod sys_rt_sigaction {
     use crate::syscall_handlers::Context;
 
@@ -262,6 +425,36 @@ pub(crate) mod sys_rt_sigaction {
         map_args!(ctx.args, 2, oldact, usize);
         map_args!(ctx.args, 3, sigsetsize, usize);
         super::do_rt_sigaction(signo, act, oldact, sigsetsize) as usize
+    }
+}
+
+pub(crate) mod sys_sigaltstack {
+    use crate::syscall_handlers::Context;
+
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, ss, usize);
+        map_args!(ctx.args, 1, old_ss, usize);
+        super::do_sigaltstack(ss, old_ss) as usize
+    }
+}
+
+pub(crate) mod sys_rt_sigpending {
+    use crate::syscall_handlers::Context;
+
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, set, usize);
+        map_args!(ctx.args, 1, sigsetsize, usize);
+        super::do_rt_sigpending(set, sigsetsize) as usize
+    }
+}
+
+pub(crate) mod sys_rt_sigsuspend {
+    use crate::syscall_handlers::Context;
+
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, set, usize);
+        map_args!(ctx.args, 1, sigsetsize, usize);
+        super::do_rt_sigsuspend(set, sigsetsize) as usize
     }
 }
 
@@ -342,6 +535,37 @@ mod tests {
             do_rt_sigprocmask(3, 0, 0, SIGSET_SIZE),
             error::code::EINVAL.to_errno() as isize
         );
+    }
+
+    #[test]
+    fn a_sigmask_call_needs_a_wide_enough_set() {
+        // Every number in this group that reads a `sigset_t` checks the width
+        // before the pointer, so a caller built for a 128-byte set learns that
+        // rather than having this kernel read past its buffer.
+        assert_eq!(
+            do_rt_sigpending(0x1000, 4),
+            error::code::EINVAL.to_errno() as isize
+        );
+        assert_eq!(
+            do_rt_sigsuspend(0x1000, 4),
+            error::code::EINVAL.to_errno() as isize
+        );
+    }
+
+    #[test]
+    fn a_null_suspend_set_is_invalid() {
+        assert_eq!(
+            do_rt_sigsuspend(0, SIGSET_SIZE),
+            error::code::EINVAL.to_errno() as isize
+        );
+    }
+
+    #[test]
+    fn the_alternate_stack_structure_is_the_size_linux_says() {
+        // `ss_sp`, `ss_flags`, four bytes of padding, `ss_size` — the same 24
+        // bytes a riscv64 caller writes.
+        assert_eq!(core::mem::size_of::<StackT>(), STACK_T_SIZE);
+        assert_eq!(core::mem::offset_of!(StackT, ss_size), 16);
     }
 
     #[test]
