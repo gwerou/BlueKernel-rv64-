@@ -264,6 +264,10 @@ fn openat_smoke() -> u32 {
     if linked != 0 {
         return 0x4c4b_0000 | linked;
     }
+    let caught = signals_smoke();
+    if caught != 0 {
+        return 0x5347_0000 | caught;
+    }
     let booted = uefi_smoke();
     if booted != 0 {
         return 0x5545_0000 | booted;
@@ -2170,6 +2174,201 @@ fn bytes_equal(left: &[u8], right: &[u8]) -> bool {
         i += 1;
     }
     true
+}
+
+/// `rt_sigaction(2)`, `rt_sigprocmask(2)`, `kill(2)` — a handler that runs.
+///
+/// This is the part of a C library's startup that cannot be faked: a real libc
+/// installs handlers for `SIGSEGV`/`SIGBUS`/`SIGCHLD` before `main`, and a table
+/// that cannot install one leaves every fault fatal. So the step installs a
+/// handler, raises the signal at itself, and requires the handler to have run
+/// **and returned** — the return is the interesting half, because it goes
+/// through a restorer trampoline and `rt_sigreturn` to rebuild the trap frame
+/// the handler interrupted.
+///
+/// `0` means pass; the caller folds a failure into `0x5347_0000 | code`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn signals_smoke() -> u32 {
+    /// `rt_sigaction`, `rt_sigprocmask`, `kill`, `getpid`.
+    const RT_SIGACTION: usize = 134;
+    const RT_SIGPROCMASK: usize = 135;
+    const KILL: usize = 129;
+    const GETPID: usize = 172;
+    /// `SIG_BLOCK`, `SIG_UNBLOCK`, `SIG_SETMASK`.
+    const SIG_BLOCK: usize = 0;
+    const SIG_UNBLOCK: usize = 1;
+    const SIG_SETMASK: usize = 2;
+    /// The signal this step raises at itself.
+    const SIGUSR1: usize = 10;
+    const SIGKILL: usize = 9;
+    /// A 64-bit `sigset_t`, which is what Linux passes as `sigsetsize`.
+    const SIGSET_SIZE: usize = 8;
+    /// `EINVAL`.
+    const EINVAL: isize = -22;
+
+    // One bit per signal, as Linux numbers them.
+    fn bit(signo: usize) -> u64 {
+        1u64 << (signo - 1)
+    }
+
+    /// How many times the handler ran, and with what arguments. `static`
+    /// because the handler is an `extern "C"` function with no other channel
+    /// back to the code that raised the signal.
+    static mut RUNS: u32 = 0;
+    static mut LAST_SIGNO: i32 = 0;
+    static mut SAW_FRAME: u32 = 0;
+
+    /// The handler. Linux calls it with `(signo, &siginfo, &ucontext)`; this
+    /// kernel passes `(signo, 0, frame)` on the stack below the interrupted
+    /// one. Returning normally lands on the restorer.
+    extern "C" fn on_usr1(signo: i32, _info: usize, frame: usize) {
+        unsafe {
+            LAST_SIGNO = signo;
+            SAW_FRAME = (frame != 0) as u32;
+            RUNS += 1;
+        }
+    }
+
+    /// The trampoline the kernel jumps to when the handler returns: it asks for
+    /// the frame back. Naked, because it must not touch a stack the kernel is
+    /// about to replace.
+    #[unsafe(naked)]
+    unsafe extern "C" fn restorer() {
+        core::arch::naked_asm!("li a7, 139", "ecall", "ebreak")
+    }
+
+    /// Linux's `struct sigaction`: handler, flags, restorer, mask.
+    #[repr(C)]
+    struct Action {
+        handler: usize,
+        flags: u64,
+        restorer: usize,
+        mask: u64,
+    }
+
+    let pid = bk_syscall!(GETPID) as isize;
+    if pid <= 0 {
+        return 1 | (((-pid) as u32 & 0xff) << 8);
+    }
+
+    // 1. Install the handler, and read the old one back: the query half of the
+    //    call has to answer `SIG_DFL` (0) for a signal nobody touched.
+    let action = Action {
+        handler: on_usr1 as usize,
+        flags: 0,
+        restorer: restorer as usize,
+        mask: 0,
+    };
+    let mut previous = Action {
+        handler: 0xdead_beef,
+        flags: 0,
+        restorer: 0,
+        mask: 0,
+    };
+    let installed = bk_syscall!(
+        RT_SIGACTION,
+        SIGUSR1,
+        addr_of!(action) as usize,
+        addr_of_mut!(previous) as usize,
+        SIGSET_SIZE
+    ) as isize;
+    if installed != 0 {
+        return 2 | (((-installed) as u32 & 0xff) << 8);
+    }
+    if previous.handler != 0 || previous.flags != 0 || previous.mask != 0 {
+        return 3;
+    }
+
+    // 2. Raise it at ourselves. The handler runs on the way back to user mode,
+    //    so it has already run by the time this call returns — and it returned
+    //    through the restorer, which is what proves `rt_sigreturn` rebuilt the
+    //    frame correctly.
+    let raised = bk_syscall!(KILL, pid as usize, SIGUSR1) as isize;
+    if raised != 0 {
+        return 4 | (((-raised) as u32 & 0xff) << 8);
+    }
+    unsafe {
+        if RUNS != 1 || LAST_SIGNO != SIGUSR1 as i32 || SAW_FRAME != 1 {
+            return 5 | ((RUNS as u32) << 8);
+        }
+    }
+
+    // 3. A blocked signal stays pending instead of running. The mask is set
+    //    here, the signal is raised, and the handler must not have run.
+    let block = bit(SIGUSR1).to_ne_bytes();
+    let blocked = bk_syscall!(
+        RT_SIGPROCMASK,
+        SIG_BLOCK,
+        block.as_ptr() as usize,
+        0usize,
+        SIGSET_SIZE
+    ) as isize;
+    if blocked != 0 {
+        return 6 | (((-blocked) as u32 & 0xff) << 8);
+    }
+    let raised_again = bk_syscall!(KILL, pid as usize, SIGUSR1) as isize;
+    if raised_again != 0 {
+        return 7 | (((-raised_again) as u32 & 0xff) << 8);
+    }
+    unsafe {
+        if RUNS != 1 {
+            return 8;
+        }
+    }
+
+    // 4. Unblocking delivers it: the bit was pending all along, so the handler
+    //    runs before the next instruction of this program.
+    let unblock = bk_syscall!(
+        RT_SIGPROCMASK,
+        SIG_UNBLOCK,
+        block.as_ptr() as usize,
+        0usize,
+        SIGSET_SIZE
+    ) as isize;
+    if unblock != 0 {
+        return 9 | (((-unblock) as u32 & 0xff) << 8);
+    }
+    unsafe {
+        if RUNS != 2 {
+            return 10 | ((RUNS as u32) << 8);
+        }
+    }
+
+    // 5. A mask that asks to block `SIGKILL` comes back without it.
+    let mut old_mask = u64::MAX;
+    let kill_bit = bit(SIGKILL).to_ne_bytes();
+    let asked = bk_syscall!(
+        RT_SIGPROCMASK,
+        SIG_SETMASK,
+        kill_bit.as_ptr() as usize,
+        addr_of_mut!(old_mask) as usize,
+        SIGSET_SIZE
+    ) as isize;
+    if asked != 0 {
+        return 11 | (((-asked) as u32 & 0xff) << 8);
+    }
+    if bk_syscall!(RT_SIGPROCMASK, SIG_SETMASK, 0usize, 0usize, SIGSET_SIZE) as isize != 0 {
+        return 12;
+    }
+
+    // 6. `SIGKILL` cannot be caught, and a `sigsetsize` of the wrong width is
+    //    refused rather than read past.
+    let uncatchable = bk_syscall!(
+        RT_SIGACTION,
+        SIGKILL,
+        addr_of!(action) as usize,
+        0usize,
+        SIGSET_SIZE
+    ) as isize;
+    if uncatchable != EINVAL {
+        return 13 | (((-uncatchable) as u32 & 0xff) << 8);
+    }
+    let bad_width = bk_syscall!(RT_SIGACTION, SIGUSR1, 0usize, 0usize, 4usize) as isize;
+    if bad_width != EINVAL {
+        return 14 | (((-bad_width) as u32 & 0xff) << 8);
+    }
+
+    seed_line(b"signals ok\n")
 }
 
 /// Marker a re-executed image looks for, and deletes before it reports.

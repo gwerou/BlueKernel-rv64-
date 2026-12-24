@@ -28,6 +28,7 @@ pub(super) mod sys_munmap;
 pub(super) mod sys_openat;
 pub(super) mod sys_path;
 pub(super) mod sys_read;
+pub(super) mod sys_signal;
 pub(super) mod sys_stat;
 pub(super) mod sys_time;
 pub(super) mod sys_uname;
@@ -55,6 +56,7 @@ pub(crate) use sys_exit::sys_exit_group;
 // cannot disagree about `WNOHANG` or about when a waiter is woken.
 pub(crate) use sys_link::{sys_linkat, sys_readlinkat, sys_renameat2, sys_symlinkat};
 pub(crate) use sys_path::{sys_faccessat, sys_mkdirat, sys_unlinkat};
+pub(crate) use sys_signal::{sys_kill, sys_rt_sigaction, sys_rt_sigprocmask, sys_tgkill};
 pub(crate) use sys_stat::{sys_fstat, sys_newfstatat};
 pub(crate) use sys_wait::sys_wait4;
 // The time family shares one module for the same reason: one staged copy in,

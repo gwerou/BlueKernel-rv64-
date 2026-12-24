@@ -412,9 +412,7 @@ extern "C" fn handle_ecall(ctx: &mut Context, cont: usize) -> usize {
             log::info!("user thread exiting with status {:#x}", ctx.a0);
         }
         #[cfg(target_arch = "riscv64")]
-        if ctx.a7 == blueos_header::syscalls::NR::RtSigReturn as usize
-            && arch::previous_privilege() == super::MSTATUS_MPP_U
-        {
+        if is_signal_return(ctx.a7) && arch::previous_privilege() == super::MSTATUS_MPP_U {
             match crate::process::restore_signal_frame(ctx) {
                 Ok(()) => {
                     compiler_fence(Ordering::SeqCst);
@@ -435,6 +433,27 @@ extern "C" fn handle_ecall(ctx: &mut Context, cont: usize) -> usize {
         compiler_fence(Ordering::SeqCst);
     }
     sp
+}
+
+/// Is this syscall number `rt_sigreturn` on the table this kernel was built for?
+///
+/// The return has to be recognised here rather than in the dispatch table: it
+/// rewrites the trap frame the handler will return through, so it needs `&mut
+/// ctx`, which no `handle_context` has. The RESTORER is chosen by whoever
+/// installed the handler, and on the Linux ABI it is a Linux number the BlueOS
+/// table does not know — hence the two spellings.
+#[cfg(target_arch = "riscv64")]
+#[inline]
+fn is_signal_return(nr: usize) -> bool {
+    #[cfg(syscall_mode = "linux_abi")]
+    {
+        // `__NR_rt_sigreturn`, asm-generic numbering.
+        nr == 139
+    }
+    #[cfg(not(syscall_mode = "linux_abi"))]
+    {
+        nr == blueos_header::syscalls::NR::RtSigReturn as usize
+    }
 }
 
 // FIXME: We have added too much complexity switching the stack, we should use

@@ -1750,6 +1750,16 @@ syscall_table! {
     // child can only run the parent's code, so `fork` was the last half of a
     // `fork`+`exec` that could not be completed.
     (Execve, sys_execve),
+    // Signals, which the kernel has delivered for a while — a pending bit is
+    // acted on the way back to user mode and the handler runs on a frame below
+    // the user stack. What was missing were the numbers to install a handler
+    // (`rt_sigaction`), to mask one (`rt_sigprocmask`) and to raise one
+    // (`kill`/`tgkill`), so every signal had its default action and `SIGSEGV`
+    // could only be fatal. A C library installs handlers before `main`.
+    (RtSigaction, sys_rt_sigaction),
+    (RtSigprocmask, sys_rt_sigprocmask),
+    (Kill, sys_kill),
+    (Tgkill, sys_tgkill),
     // The working directory. Without it a program on this ABI cannot `cd`,
     // cannot ask where it is, and — since `openat` resolved paths from the root
     // only — cannot open a file by a relative name at all.

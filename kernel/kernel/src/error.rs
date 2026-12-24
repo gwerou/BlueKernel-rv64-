@@ -34,6 +34,7 @@ pub mod code {
     pub const ENOENT: super::Error = super::Error(-libc::ENOENT);
     pub const ENODEV: super::Error = super::Error(-libc::ENODEV);
     pub const EPERM: super::Error = super::Error(-libc::EPERM);
+    pub const ESRCH: super::Error = super::Error(-libc::ESRCH);
     pub const EAGAIN: super::Error = super::Error(-libc::EAGAIN);
     pub const EBADF: super::Error = super::Error(-libc::EBADF);
     pub const EEXIST: super::Error = super::Error(-libc::EEXIST);
@@ -85,6 +86,7 @@ const EXDEV_STR: &CStr = c"Cross-device link";
 const EILSEQ_STR: &CStr = c"Invalid data";
 const ENOTSUP_STR: &CStr = c"Not supported";
 const ENOTTY_STR: &CStr = c"Inappropriate ioctl for device";
+const ESRCH_STR: &CStr = c"No such process";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
@@ -132,6 +134,7 @@ impl Error {
             code::EILSEQ => EILSEQ_STR,
             code::ENOTSUP => ENOTSUP_STR,
             code::ENOTTY => ENOTTY_STR,
+            code::ESRCH => ESRCH_STR,
             _ => UNKNOW_STR,
         }
     }
