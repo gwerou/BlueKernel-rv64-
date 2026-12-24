@@ -145,6 +145,34 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     ]
   }
 
+  # `/bin/std-smoke`: an ordinary Rust binary linked against the prebuilt
+  # `riscv64-vivo-blueos` standard library. Every other user ELF here is
+  # `#![no_std]` and starts through the CRT with its own entry; this one goes
+  # `crt1` -> `__libc_start_main` -> `main` and lets `std` bring the rest
+  # (allocator, formatting, locking, exit). It is the floor a Wayland client
+  # stands on, so it gets its own check in CI rather than riding on another
+  # program's.
+  build_rust("std_smoke_user") {
+    crate_type = "bin"
+    sources = [ "src/std_smoke.rs" ]
+    deps = [
+      "//libs/libc",
+      "//libs/librs:crt1",
+      "//libs/librs:librs_swi",
+    ]
+    configs += [ "//build/boards/${board}:app_config" ]
+    linker_script = "link.x"
+    rustflags = [
+      "-Cpanic=abort",
+      "-Crelocation-model=static",
+      "-Clink-arg=-Wl,-static",
+      "-Clink-arg=-Wl,--no-pie",
+      "-Clink-arg=-nostartfiles",
+      "-Clink-arg=-Wl,-u,_start",
+      "-Clink-arg=-Wl,-e,_start",
+    ]
+  }
+
   # Interactive framebuffer/input test console shipped as `/bin/fb-paint`: it
   # `open`s `/dev/fb0`, reads live geometry with `FBIOGET_*`, maps the scanout
   # with `MAP_SHARED`, draws the real-parameter dashboard/pages with a software
@@ -292,6 +320,14 @@ if (filter_include(board_features, [ "user_shell" ]) != [] &&
       "virtio-mouse-device",
     ]
     net_args = qemu_net_args
+  }
+
+  # `/bin/std-smoke` on the same single-file image: the shell forks and
+  # `execve`s it, so passing means the std runtime also survives the loader
+  # path a real client will use.
+  run_qemu_check("run_std_smoke_check") {
+    runner = ":shell_solo_runner"
+    checker = "tests/std_smoke.checker"
   }
 
   run_qemu_check("run_shell_solo_small_check") {
