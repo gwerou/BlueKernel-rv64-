@@ -268,6 +268,10 @@ fn openat_smoke() -> u32 {
     if caught != 0 {
         return 0x5347_0000 | caught;
     }
+    let dupped = fds_smoke();
+    if dupped != 0 {
+        return 0x4644_0000 | dupped;
+    }
     let booted = uefi_smoke();
     if booted != 0 {
         return 0x5545_0000 | booted;
@@ -2182,6 +2186,153 @@ fn bytes_equal(left: &[u8], right: &[u8]) -> bool {
 /// installs handlers for `SIGSEGV`/`SIGBUS`/`SIGCHLD` before `main`, and a table
 /// that cannot install one leaves every fault fatal. So the step installs a
 /// handler, raises the signal at itself, and requires the handler to have run
+/// `pipe2(2)`, `dup(2)`, `dup3(2)`, `fcntl(2)` and `lseek(2)` — the descriptor
+/// table a shell builds on.
+///
+/// `pipe` + `dup2` + `execve` is how every pipeline and every redirection is
+/// built, and `lseek` is how a program reads a table or an archive instead of a
+/// stream. This step walks the descriptor table the way `sh -c 'a | b > c'`
+/// would: a pipe carries bytes both ways, `dup` and `dup3` give it a second
+/// name, `fcntl` toggles close-on-exec, and `lseek` refuses a pipe and lands on
+/// a file's first byte.
+///
+/// `0` means pass; the caller folds a failure into `0x4644_0000 | code`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn fds_smoke() -> u32 {
+    /// `openat`, `close`, `read`, `write`, and the five this step is about.
+    const OPENAT: usize = 56;
+    const CLOSE: usize = 57;
+    const READ: usize = 63;
+    const WRITE: usize = 64;
+    const PIPE2: usize = 59;
+    const DUP: usize = 23;
+    const DUP3: usize = 24;
+    const FCNTL: usize = 25;
+    const LSEEK: usize = 62;
+    const UNLINKAT: usize = 35;
+    const AT_FDCWD: isize = -100;
+    const O_CREAT_RDWR: usize = 0o102;
+    /// `F_GETFD`, `F_SETFD`, `FD_CLOEXEC`, `SEEK_SET`, `O_CLOEXEC`.
+    const F_GETFD: usize = 1;
+    const F_SETFD: usize = 2;
+    const FD_CLOEXEC: usize = 1;
+    const SEEK_SET: usize = 0;
+    const O_CLOEXEC: usize = 0o2000000;
+    /// `EINVAL`, `EBADF`, `ESPIPE`.
+    const EINVAL: isize = -22;
+    const EBADF: isize = -9;
+    const ESPIPE: isize = -29;
+    /// A descriptor well above anything this program has open.
+    const HIGH: usize = 20;
+
+    fn close(fd: usize) {
+        let _ = bk_syscall!(CLOSE, fd);
+    }
+
+    // 1. A pipe carries bytes.
+    let mut fds = [0i32; 2];
+    let made = bk_syscall!(PIPE2, fds.as_mut_ptr() as usize, 0usize) as isize;
+    if made != 0 {
+        return 1 | (((-made) as u32 & 0xff) << 8);
+    }
+    let (rd, wr) = (fds[0] as usize, fds[1] as usize);
+    if bk_syscall!(WRITE, wr, b"hi".as_ptr() as usize, 2usize) as isize != 2 {
+        return 2;
+    }
+    let mut buf = [0u8; 8];
+    let got = bk_syscall!(READ, rd, buf.as_mut_ptr() as usize, buf.len()) as isize;
+    if got != 2 || !bytes_equal(&buf[..2], b"hi") {
+        return 3 | ((got as u32 & 0xff) << 8);
+    }
+
+    // 2. `fcntl` reads and writes close-on-exec, which is what a `posix_spawn`
+    //    uses to hand a descriptor to a child without leaking its own.
+    if bk_syscall!(FCNTL, rd, F_GETFD, 0usize) as isize != 0 {
+        return 4;
+    }
+    if bk_syscall!(FCNTL, wr, F_SETFD, FD_CLOEXEC) as isize != 0 {
+        return 5;
+    }
+    if bk_syscall!(FCNTL, wr, F_GETFD, 0usize) as isize != FD_CLOEXEC as isize {
+        return 6;
+    }
+
+    // 3. `dup` gives the write end a second name, and a write through either
+    //    name reaches the same pipe.
+    let copied = bk_syscall!(DUP, wr) as isize;
+    if copied < 0 || copied as usize == wr {
+        return 7 | (((-copied.max(0)) as u32 & 0xff) << 8);
+    }
+    if bk_syscall!(WRITE, copied as usize, b"yo".as_ptr() as usize, 2usize) as isize != 2 {
+        return 8;
+    }
+    let got = bk_syscall!(READ, rd, buf.as_mut_ptr() as usize, buf.len()) as isize;
+    if got != 2 || !bytes_equal(&buf[..2], b"yo") {
+        return 9 | ((got as u32 & 0xff) << 8);
+    }
+    close(copied as usize);
+
+    // 4. `dup3` places a descriptor at a number the caller chose — what
+    //    `2>&1` needs — and refuses the no-op `dup2` accepts.
+    if bk_syscall!(DUP3, wr, HIGH, 0usize) as isize != HIGH as isize {
+        return 10;
+    }
+    if bk_syscall!(WRITE, HIGH, b"z".as_ptr() as usize, 1usize) as isize != 1 {
+        return 11;
+    }
+    let got = bk_syscall!(READ, rd, buf.as_mut_ptr() as usize, buf.len()) as isize;
+    if got != 1 || !bytes_equal(&buf[..1], b"z") {
+        return 12 | ((got as u32 & 0xff) << 8);
+    }
+    if bk_syscall!(DUP3, HIGH, HIGH, 0usize) as isize != EINVAL {
+        return 13;
+    }
+    // A `dup3` with `O_CLOEXEC` sets the bit on the new number.
+    if bk_syscall!(DUP3, wr, HIGH + 1, O_CLOEXEC) as isize != (HIGH + 1) as isize {
+        return 14;
+    }
+    if bk_syscall!(FCNTL, HIGH + 1, F_GETFD, 0usize) as isize != FD_CLOEXEC as isize {
+        return 15;
+    }
+    close(HIGH);
+    close(HIGH + 1);
+
+    // 5. `lseek` refuses a pipe and a descriptor that is not open.
+    if bk_syscall!(LSEEK, rd, 0usize, SEEK_SET) as isize != ESPIPE {
+        return 16;
+    }
+    if bk_syscall!(LSEEK, 99usize, 0usize, SEEK_SET) as isize != EBADF {
+        return 17;
+    }
+    close(rd);
+    close(wr);
+
+    // 6. `lseek` on a file: write, rewind, read the same bytes back, and refuse
+    //    a `whence` that is not one of the three.
+    let path = b"/fd-seek\0";
+    let fd = bk_syscall!(OPENAT, AT_FDCWD, path.as_ptr(), O_CREAT_RDWR, 0o644usize) as isize;
+    if fd < 0 {
+        return 18 | (((-fd) as u32 & 0xff) << 8);
+    }
+    if bk_syscall!(WRITE, fd as usize, b"seek".as_ptr() as usize, 4usize) as isize != 4 {
+        return 19;
+    }
+    if bk_syscall!(LSEEK, fd as usize, 0usize, SEEK_SET) as isize != 0 {
+        return 20;
+    }
+    let got = bk_syscall!(READ, fd as usize, buf.as_mut_ptr() as usize, 4usize) as isize;
+    if got != 4 || !bytes_equal(&buf[..4], b"seek") {
+        return 21 | ((got as u32 & 0xff) << 8);
+    }
+    if bk_syscall!(LSEEK, fd as usize, 0usize, 99usize) as isize != EINVAL {
+        return 22;
+    }
+    close(fd as usize);
+    let _ = bk_syscall!(UNLINKAT, AT_FDCWD, path.as_ptr(), 0usize);
+
+    seed_line(b"pipes ok\n")
+}
+
 /// **and returned** — the return is the interesting half, because it goes
 /// through a restorer trampoline and `rt_sigreturn` to rebuild the trap frame
 /// the handler interrupted.
