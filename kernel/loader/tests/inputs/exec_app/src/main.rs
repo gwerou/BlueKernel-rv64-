@@ -272,6 +272,10 @@ fn openat_smoke() -> u32 {
     if dupped != 0 {
         return 0x4644_0000 | dupped;
     }
+    let stacked = sigstack_smoke();
+    if stacked != 0 {
+        return 0x5348_0000 | stacked;
+    }
     let booted = uefi_smoke();
     if booted != 0 {
         return 0x5545_0000 | booted;
@@ -2186,6 +2190,251 @@ fn bytes_equal(left: &[u8], right: &[u8]) -> bool {
 /// installs handlers for `SIGSEGV`/`SIGBUS`/`SIGCHLD` before `main`, and a table
 /// that cannot install one leaves every fault fatal. So the step installs a
 /// handler, raises the signal at itself, and requires the handler to have run
+/// `sigaltstack(2)`, `rt_sigpending(2)` and `rt_sigsuspend(2)` — the rest of
+/// the signal table.
+///
+/// The alternate stack is what a `SIGSEGV` handler needs when the fault *is*
+/// the stack: every runtime with a guard page installs one before it trusts its
+/// own fault handling, so a table without `sigaltstack` cannot run that runtime.
+/// `rt_sigpending` is the blocked-and-waiting intersection a program polls, and
+/// `rt_sigsuspend` is the one-wait mask swap whose return path has to restore
+/// the *original* mask through `rt_sigreturn` — which is why it is worth a test
+/// rather than just a table entry.
+///
+/// `0` means pass; the caller folds a failure into `0x5348_0000 | code`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn sigstack_smoke() -> u32 {
+    /// `rt_sigaction`, `rt_sigprocmask`, `kill`, `getpid`, `sigaltstack`,
+    /// `rt_sigpending`, `rt_sigsuspend`.
+    const RT_SIGACTION: usize = 134;
+    const RT_SIGPROCMASK: usize = 135;
+    const KILL: usize = 129;
+    const GETPID: usize = 172;
+    const SIGALTSTACK: usize = 132;
+    const RT_SIGPENDING: usize = 136;
+    const RT_SIGSUSPEND: usize = 133;
+    const SIG_BLOCK: usize = 0;
+    const SIG_UNBLOCK: usize = 1;
+    const SIG_SETMASK: usize = 2;
+    const SIGUSR1: usize = 10;
+    const SIGSET_SIZE: usize = 8;
+    /// `SS_DISABLE`, and `EINTR`.
+    const SS_DISABLE: i32 = 2;
+    const EINTR: isize = -4;
+    /// The alternate stack this step installs.
+    const ALT_SIZE: usize = 8192;
+
+    fn bit(signo: usize) -> u64 {
+        1u64 << (signo - 1)
+    }
+
+    /// The alternate stack. 16-byte aligned, because the kernel rounds the
+    /// handler's stack pointer down and a misaligned `sp` is its own fault.
+    #[repr(C, align(16))]
+    struct AltStack([u8; ALT_SIZE]);
+    static mut ALT_STACK: AltStack = AltStack([0; ALT_SIZE]);
+
+    static mut RUNS: u32 = 0;
+
+    extern "C" fn on_usr1(signo: i32, _info: usize, _frame: usize) {
+        if signo == SIGUSR1 as i32 {
+            unsafe {
+                RUNS += 1;
+            }
+        }
+    }
+
+    #[unsafe(naked)]
+    unsafe extern "C" fn restorer() {
+        core::arch::naked_asm!("li a7, 139", "ecall", "ebreak")
+    }
+
+    #[repr(C)]
+    struct Action {
+        handler: usize,
+        flags: u64,
+        restorer: usize,
+        mask: u64,
+    }
+
+    /// Linux's `stack_t`: `ss_sp`, `ss_flags`, padding, `ss_size`.
+    #[repr(C)]
+    struct StackT {
+        ss_sp: usize,
+        ss_flags: i32,
+        ss_size: usize,
+    }
+
+    let pid = bk_syscall!(GETPID) as isize;
+    if pid <= 0 {
+        return 1;
+    }
+
+    // 1. Before anything installs one, the alternate stack reports disabled.
+    let mut old = StackT {
+        ss_sp: 0xdead_beef,
+        ss_flags: -1,
+        ss_size: 0xdead_beef,
+    };
+    let queried = bk_syscall!(SIGALTSTACK, 0usize, addr_of_mut!(old) as usize) as isize;
+    if queried != 0 || old.ss_flags != SS_DISABLE {
+        return 2 | ((old.ss_flags as u32 & 0xff) << 8);
+    }
+
+    // 2. Install one, and read it back: the address and size are the ones
+    //    handed in, not a copy the kernel made up.
+    let base = addr_of_mut!(ALT_STACK) as usize;
+    let wanted = StackT {
+        ss_sp: base,
+        ss_flags: 0,
+        ss_size: ALT_SIZE,
+    };
+    let installed = bk_syscall!(SIGALTSTACK, addr_of!(wanted) as usize, 0usize) as isize;
+    if installed != 0 {
+        return 3 | (((-installed) as u32 & 0xff) << 8);
+    }
+    let mut readback = StackT {
+        ss_sp: 0,
+        ss_flags: -1,
+        ss_size: 0,
+    };
+    let queried = bk_syscall!(SIGALTSTACK, 0usize, addr_of_mut!(readback) as usize) as isize;
+    if queried != 0 {
+        return 4;
+    }
+    if readback.ss_sp != base || readback.ss_size != ALT_SIZE || readback.ss_flags != 0 {
+        return 5;
+    }
+
+    // 3. Disabling is `SS_DISABLE` with no base, and reports as disabled again.
+    let disable = StackT {
+        ss_sp: 0,
+        ss_flags: SS_DISABLE,
+        ss_size: 0,
+    };
+    if bk_syscall!(SIGALTSTACK, addr_of!(disable) as usize, 0usize) as isize != 0 {
+        return 6;
+    }
+    if bk_syscall!(SIGALTSTACK, 0usize, addr_of_mut!(readback) as usize) as isize != 0
+        || readback.ss_flags != SS_DISABLE
+    {
+        return 7;
+    }
+
+    // 4. A handler, so that a delivered signal has somewhere to go.
+    let action = Action {
+        handler: on_usr1 as *const () as usize,
+        flags: 0,
+        restorer: restorer as *const () as usize,
+        mask: 0,
+    };
+    if bk_syscall!(
+        RT_SIGACTION,
+        SIGUSR1,
+        addr_of!(action) as usize,
+        0usize,
+        SIGSET_SIZE
+    ) as isize
+        != 0
+    {
+        return 8;
+    }
+
+    // 5. `rt_sigpending` reports the blocked-and-waiting intersection: the
+    //    signal is raised while blocked, so it is pending and it must not run.
+    let usr1 = bit(SIGUSR1).to_ne_bytes();
+    if bk_syscall!(
+        RT_SIGPROCMASK,
+        SIG_BLOCK,
+        usr1.as_ptr() as usize,
+        0usize,
+        SIGSET_SIZE
+    ) as isize
+        != 0
+    {
+        return 9;
+    }
+    if bk_syscall!(KILL, pid as usize, SIGUSR1) as isize != 0 {
+        return 10;
+    }
+    let mut waiting = 0u64;
+    if bk_syscall!(RT_SIGPENDING, addr_of_mut!(waiting) as usize, SIGSET_SIZE) as isize != 0 {
+        return 11;
+    }
+    if waiting & bit(SIGUSR1) == 0 {
+        return 12 | ((waiting & 0xff) as u32);
+    }
+    unsafe {
+        if RUNS != 0 {
+            return 13;
+        }
+    }
+    if bk_syscall!(
+        RT_SIGPROCMASK,
+        SIG_UNBLOCK,
+        usr1.as_ptr() as usize,
+        0usize,
+        SIGSET_SIZE
+    ) as isize
+        != 0
+    {
+        return 14;
+    }
+    unsafe {
+        if RUNS != 1 {
+            return 15 | ((RUNS as u32) << 8);
+        }
+    }
+
+    // 6. `rt_sigsuspend` waits with a temporary mask: with the signal pending
+    //    and its bit in that mask, the call must come back `EINTR` and the
+    //    handler must have run by then.
+    if bk_syscall!(
+        RT_SIGPROCMASK,
+        SIG_BLOCK,
+        usr1.as_ptr() as usize,
+        0usize,
+        SIGSET_SIZE
+    ) as isize
+        != 0
+    {
+        return 16;
+    }
+    if bk_syscall!(KILL, pid as usize, SIGUSR1) as isize != 0 {
+        return 17;
+    }
+    let empty = 0u64.to_ne_bytes();
+    let suspended = bk_syscall!(RT_SIGSUSPEND, empty.as_ptr() as usize, SIGSET_SIZE) as isize;
+    if suspended != EINTR {
+        return 18 | (((-suspended) as u32 & 0xff) << 8);
+    }
+    unsafe {
+        if RUNS != 2 {
+            return 19 | ((RUNS as u32) << 8);
+        }
+    }
+    // The mask is back to the one that was in place before the suspend, so
+    // one more signal waits instead of running.
+    if bk_syscall!(KILL, pid as usize, SIGUSR1) as isize != 0 {
+        return 20;
+    }
+    unsafe {
+        if RUNS != 2 {
+            return 21 | ((RUNS as u32) << 8);
+        }
+    }
+    if bk_syscall!(RT_SIGPROCMASK, SIG_SETMASK, 0usize, 0usize, SIGSET_SIZE) as isize != 0 {
+        return 22;
+    }
+    unsafe {
+        if RUNS != 3 {
+            return 23 | ((RUNS as u32) << 8);
+        }
+    }
+
+    seed_line(b"sigstack ok\n")
+}
+
 /// `pipe2(2)`, `dup(2)`, `dup3(2)`, `fcntl(2)` and `lseek(2)` — the descriptor
 /// table a shell builds on.
 ///

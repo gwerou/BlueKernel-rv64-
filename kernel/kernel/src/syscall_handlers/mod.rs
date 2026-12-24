@@ -1758,6 +1758,12 @@ syscall_table! {
     // could only be fatal. A C library installs handlers before `main`.
     (RtSigaction, sys_rt_sigaction),
     (RtSigprocmask, sys_rt_sigprocmask),
+    // The rest of the signal table: the alternate stack a `SIGSEGV` handler
+    // needs when the fault *is* the stack, the pending/blocked intersection a
+    // program polls, and the one-wait mask swap that older code still uses.
+    (Sigaltstack, sys_sigaltstack),
+    (RtSigpending, sys_rt_sigpending),
+    (RtSigsuspend, sys_rt_sigsuspend),
     (Kill, sys_kill),
     (Tgkill, sys_tgkill),
     // The descriptor table, as a program sees it. A shell builds every

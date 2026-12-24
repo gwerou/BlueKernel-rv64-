@@ -58,7 +58,10 @@ pub(crate) use sys_exit::sys_exit_group;
 pub(crate) use sys_fd::{sys_dup, sys_dup3, sys_fcntl, sys_lseek, sys_pipe2};
 pub(crate) use sys_link::{sys_linkat, sys_readlinkat, sys_renameat2, sys_symlinkat};
 pub(crate) use sys_path::{sys_faccessat, sys_mkdirat, sys_unlinkat};
-pub(crate) use sys_signal::{sys_kill, sys_rt_sigaction, sys_rt_sigprocmask, sys_tgkill};
+pub(crate) use sys_signal::{
+    sys_kill, sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigsuspend,
+    sys_sigaltstack, sys_tgkill,
+};
 pub(crate) use sys_stat::{sys_fstat, sys_newfstatat};
 pub(crate) use sys_wait::sys_wait4;
 // The time family shares one module for the same reason: one staged copy in,
