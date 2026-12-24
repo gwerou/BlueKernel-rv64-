@@ -30,6 +30,7 @@
 // COUNT: signals ok == 1
 // COUNT: pipes ok == 1
 // COUNT: sigstack ok == 1
+// COUNT: fileio ok == 1
 // COUNT: thread .* user retired == 5
 //
 // SUCCEED-ON-COUNTS rather than ASSERT-SUCC: the payload now has four user
