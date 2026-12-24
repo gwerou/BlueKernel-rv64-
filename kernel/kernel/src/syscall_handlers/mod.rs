@@ -1775,6 +1775,14 @@ syscall_table! {
     (Dup3, sys_dup3),
     (Fcntl, sys_fcntl),
     (Lseek, sys_lseek),
+    // The reading and resizing half of file I/O: the mirror of the `writev`
+    // above, the two positional calls a loader or archive reader needs, and the
+    // resize that lets a program write a placeholder and fill it in later.
+    (Readv, sys_readv),
+    (Pread64, sys_pread64),
+    (Pwrite64, sys_pwrite64),
+    (Truncate, sys_truncate),
+    (Ftruncate, sys_ftruncate),
     // The working directory. Without it a program on this ABI cannot `cd`,
     // cannot ask where it is, and — since `openat` resolved paths from the root
     // only — cannot open a file by a relative name at all.

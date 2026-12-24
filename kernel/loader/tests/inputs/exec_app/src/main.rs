@@ -276,6 +276,10 @@ fn openat_smoke() -> u32 {
     if stacked != 0 {
         return 0x5348_0000 | stacked;
     }
+    let filed = fileio_smoke();
+    if filed != 0 {
+        return 0x4649_0000 | filed;
+    }
     let booted = uefi_smoke();
     if booted != 0 {
         return 0x5545_0000 | booted;
@@ -2190,6 +2194,131 @@ fn bytes_equal(left: &[u8], right: &[u8]) -> bool {
 /// installs handlers for `SIGSEGV`/`SIGBUS`/`SIGCHLD` before `main`, and a table
 /// that cannot install one leaves every fault fatal. So the step installs a
 /// handler, raises the signal at itself, and requires the handler to have run
+/// `readv(2)`, `pread64(2)`, `pwrite64(2)`, `ftruncate(2)` and `truncate(2)`.
+///
+/// `writev` had a number and its mirror did not, so a program could gather a
+/// write into one call and still had to scatter reads by hand; neither
+/// positional call existed, and resizing is what anything that writes a
+/// placeholder and fills it in later needs. This step writes ten bytes, reads
+/// four of them from the middle without moving the offset, overwrites two in
+/// place, scatters the whole file into three buffers, then cuts it short by
+/// descriptor and by name.
+///
+/// `0` means pass; the caller folds a failure into `0x4649_0000 | code`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn fileio_smoke() -> u32 {
+    /// The five calls this step is about, plus what it needs to build the file.
+    const OPENAT: usize = 56;
+    const CLOSE: usize = 57;
+    const LSEEK: usize = 62;
+    const READV: usize = 65;
+    const PREAD64: usize = 67;
+    const PWRITE64: usize = 68;
+    const FTRUNCATE: usize = 46;
+    const TRUNCATE: usize = 45;
+    const UNLINKAT: usize = 35;
+    const AT_FDCWD: isize = -100;
+    const O_CREAT_RDWR: usize = 0o102;
+    const SEEK_SET: usize = 0;
+    const SEEK_END: usize = 2;
+    /// `EINVAL`.
+    const EINVAL: isize = -22;
+
+    /// `struct iovec`: `base`, `len`.
+    #[repr(C)]
+    struct IoVec {
+        base: usize,
+        len: usize,
+    }
+
+    let path = b"/fi-file\0";
+    let fd = bk_syscall!(OPENAT, AT_FDCWD, path.as_ptr(), O_CREAT_RDWR, 0o644usize) as isize;
+    if fd < 0 {
+        return 1 | (((-fd) as u32 & 0xff) << 8);
+    }
+    let fd = fd as usize;
+    let body = b"0123456789";
+
+    // 1. Ten bytes at offset zero.
+    if bk_syscall!(WRITE, fd, body.as_ptr() as usize, 10usize) as isize != 10 {
+        return 2;
+    }
+    let mut buf = [0u8; 16];
+
+    // 2. `pread64` reads the tail without moving the offset.
+    let got = bk_syscall!(PREAD64, fd, buf.as_mut_ptr() as usize, 4usize, 6usize) as isize;
+    if got != 4 || !bytes_equal(&buf[..4], b"6789") {
+        return 3 | ((got as u32 & 0xff) << 8);
+    }
+
+    // 3. `pwrite64` overwrites two bytes in place, and a positional read sees
+    //    them — the offset was never touched by either call.
+    if bk_syscall!(PWRITE64, fd, b"XY".as_ptr() as usize, 2usize, 2usize) as isize != 2 {
+        return 4;
+    }
+    let got = bk_syscall!(PREAD64, fd, buf.as_mut_ptr() as usize, 4usize, 0usize) as isize;
+    if got != 4 || !bytes_equal(&buf[..4], b"01XY") {
+        return 5 | ((got as u32 & 0xff) << 8);
+    }
+
+    // 4. `readv` scatters the whole file into three buffers of 2 + 3 + 5.
+    if bk_syscall!(LSEEK, fd, 0usize, SEEK_SET) as isize != 0 {
+        return 6;
+    }
+    let mut a = [0u8; 2];
+    let mut b = [0u8; 3];
+    let mut c = [0u8; 5];
+    let vecs = [
+        IoVec {
+            base: a.as_mut_ptr() as usize,
+            len: a.len(),
+        },
+        IoVec {
+            base: b.as_mut_ptr() as usize,
+            len: b.len(),
+        },
+        IoVec {
+            base: c.as_mut_ptr() as usize,
+            len: c.len(),
+        },
+    ];
+    let scattered = bk_syscall!(READV, fd, vecs.as_ptr() as usize, vecs.len()) as isize;
+    if scattered != 10 {
+        return 7 | ((scattered as u32 & 0xff) << 8);
+    }
+    if !bytes_equal(&a, b"01") || !bytes_equal(&b, b"XY4") || !bytes_equal(&c, b"56789") {
+        return 8;
+    }
+
+    // 5. Resize by descriptor, and by name: the file ends where it was told to.
+    if bk_syscall!(FTRUNCATE, fd, 4usize) as isize != 0 {
+        return 9;
+    }
+    if bk_syscall!(LSEEK, fd, 0usize, SEEK_END) as isize != 4 {
+        return 10;
+    }
+    let _ = bk_syscall!(CLOSE, fd);
+    if bk_syscall!(TRUNCATE, path.as_ptr() as usize, 7usize) as isize != 0 {
+        return 11;
+    }
+    let reopened = bk_syscall!(OPENAT, AT_FDCWD, path.as_ptr(), 0usize, 0usize) as isize;
+    if reopened < 0 {
+        return 12 | (((-reopened) as u32 & 0xff) << 8);
+    }
+    if bk_syscall!(LSEEK, reopened as usize, 0usize, SEEK_END) as isize != 7 {
+        return 13;
+    }
+    let _ = bk_syscall!(CLOSE, reopened as usize);
+
+    // 6. A negative length is refused rather than wrapped into a huge one.
+    if bk_syscall!(FTRUNCATE, reopened as usize, usize::MAX) as isize != EINVAL {
+        return 14;
+    }
+    let _ = bk_syscall!(UNLINKAT, AT_FDCWD, path.as_ptr(), 0usize);
+
+    seed_line(b"fileio ok\n")
+}
+
 /// `sigaltstack(2)`, `rt_sigpending(2)` and `rt_sigsuspend(2)` — the rest of
 /// the signal table.
 ///
