@@ -260,6 +260,10 @@ fn openat_smoke() -> u32 {
     if replaced != 0 {
         return 0x4558_0000 | replaced;
     }
+    let linked = links_smoke();
+    if linked != 0 {
+        return 0x4c4b_0000 | linked;
+    }
     let booted = uefi_smoke();
     if booted != 0 {
         return 0x5545_0000 | booted;
@@ -1955,6 +1959,217 @@ fn threads_smoke() -> u32 {
         return 15;
     }
     seed_line(b"threads ok\n")
+}
+
+/// `symlinkat(2)`, `readlinkat(2)`, `linkat(2)`, `renameat2(2)` — the path API
+/// a `mv`, an `ln -s` and a `tar -x` are built from.
+///
+/// The interesting parts are the two answers that are *not* "it worked": a
+/// final symlink hard-linked without `AT_SYMLINK_FOLLOW` must be refused rather
+/// than linked through, and `RENAME_NOREPLACE` must be refused rather than
+/// treated as a plain rename. Both are exercised here, because both are cases
+/// where a wrong answer silently edits the caller's filesystem instead of
+/// returning an error.
+///
+/// `0` means pass; the caller folds a failure into `0x4c4b_0000 | code`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn links_smoke() -> u32 {
+    /// The four calls this step is about, plus what it needs to build and
+    /// inspect the files.
+    const OPENAT: usize = 56;
+    const CLOSE: usize = 57;
+    const WRITE: usize = 64;
+    const SYMLINKAT: usize = 36;
+    const LINKAT: usize = 37;
+    const READLINKAT: usize = 78;
+    const RENAMEAT2: usize = 276;
+    const UNLINKAT: usize = 35;
+    const FACESSAT: usize = 48;
+    const AT_FDCWD: isize = -100;
+    const O_CREAT_RDWR: usize = 0o102;
+    const AT_SYMLINK_FOLLOW: usize = 0x400;
+    /// What the target of the symlink says, and what a two-byte read of it
+    /// must come back with.
+    const TARGET: &[u8] = b"/bl-link\0";
+    const TARGET_PREFIX: &[u8] = b"/b";
+    /// `ENOENT`, `EEXIST`, `EINVAL`, `ENOTSUP`, all Linux numbers.
+    const ENOENT: isize = -2;
+    const EEXIST: isize = -17;
+    const EINVAL: isize = -22;
+    const ENOTSUP: isize = -95;
+
+    let file = b"/bl-link\0";
+    let sym = b"/bl-sym\0";
+    let hard = b"/bl-hard\0";
+    let through = b"/bl-through\0";
+    let moved = b"/bl-moved\0";
+
+    // 1. A real file to point at and to link.
+    let fd = bk_syscall!(OPENAT, AT_FDCWD, file.as_ptr(), O_CREAT_RDWR, 0o644usize) as isize;
+    if fd < 0 {
+        return 1 | (((-fd) as u32 & 0xff) << 8);
+    }
+    let wrote = bk_syscall!(WRITE, fd as usize, b"lk".as_ptr() as usize, 2usize) as isize;
+    let _ = bk_syscall!(CLOSE, fd as usize);
+    if wrote != 2 {
+        return 2 | (((-wrote) as u32 & 0xff) << 8);
+    }
+
+    // 2. A symlink whose target is stored exactly as written.
+    let linked = bk_syscall!(SYMLINKAT, TARGET.as_ptr(), AT_FDCWD, sym.as_ptr()) as isize;
+    if linked != 0 {
+        return 3 | (((-linked) as u32 & 0xff) << 8);
+    }
+    let mut buf = [0u8; 32];
+    let read = bk_syscall!(
+        READLINKAT,
+        AT_FDCWD,
+        sym.as_ptr(),
+        buf.as_mut_ptr() as usize,
+        buf.len()
+    ) as isize;
+    if read != TARGET.len() as isize - 1 {
+        return 4 | (((-read) as u32 & 0xff) << 8);
+    }
+    if !bytes_equal(&buf[..read as usize], b"/bl-link") {
+        return 5;
+    }
+    // Truncation: Linux copies `bufsiz` bytes and returns the count, with no
+    // terminator, so a caller can tell it was short by comparing the two.
+    let short = bk_syscall!(
+        READLINKAT,
+        AT_FDCWD,
+        sym.as_ptr(),
+        buf.as_mut_ptr() as usize,
+        TARGET_PREFIX.len()
+    ) as isize;
+    if short != TARGET_PREFIX.len() as isize {
+        return 6 | (((-short) as u32 & 0xff) << 8);
+    }
+    if !bytes_equal(&buf[..short as usize], TARGET_PREFIX) {
+        return 7;
+    }
+    // A path that is not a symlink is `EINVAL`, not an empty answer.
+    let wrong_kind = bk_syscall!(
+        READLINKAT,
+        AT_FDCWD,
+        file.as_ptr(),
+        buf.as_mut_ptr() as usize,
+        buf.len()
+    ) as isize;
+    if wrong_kind != EINVAL {
+        return 8 | (((-wrong_kind) as u32 & 0xff) << 8);
+    }
+
+    // 3. A hard link: a second name for the same inode, so the second create is
+    //    the same file and the *third* is `EEXIST`.
+    let hard_linked = bk_syscall!(
+        LINKAT,
+        AT_FDCWD,
+        file.as_ptr(),
+        AT_FDCWD,
+        hard.as_ptr(),
+        0usize
+    ) as isize;
+    if hard_linked != 0 {
+        return 9 | (((-hard_linked) as u32 & 0xff) << 8);
+    }
+    let again = bk_syscall!(
+        LINKAT,
+        AT_FDCWD,
+        file.as_ptr(),
+        AT_FDCWD,
+        hard.as_ptr(),
+        0usize
+    ) as isize;
+    if again != EEXIST {
+        return 10 | (((-again) as u32 & 0xff) << 8);
+    }
+
+    // 4. The two answers about a final symlink. With the flag, the target is
+    //    linked; without it, Linux would link the symlink itself, which this
+    //    kernel's `link` cannot do — and it says so instead of linking through.
+    let followed = bk_syscall!(
+        LINKAT,
+        AT_FDCWD,
+        sym.as_ptr(),
+        AT_FDCWD,
+        through.as_ptr(),
+        AT_SYMLINK_FOLLOW
+    ) as isize;
+    if followed != 0 {
+        return 11 | (((-followed) as u32 & 0xff) << 8);
+    }
+    let not_followed = bk_syscall!(
+        LINKAT,
+        AT_FDCWD,
+        sym.as_ptr(),
+        AT_FDCWD,
+        moved.as_ptr(),
+        0usize
+    ) as isize;
+    if not_followed != ENOTSUP {
+        return 12 | (((-not_followed) as u32 & 0xff) << 8);
+    }
+
+    // 5. Rename, and the variant that must not be answered as one.
+    let renamed = bk_syscall!(
+        RENAMEAT2,
+        AT_FDCWD,
+        hard.as_ptr(),
+        AT_FDCWD,
+        moved.as_ptr(),
+        0usize
+    ) as isize;
+    if renamed != 0 {
+        return 13 | (((-renamed) as u32 & 0xff) << 8);
+    }
+    if bk_syscall!(FACESSAT, AT_FDCWD, hard.as_ptr(), 0usize, 0usize) as isize != ENOENT {
+        return 14;
+    }
+    if bk_syscall!(FACESSAT, AT_FDCWD, moved.as_ptr(), 0usize, 0usize) as isize != 0 {
+        return 15;
+    }
+    // `RENAME_NOREPLACE` (1): answering it with a plain rename would overwrite
+    // whatever the target already was.
+    let no_replace = bk_syscall!(
+        RENAMEAT2,
+        AT_FDCWD,
+        moved.as_ptr(),
+        AT_FDCWD,
+        file.as_ptr(),
+        1usize
+    ) as isize;
+    if no_replace != EINVAL {
+        return 16 | (((-no_replace) as u32 & 0xff) << 8);
+    }
+
+    // 6. Put the filesystem back the way it was found.
+    let leftovers: [&[u8]; 5] = [moved, through, hard, sym, file];
+    for path in leftovers {
+        let _ = bk_syscall!(UNLINKAT, AT_FDCWD, path.as_ptr(), 0usize);
+    }
+    let marked = seed_line(b"links ok\n");
+    if marked != 0 {
+        return 17 | ((marked as u32 & 0xff) << 8);
+    }
+    0
+}
+
+/// Byte-wise equality, because a slice `==` links `memcmp`.
+#[cfg(all(target_arch = "riscv64", linux_abi_payload))]
+fn bytes_equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Marker a re-executed image looks for, and deletes before it reports.

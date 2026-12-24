@@ -50,6 +50,11 @@ fn to_linux(native: i32) -> isize {
         libc::EMULTIHOP => 72,
         libc::EBADMSG => 74,
         libc::ENOSYS => 38,
+        // `EOPNOTSUPP` is 95 in both tables, but newlib's `ENOTSUP` is 134
+        // while Linux's `EOPNOTSUPP` — its `ENOTSUP` — is 95. A handler that
+        // says "not supported" with the first spelling was handing a Linux
+        // program an undefined number.
+        libc::ENOTSUP => 95,
         libc::ENOTEMPTY => 39,
         libc::ENAMETOOLONG => 36,
         libc::ELOOP => 40,
@@ -116,6 +121,9 @@ mod tests {
         // 116 is `ESTALE` on Linux, which is what a futex timeout used to look
         // like.
         assert_eq!(to_linux(libc::ESTALE), 116);
+        // The other spelling of "not supported": 134 here, 95 there.
+        assert_eq!(to_linux(libc::ENOTSUP), 95);
+        assert_eq!(to_linux(libc::EOPNOTSUPP), 95);
     }
 
     #[test]
