@@ -228,6 +228,12 @@ pub fn close(fd: i32) -> i32 {
 }
 
 /// Read from a file
+/// Read into a user buffer (`read(2)`).
+///
+/// `buf` is a user address: RV64 runs the kernel in M-mode with no `satp`, so
+/// the bytes take a page-sized hop through kernel memory on the way out. A
+/// caller with no user space (an app thread passing its own buffer) is reached
+/// directly, which is what [`stage_through`] decides.
 pub fn read(fd: i32, buf: *mut u8, count: usize) -> isize {
     if buf.is_null() {
         return -libc::EINVAL as isize;
@@ -245,11 +251,7 @@ pub fn read(fd: i32, buf: *mut u8, count: usize) -> isize {
         }
     };
 
-    let slice = unsafe { slice::from_raw_parts_mut(buf, count) };
-    match file_ops.read(slice) {
-        Ok(n) => n as isize,
-        Err(e) => e.to_errno() as isize,
-    }
+    stage_through(&file_ops, buf as usize, count, false)
 }
 
 /// Read into a kernel buffer the caller owns.
@@ -274,7 +276,10 @@ pub fn read_into(fd: i32, dst: &mut [u8]) -> isize {
     }
 }
 
-/// Write to a file
+/// Write from a user buffer (`write(2)`).
+///
+/// The mirror image of [`read`]: the bytes hop in through kernel memory, and a
+/// caller without a user space is reached directly.
 pub fn write(fd: i32, buf: *const u8, count: usize) -> isize {
     if buf.is_null() {
         return -libc::EINVAL as isize;
@@ -292,11 +297,7 @@ pub fn write(fd: i32, buf: *const u8, count: usize) -> isize {
         }
     };
 
-    let slice = unsafe { slice::from_raw_parts(buf, count) };
-    match file_ops.write(slice) {
-        Ok(n) => n as isize,
-        Err(e) => e.to_errno() as isize,
-    }
+    stage_through(&file_ops, buf as usize, count, true)
 }
 
 /// Positional read (`pread(2)`): read at `offset` without moving the shared

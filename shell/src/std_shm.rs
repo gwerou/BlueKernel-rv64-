@@ -26,10 +26,11 @@
 //!   back through the second, so the leaves really point at one run of frames;
 //! * `std shm zero 1` — the object starts zeroed, which is what a client
 //!   assumes about a fresh pool;
-//! `read(2)`/`write(2)` on the descriptor are not exercised here: filling a
-//! user buffer still goes through the syscall's raw pointer, and the general
-//! staging every descriptor benefits from is a separate change. Pixels travel
-//! through the mapping, which is the path this test is about.
+//! * `std shm read 0x...` — `read(2)` on the descriptor returns the bytes the
+//!   mapping holds, so the file view and the mapping are one object rather
+//!   than two copies, and the syscall's user buffer really is reachable.
+
+use std::io::Read;
 
 // Nothing here names `librs`: the C layer `std` calls lives there, so the crate
 // has to be in the link even though no item of it is referenced.
@@ -99,5 +100,18 @@ fn main() {
     assert_eq!(second, !PATTERN, "shared a->b second page");
     println!("std shm shared {:#x}", first);
 
+    // --- the descriptor sees the same bytes --------------------------------
+    // `read(2)` fills a user buffer through the kernel's page walk, so agreeing
+    // with the mapping means both views name one object.
+    let mut file = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    let mut head = [0u8; 4];
+    file.read_exact(&mut head).expect("read shm");
+    let from_file = u32::from_le_bytes(head);
+    assert_eq!(from_file, PATTERN, "file view");
+    println!("std shm read {:#x}", from_file);
+
+    // Keep the descriptor: dropping it would close the object under the
+    // mappings this program still holds.
+    core::mem::forget(file);
     println!("std shm done");
 }
