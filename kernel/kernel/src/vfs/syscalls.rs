@@ -25,7 +25,7 @@ use crate::{
         utils::SeekFrom,
     },
 };
-use alloc::{slice, string::String, sync::Arc};
+use alloc::{slice, string::String, sync::Arc, vec, vec::Vec};
 use blueos_infra::no_let_underscore::IgnoreResult;
 use core::{
     ffi::{c_char, c_int, c_ulong, c_void, CStr},
@@ -535,6 +535,322 @@ fn stage_through(ops: &Arc<dyn FileOps>, addr: usize, len: usize, to_file: bool)
         }
     }
     done as isize
+}
+
+// --- Ancillary data (`SCM_RIGHTS`) ---------------------------------------
+//
+// A Wayland client hands its `wl_shm` pool to the compositor as a descriptor in
+// the ancillary data of a `sendmsg(2)`. The ABI is a run of `cmsghdr`s; the
+// numbers inside are only meaningful in the table of the process that installs
+// them, so the socket carries kernel objects and the receiver allocates its own
+// numbers.
+
+/// `SOL_SOCKET`.
+const SOL_SOCKET: c_int = 1;
+/// `SCM_RIGHTS`.
+const SCM_RIGHTS: c_int = 1;
+/// `MSG_CTRUNC`: the caller's control buffer was too small for what arrived.
+const MSG_CTRUNC: c_int = 0x8;
+/// `cmsghdr` on LP64: `size_t` length, then level and type.
+const CMSG_HEADER: usize = 16;
+
+/// Pad a control-message length to the ABI's alignment.
+const fn cmsg_align(len: usize) -> usize {
+    (len + 7) & !7
+}
+
+/// Largest payload one `sendmsg`/`recvmsg` moves, matching the socket queue.
+const MSG_MAX_IO: usize = 4096;
+
+/// Read a plain value out of the caller's address space.
+///
+/// The syscall entry receives user pointers for the message header, the iovec
+/// array and the control buffer; all three are copied in before use, because a
+/// kernel load cannot resolve a user address on RV64.
+fn read_user<T: Copy>(root: Option<usize>, at: usize) -> Option<T> {
+    if at == 0 {
+        return None;
+    }
+    let mut value = core::mem::MaybeUninit::<T>::uninit();
+    let mut bytes = unsafe {
+        slice::from_raw_parts_mut(value.as_mut_ptr() as *mut u8, core::mem::size_of::<T>())
+    };
+    let copied = match root {
+        Some(root) => crate::mm::user_access::copy_from_user(root, &mut bytes, at).is_ok(),
+        // No user space: the caller is a kernel thread and the address is its
+        // own buffer.
+        None => {
+            unsafe { copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr(), bytes.len()) };
+            true
+        }
+    };
+    if !copied {
+        return None;
+    }
+    Some(unsafe { value.assume_init() })
+}
+
+/// Write a plain value into the caller's address space.
+fn write_user<T: Copy>(root: Option<usize>, at: usize, value: &T) -> bool {
+    if at == 0 {
+        return false;
+    }
+    let bytes =
+        unsafe { slice::from_raw_parts(value as *const T as *const u8, core::mem::size_of::<T>()) };
+    match root {
+        Some(root) => crate::mm::user_access::copy_to_user(root, at, bytes).is_ok(),
+        None => {
+            unsafe { copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+            true
+        }
+    }
+}
+
+/// Descriptor for `fd`, or `None` when it is not open.
+fn fd_ops(fd: c_int) -> Option<Arc<dyn FileOps>> {
+    current_fd!(fd_manager, err: None);
+    fd_manager.get_file_ops(fd)
+}
+
+/// The `SCM_RIGHTS` descriptors named in a control buffer, duplicated into
+/// standalone objects.
+///
+/// A duplicated descriptor is what the sender meant: if it closes its own copy
+/// after sending, the receiver still holds a working one.
+fn collect_rights(
+    root: Option<usize>,
+    control: *mut c_void,
+    len: usize,
+) -> Result<Vec<Arc<dyn FileOps>>, Error> {
+    let mut out = Vec::new();
+    if control.is_null() || len < CMSG_HEADER {
+        return Ok(out);
+    }
+    let mut raw = vec![0u8; len];
+    let copied = match root {
+        Some(root) => {
+            crate::mm::user_access::copy_from_user(root, &mut raw, control as usize).is_ok()
+        }
+        None => {
+            unsafe { copy_nonoverlapping(control as *const u8, raw.as_mut_ptr(), len) };
+            true
+        }
+    };
+    if !copied {
+        return Err(code::EFAULT);
+    }
+    let mut at = 0usize;
+    while at + CMSG_HEADER <= len {
+        let header_len =
+            u64::from_ne_bytes(raw[at..at + 8].try_into().unwrap_or_default()) as usize;
+        let level = i32::from_ne_bytes(raw[at + 8..at + 12].try_into().unwrap_or_default());
+        let kind = i32::from_ne_bytes(raw[at + 12..at + 16].try_into().unwrap_or_default());
+        if header_len < CMSG_HEADER || at + header_len > len {
+            break;
+        }
+        if level == SOL_SOCKET && kind == SCM_RIGHTS {
+            let payload = &raw[at + CMSG_HEADER..at + header_len];
+            for number in payload.chunks_exact(4) {
+                let fd = i32::from_ne_bytes(number.try_into().unwrap_or_default());
+                let Some(ops) = fd_ops(fd) else {
+                    return Err(code::EBADF);
+                };
+                out.push(ops.dup(false).map_err(|_| code::EMFILE)?);
+            }
+        }
+        at += cmsg_align(header_len);
+    }
+    Ok(out)
+}
+
+/// The iovec array of a message, copied into kernel memory.
+fn read_iovecs(
+    root: Option<usize>,
+    base: *mut libc::iovec,
+    count: c_int,
+) -> Result<Vec<libc::iovec>, Error> {
+    if count <= 0 || base.is_null() {
+        return Ok(Vec::new());
+    }
+    if count as usize > 64 {
+        return Err(code::EINVAL);
+    }
+    let mut iovs = Vec::with_capacity(count as usize);
+    for index in 0..count as usize {
+        let at = base as usize + index * core::mem::size_of::<libc::iovec>();
+        let Some(iov) = read_user::<libc::iovec>(root, at) else {
+            return Err(code::EFAULT);
+        };
+        iovs.push(iov);
+    }
+    Ok(iovs)
+}
+
+/// `sendmsg(2)` on a local socket pair, or `None` when `fd` is not one.
+///
+/// Gathers the iovecs into one buffer, turns any `SCM_RIGHTS` descriptors into
+/// kernel objects, and hands both to the socket.
+pub fn sendmsg_local(fd: c_int, message: *const libc::msghdr, flags: c_int) -> Option<isize> {
+    if message.is_null() {
+        return None;
+    }
+    let ops = fd_ops(fd)?;
+    if !ops.is_local_socket() {
+        return None;
+    }
+    if flags & !LOCAL_SEND_FLAGS != 0 {
+        return Some(-libc::EOPNOTSUPP as isize);
+    }
+    let root = crate::mm::user_access::current_root().ok();
+    let Some(msg) = read_user::<libc::msghdr>(root, message as usize) else {
+        return Some(-libc::EFAULT as isize);
+    };
+    let iovs = match read_iovecs(root, msg.msg_iov, msg.msg_iovlen) {
+        Ok(iovs) => iovs,
+        Err(e) => return Some(e.to_errno() as isize),
+    };
+    let mut data = Vec::new();
+    for iov in iovs {
+        if iov.iov_len == 0 {
+            continue;
+        }
+        let room = MSG_MAX_IO.saturating_sub(data.len());
+        if room == 0 {
+            return Some(-libc::EMSGSIZE as isize);
+        }
+        let want = core::cmp::min(iov.iov_len, room);
+        let mut chunk = vec![0u8; want];
+        let staged = match root {
+            Some(root) => {
+                crate::mm::user_access::copy_from_user(root, &mut chunk, iov.iov_base as usize)
+                    .is_ok()
+            }
+            None => {
+                unsafe { copy_nonoverlapping(iov.iov_base as *const u8, chunk.as_mut_ptr(), want) };
+                true
+            }
+        };
+        if !staged {
+            return Some(-libc::EFAULT as isize);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    let fds = match collect_rights(root, msg.msg_control, msg.msg_controllen) {
+        Ok(fds) => fds,
+        Err(e) => return Some(e.to_errno() as isize),
+    };
+    match ops.send_with_control(&data, fds) {
+        Some(Ok(n)) => Some(n as isize),
+        Some(Err(e)) => Some(e.to_errno() as isize),
+        None => None,
+    }
+}
+
+/// `recvmsg(2)` on a local socket pair, or `None` when `fd` is not one.
+///
+/// Reads one message, scatters it over the iovecs, and installs whatever
+/// descriptors came with it into the caller's table — the numbers the caller
+/// sees are its own, not the sender's.
+pub fn recvmsg_local(fd: c_int, message: *mut libc::msghdr, flags: c_int) -> Option<isize> {
+    if message.is_null() {
+        return None;
+    }
+    let ops = fd_ops(fd)?;
+    if !ops.is_local_socket() {
+        return None;
+    }
+    if flags & !LOCAL_SEND_FLAGS != 0 {
+        return Some(-libc::EOPNOTSUPP as isize);
+    }
+    let root = crate::mm::user_access::current_root().ok();
+    let Some(mut msg) = read_user::<libc::msghdr>(root, message as usize) else {
+        return Some(-libc::EFAULT as isize);
+    };
+    let iovs = match read_iovecs(root, msg.msg_iov, msg.msg_iovlen) {
+        Ok(iovs) => iovs,
+        Err(e) => return Some(e.to_errno() as isize),
+    };
+    let room: usize = iovs
+        .iter()
+        .map(|iov| iov.iov_len)
+        .fold(0usize, |sum, len| sum.saturating_add(len));
+    let mut buf = vec![0u8; core::cmp::min(room, MSG_MAX_IO)];
+    let (n, fds) = match ops.recv_with_control(&mut buf) {
+        Some(Ok(pair)) => pair,
+        Some(Err(e)) => return Some(e.to_errno() as isize),
+        None => return None,
+    };
+
+    // Scatter: each iovec takes the next slice, stopping where the message did.
+    let mut done = 0usize;
+    for iov in &iovs {
+        if done >= n || iov.iov_len == 0 {
+            break;
+        }
+        let want = core::cmp::min(iov.iov_len, n - done);
+        let chunk = &buf[done..done + want];
+        let staged = match root {
+            Some(root) => {
+                crate::mm::user_access::copy_to_user(root, iov.iov_base as usize, chunk).is_ok()
+            }
+            None => {
+                unsafe { copy_nonoverlapping(chunk.as_ptr(), iov.iov_base as *mut u8, want) };
+                true
+            }
+        };
+        if !staged {
+            return Some(-libc::EFAULT as isize);
+        }
+        done += want;
+    }
+
+    // Control: install the descriptors under the caller's own numbers.
+    msg.msg_controllen = 0;
+    if !fds.is_empty() {
+        let numbers: Vec<c_int> = {
+            current_fd!(mut fd_manager, err: Vec::new());
+            fds.into_iter()
+                .map(|ops| fd_manager.alloc_fd(ops))
+                .collect()
+        };
+        let need = cmsg_align(CMSG_HEADER + numbers.len() * 4);
+        let room = msg.msg_control as usize != 0 && msg.msg_controllen as usize >= need;
+        if room {
+            let mut control = vec![0u8; need];
+            control[..8].copy_from_slice(&(CMSG_HEADER + numbers.len() * 4).to_ne_bytes());
+            control[8..12].copy_from_slice(&SOL_SOCKET.to_ne_bytes());
+            control[12..16].copy_from_slice(&SCM_RIGHTS.to_ne_bytes());
+            for (index, number) in numbers.iter().enumerate() {
+                let at = CMSG_HEADER + index * 4;
+                control[at..at + 4].copy_from_slice(&number.to_ne_bytes());
+            }
+            let staged = match root {
+                Some(root) => {
+                    crate::mm::user_access::copy_to_user(root, msg.msg_control as usize, &control)
+                        .is_ok()
+                }
+                None => {
+                    unsafe {
+                        copy_nonoverlapping(control.as_ptr(), msg.msg_control as *mut u8, need)
+                    };
+                    true
+                }
+            };
+            if staged {
+                msg.msg_controllen = need as libc::socklen_t;
+            } else {
+                msg.msg_flags |= MSG_CTRUNC;
+            }
+        } else {
+            // No buffer, or one too small: the ABI reports truncation rather
+            // than losing the descriptors silently.
+            msg.msg_flags |= MSG_CTRUNC;
+        }
+    }
+    if !write_user(root, message as usize, &msg) {
+        return Some(-libc::EFAULT as isize);
+    }
+    Some(done as isize)
 }
 
 pub fn ioctl(fd: c_int, request: c_ulong, arg: *mut c_void) -> c_int {

@@ -1418,12 +1418,22 @@ define_syscall_handler!(
 
 define_syscall_handler!(
     sendmsg(sockfd: c_int, message: *const msghdr, flags: c_int) -> c_ssize_t {
+        // A local pair may carry `SCM_RIGHTS` descriptors, which only this
+        // layer can turn into kernel objects; anything else is the TCP stack's.
+        #[cfg(enable_vfs)]
+        if let Some(sent) = vfs_syscalls::sendmsg_local(sockfd, message, flags) {
+            return sent as c_ssize_t;
+        }
         net_syscalls::sendmsg(sockfd, message, flags)
     }
 );
 
 define_syscall_handler!(
     recvmsg(sockfd: c_int, message: *mut msghdr, flags: c_int) -> c_ssize_t {
+        #[cfg(enable_vfs)]
+        if let Some(got) = vfs_syscalls::recvmsg_local(sockfd, message, flags) {
+            return got as c_ssize_t;
+        }
         net_syscalls::recvmsg(sockfd, message, flags)
     }
 );

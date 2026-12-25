@@ -1,0 +1,25 @@
+// TOTAL-TIMEOUT: 240
+// NEWLINE-TIMEOUT: 120
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
+// ASSERT-FAIL: user .* — killing process
+// ASSERT-FAIL: execve: loader pipeline failed
+// ASSERT-FAIL: Unknown command
+// COUNT: Hello, shell! == 1
+// COUNT: std rights fd [0-9]+ == 1
+// COUNT: std rights sent 4 == 1
+// COUNT: std rights data pool == 1
+// COUNT: std rights got [0-9]+ == 1
+// COUNT: std rights payload shared-pixels == 1
+// COUNT: std rights done == 1
+// SEND-AFTER: Hello, shell! :: /bin/std-rights\r
+//
+// A `std` program sending one `memfd` over an `AF_UNIX` pair as `SCM_RIGHTS`
+// ancillary data and reading it back on the other side: the descriptor becomes
+// a kernel object in the sender's call and a fresh number in the receiver's
+// table, so what arrives is the same object rather than a number that happens
+// to be valid. That seam is how a `wl_shm` pool reaches a compositor.
+//
+// Prose goes last on purpose: the directive parser stops at the first line it
+// does not recognise.

@@ -222,6 +222,30 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     ]
   }
 
+  # `/bin/std-rights`: a `memfd` sent over a socket pair in `SCM_RIGHTS` data
+  # and read back on the other side — the way a `wl_shm` pool reaches the
+  # compositor.
+  build_rust("std_rights_user") {
+    crate_type = "bin"
+    sources = [ "src/std_rights.rs" ]
+    deps = [
+      "//libs/libc",
+      "//libs/librs:crt1",
+      "//libs/librs:librs_swi",
+    ]
+    configs += [ "//build/boards/${board}:app_config" ]
+    linker_script = "link.x"
+    rustflags = [
+      "-Cpanic=abort",
+      "-Crelocation-model=static",
+      "-Clink-arg=-Wl,-static",
+      "-Clink-arg=-Wl,--no-pie",
+      "-Clink-arg=-nostartfiles",
+      "-Clink-arg=-Wl,-u,_start",
+      "-Clink-arg=-Wl,-e,_start",
+    ]
+  }
+
   # Interactive framebuffer/input test console shipped as `/bin/fb-paint`: it
   # `open`s `/dev/fb0`, reads live geometry with `FBIOGET_*`, maps the scanout
   # with `MAP_SHARED`, draws the real-parameter dashboard/pages with a software
@@ -391,6 +415,13 @@ if (filter_include(board_features, [ "user_shell" ]) != [] &&
   run_qemu_check("run_std_shm_check") {
     runner = ":shell_solo_runner"
     checker = "tests/std_shm.checker"
+  }
+
+  # The same image driving `/bin/std-rights`: one descriptor handed over a
+  # socket, installed under the receiver's own number.
+  run_qemu_check("run_std_rights_check") {
+    runner = ":shell_solo_runner"
+    checker = "tests/std_rights.checker"
   }
 
   run_qemu_check("run_shell_solo_small_check") {
