@@ -40,6 +40,15 @@ fn main() {
     let probe = [0u8; 4];
     println!("std sock start {:p}", probe.as_ptr());
 
+    // Straight to the C entry first: this tells the kernel path apart from
+    // whatever `UnixStream` builds on top of it.
+    unsafe extern "C" {
+        fn socketpair(domain: i32, type_: i32, protocol: i32, sv: *mut i32) -> i32;
+    }
+    let mut raw = [-1i32; 2];
+    let rc = unsafe { socketpair(1, 1, 0, raw.as_mut_ptr()) };
+    println!("std sock raw rc={} fds={:?}", rc, raw);
+
     let (mut a, mut b) = UnixStream::pair().expect("UnixStream::pair");
 
     a.write_all(b"ping").expect("write a->b");
