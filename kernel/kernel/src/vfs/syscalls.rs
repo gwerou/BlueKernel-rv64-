@@ -493,7 +493,7 @@ fn read_user_bytes(at: usize, dst: &mut [u8]) -> bool {
 /// Only the pathname form is understood: an abstract name (one that starts
 /// with NUL) has no entry in this layer's table, and reporting that plainly is
 /// better than binding a name nothing can reach.
-fn sockaddr_un_path(addr: *const u8, len: usize) -> Result<String, Error> {
+fn sockaddr_un_path(addr: *const u8, len: usize) -> Result<(String, bool), Error> {
     if addr.is_null() {
         return Err(code::EFAULT);
     }
@@ -509,9 +509,14 @@ fn sockaddr_un_path(addr: *const u8, len: usize) -> Result<String, Error> {
     // `u16`) at offset 0; the BSD-derived one stores a length byte followed by
     // a one byte family. Both keep `sun_path` at the same offset, so accept
     // either spelling instead of rejecting a caller that uses the other one.
-    let linux_family = u16::from_ne_bytes([raw[0], raw[1]]) as c_int;
-    let short_family = raw[1] as c_int;
-    if linux_family != libc::AF_UNIX && short_family != libc::AF_UNIX {
+    let wide_family = u16::from_ne_bytes([raw[0], raw[1]]) as c_int;
+    let short_header = wide_family != libc::AF_UNIX;
+    let family = if short_header {
+        raw[1] as c_int
+    } else {
+        wide_family
+    };
+    if family != libc::AF_UNIX {
         return Err(code::EINVAL);
     }
     let path = &raw[SOCKADDR_UN_PATH_OFFSET..len];
@@ -523,7 +528,7 @@ fn sockaddr_un_path(addr: *const u8, len: usize) -> Result<String, Error> {
         return Err(code::EINVAL);
     }
     let path = core::str::from_utf8(&path[..end]).map_err(|_| code::EILSEQ)?;
-    Ok(String::from(path))
+    Ok((String::from(path), short_header))
 }
 
 /// Descriptor for `fd` when it is a nameable `AF_UNIX` socket.
@@ -563,8 +568,8 @@ pub fn unix_bind(fd: c_int, addr: *const u8, len: usize) -> Option<c_int> {
     let ops = unix_socket_ops(fd)?;
     Some(
         match (|| -> Result<(), Error> {
-            let path = sockaddr_un_path(addr, len)?;
-            ops.bind_path(&path)
+            let (path, short_header) = sockaddr_un_path(addr, len)?;
+            ops.bind_path(&path, short_header)
         })() {
             Ok(()) => 0,
             Err(err) => err.to_errno(),
@@ -577,8 +582,8 @@ pub fn unix_connect(fd: c_int, addr: *const u8, len: usize) -> Option<c_int> {
     let ops = unix_socket_ops(fd)?;
     Some(
         match (|| -> Result<(), Error> {
-            let path = sockaddr_un_path(addr, len)?;
-            ops.connect_path(&path)
+            let (path, short_header) = sockaddr_un_path(addr, len)?;
+            ops.connect_path(&path, short_header)
         })() {
             Ok(()) => 0,
             Err(err) => err.to_errno(),
@@ -599,7 +604,9 @@ pub fn unix_listen(fd: c_int, backlog: c_int) -> Option<c_int> {
 ///
 /// The new descriptor is installed here, so the number the client sees is its
 /// own; the peer address is reported as a bare `AF_UNIX` family, because a
-/// client that bound no name has none to report.
+/// client that bound no name has none to report. The family goes back in the
+/// header spelling this caller used on `bind(2)`, so a reader that checks
+/// `sun_family` sees what it wrote.
 pub fn unix_accept(fd: c_int, addr: *mut u8, len: *mut u32) -> Option<c_int> {
     let ops = unix_socket_ops(fd)?;
     let accepted = match ops.accept_peer() {
@@ -614,8 +621,13 @@ pub fn unix_accept(fd: c_int, addr: *mut u8, len: *mut u32) -> Option<c_int> {
         let root = crate::mm::user_access::current_root().ok();
         let capacity = read_user::<u32>(root, len as usize).unwrap_or(0) as usize;
         if capacity >= SOCKADDR_UN_PATH_OFFSET {
-            let mut family = [0u8; SOCKADDR_UN_PATH_OFFSET];
-            family.copy_from_slice(&(libc::AF_UNIX as u16).to_ne_bytes());
+            let family_num = libc::AF_UNIX as u16;
+            let family = if ops.short_sockaddr_header() {
+                // A length byte, then the one byte family.
+                [SOCKADDR_UN_LEN as u8, family_num as u8]
+            } else {
+                family_num.to_ne_bytes()
+            };
             let wrote = match root {
                 Some(root) => {
                     crate::mm::user_access::copy_to_user(root, addr as usize, &family).is_ok()
