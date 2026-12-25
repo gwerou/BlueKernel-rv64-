@@ -310,9 +310,9 @@ if (_initramfs_enabled) {
   _std_shm_elf_label = "//shell:std_shm_user"
   _std_shm_elf_path =
       get_label_info(_std_shm_elf_label, "root_out_dir") + "/bin/std_shm_user"
-  _std_rights_elf_label = "//shell:std_rights_user"
-  _std_rights_elf_path =
-      get_label_info(_std_rights_elf_label, "root_out_dir") + "/bin/std_rights_user"
+  _rights_elf_label = "//shell:std_rights_user"
+  _rights_elf_path =
+      get_label_info(_rights_elf_label, "root_out_dir") + "/bin/std_rights_user"
   _std_sock_elf_label = "//shell:std_sock_user"
   _std_sock_elf_path =
       get_label_info(_std_sock_elf_label, "root_out_dir") + "/bin/std_sock_user"
@@ -328,7 +328,7 @@ if (_initramfs_enabled) {
       _rng_elf_path,
       _abi_elf_path,
       _std_elf_path,
-      _std_rights_elf_path,
+      _rights_elf_path,
       _std_shm_elf_path,
       _std_sock_elf_path,
     ]
@@ -339,7 +339,7 @@ if (_initramfs_enabled) {
       _rng_elf_label,
       _shell_elf_label,
       _std_elf_label,
-      _std_rights_elf_label,
+      _rights_elf_label,
       _std_shm_elf_label,
       _std_sock_elf_label,
     ]
@@ -365,7 +365,7 @@ if (_initramfs_enabled) {
       "--file",
       "/bin/std-shm=" + rebase_path(_std_shm_elf_path),
       "--file",
-      "/bin/std-rights=" + rebase_path(_std_rights_elf_path),
+      "/bin/std-rights=" + rebase_path(_rights_elf_path),
     ]
   }
 
