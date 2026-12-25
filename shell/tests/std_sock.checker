@@ -8,6 +8,7 @@
 // ASSERT-FAIL: Unknown command
 // COUNT: Hello, shell! == 1
 // COUNT: std sock start 0x[0-9a-f]+ == 1
+// COUNT: std sock raw rc=0 == 1
 // COUNT: std sock ok ping == 1
 // COUNT: std sock echo pong == 1
 // COUNT: std sock eof 0 == 1

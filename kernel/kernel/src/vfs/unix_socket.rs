@@ -128,6 +128,7 @@ impl UnixEnd {
 
 impl FileOps for UnixEnd {
     fn read(&self, buf: &mut [u8]) -> Result<usize, Error> {
+        crate::kearly_println!("unix read: len={}", buf.len());
         if buf.is_empty() {
             return Ok(0);
         }
@@ -158,17 +159,12 @@ impl FileOps for UnixEnd {
             if self.is_nonblock() {
                 return Err(code::EAGAIN);
             }
-            crate::kearly_println!(
-                "sock read: side_a={} inbox empty peer_open={} waiting",
-                self.side == Side::A,
-                peer_open
-            );
             scheduler::yield_me();
         }
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, Error> {
-        crate::kearly_println!("sock write enter: len={}", buf.len());
+        crate::kearly_println!("unix write: len={}", buf.len());
         if buf.is_empty() {
             return Ok(0);
         }
@@ -195,12 +191,6 @@ impl FileOps for UnixEnd {
             if self.is_nonblock() {
                 return Err(code::EAGAIN);
             }
-            crate::kearly_println!(
-                "sock write: side_a={} full peer_open={} free={} waiting",
-                self.side == Side::A,
-                peer_open,
-                free
-            );
             scheduler::yield_me();
         }
     }
@@ -233,6 +223,10 @@ impl FileOps for UnixEnd {
     fn close(&self) -> Result<(), Error> {
         self.release_end();
         Ok(())
+    }
+
+    fn is_local_socket(&self) -> bool {
+        true
     }
 
     fn resize(&self, _new_size: usize) -> Result<(), Error> {
@@ -319,14 +313,6 @@ pub fn socketpair(fds: *mut c_int, domain: c_int, type_: c_int, protocol: c_int)
         Ok(pair) => pair,
         Err(err) => return err.to_errno(),
     };
-    crate::kearly_println!(
-        "socketpair: domain={} type={:#x} fds=0x{:x} pair=[{}, {}]",
-        domain,
-        type_,
-        fds as usize,
-        pair[0],
-        pair[1]
-    );
     crate::vfs::syscalls::write_fd_pair(fds, pair)
 }
 

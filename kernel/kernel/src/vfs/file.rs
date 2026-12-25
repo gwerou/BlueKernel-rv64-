@@ -208,6 +208,15 @@ pub trait FileOps: Send + Sync + Any {
     fn poll_ready(&self, events: i16) -> i16 {
         events & (POLLIN | POLLOUT)
     }
+    /// Whether this descriptor is one end of a local (`AF_UNIX`) socket pair.
+    ///
+    /// `send`/`recv` need this because the TCP stack keys its own sockets in
+    /// the same descriptor table: a local pair is an ordinary [`FileOps`] that
+    /// carries bytes through `read`/`write`, while a TCP socket is a
+    /// connection the network layer owns.
+    fn is_local_socket(&self) -> bool {
+        false
+    }
 }
 
 // system file handler
