@@ -189,7 +189,7 @@ impl FileOps for EventFdFile {
 
     fn stat(&self) -> FileAttr {
         FileAttr {
-            mode: (crate::vfs::inode_mode::InodeFileType::File as u32) | 0o600,
+            mode: (crate::vfs::inode_mode::InodeFileType::Regular as u32) | 0o600,
             nlinks: 1,
             blk_size: 4096,
             size: 0,
