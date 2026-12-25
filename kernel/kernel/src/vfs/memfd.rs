@@ -210,6 +210,46 @@ impl FileOps for MemFdFile {
         Ok(len)
     }
 
+    /// Positional read (`pread(2)`): the bytes at `offset`, leaving the shared
+    /// cursor alone so two readers of one pool do not fight over it.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let size = self.inner.size.load(Ordering::Acquire);
+        let at = offset as usize;
+        if at >= size {
+            return Ok(0);
+        }
+        let len = core::cmp::min(buf.len(), size - at);
+        let phys = self.run(at, len)?;
+        // SAFETY: the run is this object's memory and `len` stays inside it.
+        unsafe {
+            core::ptr::copy_nonoverlapping(phys as *const u8, buf.as_mut_ptr(), len);
+        }
+        Ok(len)
+    }
+
+    /// Positional write (`pwrite(2)`): writes at `offset` without moving the
+    /// shared cursor. Past the logical end there is only the reservation.
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, Error> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let size = self.inner.size.load(Ordering::Acquire);
+        let at = offset as usize;
+        if at >= size {
+            return Err(code::ENOSPC);
+        }
+        let len = core::cmp::min(buf.len(), size - at);
+        let phys = self.run(at, len)?;
+        // SAFETY: as in `read_at`; `len` stays inside the run.
+        unsafe {
+            core::ptr::copy_nonoverlapping(buf.as_ptr(), phys as *mut u8, len);
+        }
+        Ok(len)
+    }
+
     fn seek(&self, seek_from: SeekFrom) -> Result<usize, Error> {
         let size = self.inner.size.load(Ordering::Acquire);
         let cursor = self.cursor.load(Ordering::Acquire);

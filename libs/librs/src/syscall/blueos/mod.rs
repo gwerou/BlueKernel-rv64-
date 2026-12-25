@@ -19,8 +19,8 @@ use crate::{
     mqueue::mq_attr,
 };
 use blueos_header::syscalls::NR::{
-    Accept, Bind, Chdir, ClockGetTime, ClockNanoSleep, ClockSetTime, Close, Connect, Dup2, FStat,
-    FStatfs, Fcntl, FreeAddrinfo, Ftruncate, GetAddrinfo, GetDents, GetPid, GetPpid, Getcwd,
+    Accept, Bind, Chdir, ClockGetTime, ClockNanoSleep, ClockSetTime, Close, Connect, Dup2, EventFd,
+    FStat, FStatfs, Fcntl, FreeAddrinfo, Ftruncate, GetAddrinfo, GetDents, GetPid, GetPpid, Getcwd,
     Getsockopt, Ioctl, Link, Listen, Lseek, MemfdCreate, Mkdir, Mmap, MqClose, MqGetSetAttr,
     MqOpen, MqTimedReceive, MqTimedSend, MqUnlink, Munmap, Open, Pipe2, Pread, Pwrite, Read,
     Readlink, Recv, Recvfrom, Recvmsg, Rename, Rmdir, RtSigProcmask, RtSigSuspend, SchedYield,
@@ -450,6 +450,9 @@ impl Syscall for Sys {
     }
     unsafe fn memfd_create(name: *const c_char, flags: c_int) -> Result<c_int> {
         to_result(bk_syscall!(MemfdCreate, name, flags) as usize).map(|fd| fd as c_int)
+    }
+    fn eventfd(init: c_uint, flags: c_int) -> Result<c_int> {
+        to_result(bk_syscall!(EventFd, init, flags) as usize).map(|fd| fd as c_int)
     }
     fn pread(fildes: c_int, buf: &mut [u8], off: off_t) -> Result<usize> {
         to_result(bk_syscall!(

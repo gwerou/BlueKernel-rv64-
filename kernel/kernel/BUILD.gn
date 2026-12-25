@@ -319,6 +319,9 @@ if (_initramfs_enabled) {
   _listen_elf_label = "//shell:std_listen_user"
   _listen_elf_path =
       get_label_info(_listen_elf_label, "root_out_dir") + "/bin/std_listen_user"
+  _evfd_elf_label = "//shell:std_eventfd_user"
+  _evfd_elf_path =
+      get_label_info(_evfd_elf_label, "root_out_dir") + "/bin/std_eventfd_user"
 
   _initramfs_out = "${target_gen_dir}/initramfs.cpio"
   action("initramfs") {
@@ -335,10 +338,12 @@ if (_initramfs_enabled) {
       _std_shm_elf_path,
       _std_sock_elf_path,
       _listen_elf_path,
+      _evfd_elf_path,
     ]
     deps = [
       _abi_elf_label,
       _echo_elf_label,
+      _evfd_elf_label,
       _fb_paint_elf_label,
       _listen_elf_label,
       _rights_elf_label,
@@ -373,6 +378,8 @@ if (_initramfs_enabled) {
       "/bin/std-rights=" + rebase_path(_rights_elf_path),
       "--file",
       "/bin/std-listen=" + rebase_path(_listen_elf_path),
+      "--file",
+      "/bin/std-eventfd=" + rebase_path(_evfd_elf_path),
     ]
   }
 

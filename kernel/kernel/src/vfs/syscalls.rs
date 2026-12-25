@@ -322,11 +322,10 @@ pub fn pread(fd: i32, buf: *mut u8, count: usize, offset: i64) -> isize {
         }
     };
 
-    let slice = unsafe { slice::from_raw_parts_mut(buf, count) };
-    match file_ops.read_at(offset as u64, slice) {
-        Ok(n) => n as isize,
-        Err(e) => e.to_errno() as isize,
-    }
+    // Staged through the caller's page table like `read`/`write`: a kernel
+    // load cannot resolve a user address on RV64, and these entries take the
+    // same user buffer `read` does.
+    stage_at(&file_ops, buf as usize, count, Some(offset as u64), false)
 }
 
 /// Positional write (`pwrite(2)`): write at `offset` without moving the shared
@@ -350,11 +349,7 @@ pub fn pwrite(fd: i32, buf: *const u8, count: usize, offset: i64) -> isize {
         }
     };
 
-    let slice = unsafe { slice::from_raw_parts(buf, count) };
-    match file_ops.write_at(offset as u64, slice) {
-        Ok(n) => n as isize,
-        Err(e) => e.to_errno() as isize,
-    }
+    stage_at(&file_ops, buf as usize, count, Some(offset as u64), true)
 }
 
 /// Create an anonymous pipe (`pipe2(2)`), installing both descriptors in the
@@ -668,6 +663,18 @@ pub fn unix_shutdown(fd: c_int, how: c_int) -> Option<c_int> {
 /// own buffer — is reached directly instead, the same way the fd-array
 /// delivery picks its path.
 fn stage_through(ops: &Arc<dyn FileOps>, addr: usize, len: usize, to_file: bool) -> isize {
+    stage_at(ops, addr, len, None, to_file)
+}
+
+/// The same transfer at an explicit offset (`pread`/`pwrite`), which moves
+/// bytes without touching the descriptor's shared offset.
+fn stage_at(
+    ops: &Arc<dyn FileOps>,
+    addr: usize,
+    len: usize,
+    offset: Option<u64>,
+    to_file: bool,
+) -> isize {
     let root = crate::mm::user_access::current_root().ok();
     let mut stage = [0u8; USER_STAGE];
     let mut done = 0usize;
@@ -687,7 +694,11 @@ fn stage_through(ops: &Arc<dyn FileOps>, addr: usize, len: usize, to_file: bool)
                     copy_nonoverlapping(at as *const u8, chunk.as_mut_ptr(), want);
                 }
             }
-            match ops.write(chunk) {
+            let written = match offset {
+                Some(offset) => ops.write_at(offset + done as u64, chunk),
+                None => ops.write(chunk),
+            };
+            match written {
                 Ok(0) => break,
                 Ok(n) => {
                     done += n;
@@ -703,7 +714,11 @@ fn stage_through(ops: &Arc<dyn FileOps>, addr: usize, len: usize, to_file: bool)
                 }
             }
         } else {
-            let n = match ops.read(chunk) {
+            let filled = match offset {
+                Some(offset) => ops.read_at(offset + done as u64, chunk),
+                None => ops.read(chunk),
+            };
+            let n = match filled {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) => {

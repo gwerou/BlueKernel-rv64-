@@ -22,7 +22,9 @@ use crate::{
     syscall::{Sys, Syscall},
 };
 use core::{ptr, slice};
-use libc::{c_char, c_int, c_void, gid_t, mode_t, off_t, pid_t, size_t, ssize_t, uid_t, EINVAL};
+use libc::{
+    c_char, c_int, c_uint, c_void, gid_t, mode_t, off_t, pid_t, size_t, ssize_t, uid_t, EINVAL,
+};
 pub mod io;
 pub mod sysconf;
 pub use io::*;
@@ -248,6 +250,17 @@ pub unsafe extern "C" fn socketpair(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memfd_create(name: *const c_char, flags: c_int) -> c_int {
     unsafe { Sys::memfd_create(name, flags) }.syscall_failed()
+}
+
+/// Create a counter object an event loop can wait on.
+///
+/// Not a POSIX function: Linux added `eventfd(2)` for the one descriptor an
+/// event loop cannot get any other way — one that becomes readable when
+/// somebody outside the loop has work for it. `init` is the starting count,
+/// and the flags are `EFD_CLOEXEC`, `EFD_NONBLOCK` and `EFD_SEMAPHORE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn eventfd(init: c_uint, flags: c_int) -> c_int {
+    Sys::eventfd(init, flags).syscall_failed()
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/pread.html>.
