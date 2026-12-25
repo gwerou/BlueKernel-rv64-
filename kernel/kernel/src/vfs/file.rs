@@ -105,7 +105,6 @@ impl From<i32> for OpenFlags {
     }
 }
 
-#[derive(Debug, Clone, Default)]
 /// A package of descriptors travelling as `SCM_RIGHTS` ancillary data.
 pub type FdPackage = alloc::vec::Vec<Arc<dyn FileOps>>;
 
@@ -115,6 +114,7 @@ pub type ControlSend = Result<usize, crate::error::Error>;
 /// `recv_with_control`'s result: bytes read together with any descriptors.
 pub type ControlRecv = Result<(usize, FdPackage), crate::error::Error>;
 
+#[derive(Debug, Clone, Default)]
 pub struct FileAttr {
     pub dev: usize,
     pub ino: InodeNo,
