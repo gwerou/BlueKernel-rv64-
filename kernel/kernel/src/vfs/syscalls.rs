@@ -385,10 +385,10 @@ pub fn write_fd_pair(fds: *mut c_int, pair: [c_int; 2]) -> c_int {
     bytes[width..].copy_from_slice(&pair[1].to_ne_bytes());
 
     let addr = fds as usize;
-    if let Ok(root) = crate::mm::user_access::current_root() {
-        if crate::mm::user_access::copy_to_user(root, addr, &bytes).is_ok() {
-            return 0;
-        }
+    let copied = crate::mm::user_access::current_root()
+        .is_ok_and(|root| crate::mm::user_access::copy_to_user(root, addr, &bytes).is_ok());
+    if copied {
+        return 0;
     }
     // Not a user address in this process: store it directly. A kernel address
     // needs no translation, and a kernel thread has no user space to ask.
