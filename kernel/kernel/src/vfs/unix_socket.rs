@@ -42,7 +42,7 @@ use crate::{
         utils::SeekFrom,
     },
 };
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     ffi::c_int,
     sync::atomic::{AtomicBool, AtomicI32, Ordering},

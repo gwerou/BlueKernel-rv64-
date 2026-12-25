@@ -14,7 +14,7 @@
 
 //! C API for VFS operations
 use crate::{
-    error::code,
+    error::{code, Error},
     vfs::{
         dcache::Dcache,
         dirent::DirBufferReader,
@@ -686,6 +686,17 @@ fn read_iovecs(
     Ok(iovs)
 }
 
+/// Install received descriptors into the calling process's table.
+///
+/// The numbers are the receiver's own; nothing about the sender's numbering
+/// survives the hop.
+fn install_descriptors(fds: Vec<Arc<dyn FileOps>>) -> Vec<c_int> {
+    current_fd!(mut fd_manager, err: Vec::new());
+    fds.into_iter()
+        .map(|ops| fd_manager.alloc_fd(ops))
+        .collect()
+}
+
 /// `sendmsg(2)` on a local socket pair, or `None` when `fd` is not one.
 ///
 /// Gathers the iovecs into one buffer, turns any `SCM_RIGHTS` descriptors into
@@ -735,7 +746,7 @@ pub fn sendmsg_local(fd: c_int, message: *const libc::msghdr, flags: c_int) -> O
         }
         data.extend_from_slice(&chunk);
     }
-    let fds = match collect_rights(root, msg.msg_control, msg.msg_controllen) {
+    let fds = match collect_rights(root, msg.msg_control, msg.msg_controllen as usize) {
         Ok(fds) => fds,
         Err(e) => return Some(e.to_errno() as isize),
     };
