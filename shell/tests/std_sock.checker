@@ -1,0 +1,25 @@
+// TOTAL-TIMEOUT: 240
+// NEWLINE-TIMEOUT: 120
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
+// ASSERT-FAIL: user .* — killing process
+// ASSERT-FAIL: execve: loader pipeline failed
+// ASSERT-FAIL: Unknown command
+// COUNT: Hello, shell! == 1
+// COUNT: std sock start 0x[0-9a-f]+ == 1
+// COUNT: std sock ok ping == 1
+// COUNT: std sock echo pong == 1
+// COUNT: std sock eof 0 == 1
+// SEND-AFTER: Hello, shell! :: /bin/std-sock\r
+//
+// A `std` program on both ends of an `AF_UNIX` socket pair, started by the
+// shell through fork/execve. `UnixStream::pair()` is the kernel path a
+// Wayland connection uses, so the three lines are a client-side proof of the
+// socket layer: `std sock ok ping` for A->B, `std sock echo pong` for B->A
+// (the descriptor really is bidirectional), and `std sock eof 0` for the
+// close bookkeeping that turns a dropped peer into a clean EOF instead of a
+// hang.
+//
+// Prose goes last on purpose: the directive parser stops at the first line it
+// does not recognise.

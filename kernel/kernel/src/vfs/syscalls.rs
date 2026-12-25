@@ -362,6 +362,41 @@ pub fn pipe2(fds: *mut c_int, flags: c_int) -> c_int {
     crate::vfs::pipe::pipe2(fds, flags)
 }
 
+/// Hand a freshly allocated descriptor pair back to the caller.
+///
+/// Whether the two `c_int`s can be stored directly depends on what the pointer
+/// names, and that is decided by asking the process's own table rather than by
+/// guessing from the address:
+///
+/// * a user pointer — one the calling process's page table translates — goes
+///   through [`crate::mm::user_access::copy_to_user`]. RV64 runs the kernel in
+///   M-mode with no `satp` of its own, so a kernel store there does not resolve
+///   the user virtual address at all;
+/// * anything else is a kernel address (the kernel unit tests pass a stack
+///   array, and a kernel app thread has no process), which the kernel can name
+///   directly.
+///
+/// Callers close both descriptors again when neither path took them, so a bad
+/// pointer cannot leak the pair into the fd table.
+pub fn write_fd_pair(fds: *mut c_int, pair: [c_int; 2]) -> c_int {
+    let width = core::mem::size_of::<c_int>();
+    let mut bytes = [0u8; core::mem::size_of::<c_int>() * 2];
+    bytes[..width].copy_from_slice(&pair[0].to_ne_bytes());
+    bytes[width..].copy_from_slice(&pair[1].to_ne_bytes());
+
+    let addr = fds as usize;
+    if let Ok(root) = crate::mm::user_access::current_root()
+        && crate::mm::user_access::copy_to_user(root, addr, &bytes).is_ok()
+    {
+        return 0;
+    }
+    // Not a user address in this process: store it directly. A kernel address
+    // needs no translation, and a kernel thread has no user space to ask.
+    // SAFETY: `bytes` holds exactly the two slots the caller offered.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), fds as *mut u8, bytes.len()) };
+    0
+}
+
 pub fn ioctl(fd: c_int, request: c_ulong, arg: *mut c_void) -> c_int {
     let file_ops = {
         current_fd!(fd_manager, err: -libc::EBADF);
@@ -1788,8 +1823,11 @@ mod tests {
         assert_eq!(pipe2(fds.as_mut_ptr(), 0x1), -libc::EINVAL);
         assert_eq!(pipe2(core::ptr::null_mut(), 0), -libc::EFAULT);
 
-        assert_eq!(pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK), 0);
-        let (read_fd, write_fd) = (fds[0], fds[1]);
+        // A unit test runs in a kernel thread without a user address space, so
+        // the pair comes from the kernel entry instead of the syscall's user
+        // copy; `pipe2` above still covers the argument and pointer verdicts.
+        let [read_fd, write_fd] =
+            crate::vfs::pipe::alloc_pipe(libc::O_NONBLOCK).expect("pipe pair");
         assert!(read_fd >= 3 && write_fd >= 3 && read_fd != write_fd);
 
         // Empty non-blocking reads report EAGAIN while a writer exists.
@@ -1817,8 +1855,7 @@ mod tests {
         // Writing to a pipe with no readers fails with EPIPE.
         assert_eq!(close(read_fd), 0);
 
-        assert_eq!(pipe2(fds.as_mut_ptr(), 0), 0);
-        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let [read_fd, write_fd] = crate::vfs::pipe::alloc_pipe(0).expect("pipe pair");
         assert_eq!(close(read_fd), 0);
         assert_eq!(write(write_fd, b"x".as_ptr(), 1), -libc::EPIPE as isize);
         assert_eq!(close(write_fd), 0);

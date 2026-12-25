@@ -307,6 +307,9 @@ if (_initramfs_enabled) {
   _std_elf_label = "//shell:std_smoke_user"
   _std_elf_path =
       get_label_info(_std_elf_label, "root_out_dir") + "/bin/std_smoke_user"
+  _std_sock_elf_label = "//shell:std_sock_user"
+  _std_sock_elf_path =
+      get_label_info(_std_sock_elf_label, "root_out_dir") + "/bin/std_sock_user"
 
   _initramfs_out = "${target_gen_dir}/initramfs.cpio"
   action("initramfs") {
@@ -319,6 +322,7 @@ if (_initramfs_enabled) {
       _rng_elf_path,
       _abi_elf_path,
       _std_elf_path,
+      _std_sock_elf_path,
     ]
     deps = [
       _abi_elf_label,
@@ -327,6 +331,7 @@ if (_initramfs_enabled) {
       _rng_elf_label,
       _shell_elf_label,
       _std_elf_label,
+      _std_sock_elf_label,
     ]
     args = [
       "--output",
@@ -345,6 +350,8 @@ if (_initramfs_enabled) {
       "/bin/abi-demo=" + rebase_path(_abi_elf_path),
       "--file",
       "/bin/std-smoke=" + rebase_path(_std_elf_path),
+      "--file",
+      "/bin/std-sock=" + rebase_path(_std_sock_elf_path),
     ]
   }
 

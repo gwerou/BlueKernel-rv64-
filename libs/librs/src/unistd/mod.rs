@@ -219,6 +219,27 @@ pub unsafe extern "C" fn pipe(fildes: *mut c_int) -> c_int {
         .syscall_failed()
 }
 
+/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/socketpair.html>.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn socketpair(
+    domain: c_int,
+    type_: c_int,
+    protocol: c_int,
+    sv: *mut c_int,
+) -> c_int {
+    if sv.is_null() {
+        return -libc::EFAULT;
+    }
+    Sys::socketpair(
+        unsafe { slice::from_raw_parts_mut(sv, 2) },
+        domain,
+        type_,
+        protocol,
+    )
+    .map(|()| 0)
+    .syscall_failed()
+}
+
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/pread.html>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pread(

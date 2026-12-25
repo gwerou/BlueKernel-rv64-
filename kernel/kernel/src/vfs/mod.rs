@@ -42,6 +42,7 @@ pub mod path;
 pub mod pipe;
 #[cfg(procfs)]
 mod procfs;
+pub mod unix_socket;
 #[cfg(procfs)]
 pub use procfs::{trace_thread_close, trace_thread_create};
 mod root;

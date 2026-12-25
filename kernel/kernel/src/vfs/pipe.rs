@@ -248,8 +248,28 @@ impl FileOps for PipeEnd {
     }
 }
 
-/// Create a pipe and install its read/write descriptors in the caller's fd
-/// table (`pipe2(2)`). `fds[0]` is the read end, `fds[1]` the write end.
+/// Build a pipe and install both of its descriptors, returning the pair in
+/// `[read, write]` order.
+///
+/// The user-facing part — putting the numbers where the caller can read them —
+/// belongs to the syscall entry, because only that layer knows whether the
+/// caller's pointer is a user address. Kernel callers (the pipe unit test)
+/// take the pair directly and never touch a user pointer.
+pub fn alloc_pipe(flags: c_int) -> Result<[c_int; 2], Error> {
+    if flags & !(libc::O_CLOEXEC | libc::O_NONBLOCK) != 0 {
+        return Err(code::EINVAL);
+    }
+    let inner = PipeInner::new();
+    let read_end = PipeEnd::new(inner.clone(), false, flags);
+    let write_end = PipeEnd::new(inner, true, flags);
+    current_fd!(mut fd_manager, err: Err(code::EMFILE));
+    let read_fd = fd_manager.alloc_fd(read_end);
+    let write_fd = fd_manager.alloc_fd(write_end);
+    Ok([read_fd, write_fd])
+}
+
+/// Create a pipe and hand its read/write descriptors to the caller
+/// (`pipe2(2)`): `fds[0]` is the read end, `fds[1]` the write end.
 pub fn pipe2(fds: *mut c_int, flags: c_int) -> c_int {
     if fds.is_null() {
         return -libc::EFAULT;
@@ -257,17 +277,9 @@ pub fn pipe2(fds: *mut c_int, flags: c_int) -> c_int {
     if flags & !(libc::O_CLOEXEC | libc::O_NONBLOCK) != 0 {
         return -libc::EINVAL;
     }
-    let inner = PipeInner::new();
-    let read_end = PipeEnd::new(inner.clone(), false, flags);
-    let write_end = PipeEnd::new(inner, true, flags);
-    current_fd!(mut fd_manager, err: -libc::EMFILE);
-    let read_fd = fd_manager.alloc_fd(read_end);
-    let write_fd = fd_manager.alloc_fd(write_end);
-    // SAFETY: `fds` was checked non-null and points to two writable `c_int`
-    // slots in the caller's address space.
-    unsafe {
-        *fds = read_fd;
-        *fds.add(1) = write_fd;
-    }
-    0
+    let pair = match alloc_pipe(flags) {
+        Ok(pair) => pair,
+        Err(err) => return err.to_errno(),
+    };
+    crate::vfs::syscalls::write_fd_pair(fds, pair)
 }

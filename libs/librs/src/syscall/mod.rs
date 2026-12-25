@@ -103,6 +103,7 @@ pub trait Syscall {
     fn sched_get_priority_max(policy: c_int) -> c_int;
     fn sched_yield() -> Result<()>;
     fn pipe2(fds: &mut [c_int], flags: c_int) -> Result<()>;
+    fn socketpair(fds: &mut [c_int], domain: c_int, type_: c_int, protocol: c_int) -> Result<()>;
     fn pread(fildes: c_int, buf: &mut [u8], off: off_t) -> Result<usize>;
     fn pwrite(fildes: c_int, buf: &[u8], off: off_t) -> Result<usize>;
     unsafe fn socket(domain: c_int, type_: c_int, protocol: c_int) -> Result<c_int>;

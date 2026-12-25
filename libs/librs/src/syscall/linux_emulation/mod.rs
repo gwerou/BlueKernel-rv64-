@@ -291,6 +291,16 @@ impl Syscall for Sys {
     fn pipe2(fds: &mut [c_int], flags: c_int) -> Result<()> {
         to_result(unsafe { bk_syscall!(SYS_PIPE2, fds.as_ptr(), flags) }).map(|_| ())
     }
+    fn socketpair(
+        _fds: &mut [c_int],
+        _domain: c_int,
+        _type_: c_int,
+        _protocol: c_int,
+    ) -> Result<()> {
+        // The Linux-compatibility table has no `socketpair` entry yet; the
+        // native table is where the socket layer landed.
+        Err(Errno(libc::ENOSYS))
+    }
     fn pread(fildes: c_int, buf: &mut [u8], off: off_t) -> Result<usize> {
         to_result(unsafe { bk_syscall!(SYS_PREAD, fildes, buf.as_mut_ptr(), buf.len(), off) })
     }
