@@ -462,6 +462,184 @@ pub fn recv_local(fd: c_int, buf: *mut u8, len: usize, flags: c_int) -> Option<i
     Some(stage_through(&ops, buf as usize, len, false))
 }
 
+/// `sockaddr_un` on Linux: a 16-bit family, then the path.
+const SOCKADDR_UN_PATH_OFFSET: usize = 2;
+
+/// Longest `sockaddr_un` this layer reads: the family plus `sun_path`.
+const SOCKADDR_UN_LEN: usize = SOCKADDR_UN_PATH_OFFSET + 108;
+
+/// Copy a user range into `dst`.
+///
+/// The same two paths as [`read_user`]: a descriptor-table owner reaches the
+/// range through its page table, and a kernel thread with no user space reads
+/// it directly.
+fn read_user_bytes(at: usize, dst: &mut [u8]) -> bool {
+    if at == 0 {
+        return false;
+    }
+    match crate::mm::user_access::current_root() {
+        Ok(root) => crate::mm::user_access::copy_from_user(root, dst, at).is_ok(),
+        Err(_) => {
+            // SAFETY: no user space means the caller is a kernel thread and
+            // the range is a buffer it owns.
+            unsafe { copy_nonoverlapping(at as *const u8, dst.as_mut_ptr(), dst.len()) };
+            true
+        }
+    }
+}
+
+/// The path inside a caller's `sockaddr_un`.
+///
+/// Only the pathname form is understood: an abstract name (one that starts
+/// with NUL) has no entry in this layer's table, and reporting that plainly is
+/// better than binding a name nothing can reach.
+fn sockaddr_un_path(addr: *const u8, len: usize) -> Result<String, Error> {
+    if addr.is_null() {
+        return Err(code::EFAULT);
+    }
+    let len = core::cmp::min(len, SOCKADDR_UN_LEN);
+    if len <= SOCKADDR_UN_PATH_OFFSET {
+        return Err(code::EINVAL);
+    }
+    let mut raw = [0u8; SOCKADDR_UN_LEN];
+    if !read_user_bytes(addr as usize, &mut raw[..len]) {
+        return Err(code::EFAULT);
+    }
+    let family = u16::from_ne_bytes([raw[0], raw[1]]);
+    if family as c_int != libc::AF_UNIX {
+        return Err(code::EINVAL);
+    }
+    let path = &raw[SOCKADDR_UN_PATH_OFFSET..len];
+    let end = path
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(path.len());
+    if end == 0 {
+        return Err(code::EINVAL);
+    }
+    let path = core::str::from_utf8(&path[..end]).map_err(|_| code::EILSEQ)?;
+    Ok(String::from(path))
+}
+
+/// Descriptor for `fd` when it is a nameable `AF_UNIX` socket.
+fn unix_socket_ops(fd: c_int) -> Option<Arc<dyn FileOps>> {
+    let ops = fd_ops(fd)?;
+    ops.is_unix_socket().then_some(ops)
+}
+
+/// Install one descriptor in the caller's table.
+fn install_one(ops: Arc<dyn FileOps>) -> Result<c_int, Error> {
+    current_fd!(mut fd_manager, err: Err(code::EMFILE));
+    Ok(fd_manager.alloc_fd(ops))
+}
+
+/// `socket(AF_UNIX, ...)`, or `None` when the domain belongs to the network
+/// stack.
+///
+/// The distinction matters at the entry: the TCP stack keys its sockets in the
+/// same descriptor table, so `AF_INET` has to keep going there, while a local
+/// socket is an ordinary [`FileOps`] with a name space of its own.
+pub fn unix_socket(domain: c_int, type_: c_int, protocol: c_int) -> Option<c_int> {
+    if domain != libc::AF_UNIX {
+        return None;
+    }
+    let created = crate::vfs::unix_socket::UnixSocketFile::new_file(type_, protocol);
+    Some(match created {
+        Ok(ops) => match install_one(ops) {
+            Ok(fd) => fd,
+            Err(err) => err.to_errno(),
+        },
+        Err(err) => err.to_errno(),
+    })
+}
+
+/// `bind(2)` on a local socket, or `None` when `fd` is not one.
+pub fn unix_bind(fd: c_int, addr: *const u8, len: usize) -> Option<c_int> {
+    let ops = unix_socket_ops(fd)?;
+    Some(
+        match (|| -> Result<(), Error> {
+            let path = sockaddr_un_path(addr, len)?;
+            ops.bind_path(&path)
+        })() {
+            Ok(()) => 0,
+            Err(err) => err.to_errno(),
+        },
+    )
+}
+
+/// `connect(2)` on a local socket, or `None` when `fd` is not one.
+pub fn unix_connect(fd: c_int, addr: *const u8, len: usize) -> Option<c_int> {
+    let ops = unix_socket_ops(fd)?;
+    Some(
+        match (|| -> Result<(), Error> {
+            let path = sockaddr_un_path(addr, len)?;
+            ops.connect_path(&path)
+        })() {
+            Ok(()) => 0,
+            Err(err) => err.to_errno(),
+        },
+    )
+}
+
+/// `listen(2)` on a local socket, or `None` when `fd` is not one.
+pub fn unix_listen(fd: c_int, backlog: c_int) -> Option<c_int> {
+    let ops = unix_socket_ops(fd)?;
+    Some(match ops.listen_on(backlog) {
+        Ok(()) => 0,
+        Err(err) => err.to_errno(),
+    })
+}
+
+/// `accept(2)` on a local socket, or `None` when `fd` is not one.
+///
+/// The new descriptor is installed here, so the number the client sees is its
+/// own; the peer address is reported as a bare `AF_UNIX` family, because a
+/// client that bound no name has none to report.
+pub fn unix_accept(fd: c_int, addr: *mut u8, len: *mut u32) -> Option<c_int> {
+    let ops = unix_socket_ops(fd)?;
+    let accepted = match ops.accept_peer() {
+        Ok(accepted) => accepted,
+        Err(err) => return Some(err.to_errno()),
+    };
+    let new_fd = match install_one(accepted) {
+        Ok(new_fd) => new_fd,
+        Err(err) => return Some(err.to_errno()),
+    };
+    if !addr.is_null() && !len.is_null() {
+        let root = crate::mm::user_access::current_root().ok();
+        let capacity = read_user::<u32>(root, len as usize).unwrap_or(0) as usize;
+        if capacity >= SOCKADDR_UN_PATH_OFFSET {
+            let mut family = [0u8; SOCKADDR_UN_PATH_OFFSET];
+            family.copy_from_slice(&(libc::AF_UNIX as u16).to_ne_bytes());
+            let wrote = match root {
+                Some(root) => {
+                    crate::mm::user_access::copy_to_user(root, addr as usize, &family).is_ok()
+                }
+                None => {
+                    unsafe { copy_nonoverlapping(family.as_ptr(), addr, family.len()) };
+                    true
+                }
+            };
+            if wrote {
+                write_user::<u32>(root, len as usize, &(SOCKADDR_UN_PATH_OFFSET as u32));
+            }
+        }
+    }
+    Some(new_fd)
+}
+
+/// `shutdown(2)` on a local socket, or `None` when `fd` is not one.
+///
+/// Both a connected pair and a nameable socket answer: a Wayland connection
+/// may be either, and closing a direction is how it says goodbye.
+pub fn unix_shutdown(fd: c_int, how: c_int) -> Option<c_int> {
+    let ops = local_socket_ops(fd)?;
+    Some(match ops.shutdown(how) {
+        Ok(()) => 0,
+        Err(err) => err.to_errno(),
+    })
+}
+
 /// Move up to `len` bytes between a user range and `ops`, one stage at a time.
 ///
 /// `to_file` reads the range and writes it to the descriptor (`send`); the

@@ -53,6 +53,11 @@ pub mod code {
     pub const EILSEQ: super::Error = super::Error(-libc::EILSEQ);
     pub const ENOTSUP: super::Error = super::Error(-libc::ENOTSUP);
     pub const ENOTTY: super::Error = super::Error(-libc::ENOTTY);
+    pub const ENOTSOCK: super::Error = super::Error(-libc::ENOTSOCK);
+    pub const ENOTCONN: super::Error = super::Error(-libc::ENOTCONN);
+    pub const ECONNREFUSED: super::Error = super::Error(-libc::ECONNREFUSED);
+    pub const EADDRINUSE: super::Error = super::Error(-libc::EADDRINUSE);
+    pub const EISCONN: super::Error = super::Error(-libc::EISCONN);
     pub const ERESET: super::Error = super::Error(-254);
 }
 
