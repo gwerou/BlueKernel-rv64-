@@ -815,17 +815,14 @@ pub fn recvmsg_local(fd: c_int, message: *mut libc::msghdr, flags: c_int) -> Opt
         done += want;
     }
 
-    // Control: install the descriptors under the caller's own numbers.
+    // Control: install the descriptors under the caller's own numbers. The
+    // room the caller offered has to be read before the length is cleared.
+    let offered = msg.msg_controllen as usize;
     msg.msg_controllen = 0;
     if !fds.is_empty() {
-        let numbers: Vec<c_int> = {
-            current_fd!(mut fd_manager, err: Vec::new());
-            fds.into_iter()
-                .map(|ops| fd_manager.alloc_fd(ops))
-                .collect()
-        };
+        let numbers = install_descriptors(fds);
         let need = cmsg_align(CMSG_HEADER + numbers.len() * 4);
-        let room = msg.msg_control as usize != 0 && msg.msg_controllen as usize >= need;
+        let room = msg.msg_control as usize != 0 && offered >= need;
         if room {
             let mut control = vec![0u8; need];
             control[..8].copy_from_slice(&(CMSG_HEADER + numbers.len() * 4).to_ne_bytes());
