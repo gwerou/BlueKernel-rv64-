@@ -507,6 +507,13 @@ fn sockaddr_un_path(addr: *const u8, len: usize) -> Result<String, Error> {
     }
     let family = u16::from_ne_bytes([raw[0], raw[1]]);
     if family as c_int != libc::AF_UNIX {
+        log::warn!(
+            "[unix] sockaddr family={} wanted={} len={} head={:02x?}",
+            family,
+            libc::AF_UNIX,
+            len,
+            &raw[..8]
+        );
         return Err(code::EINVAL);
     }
     let path = &raw[SOCKADDR_UN_PATH_OFFSET..len];
@@ -543,6 +550,13 @@ pub fn unix_socket(domain: c_int, type_: c_int, protocol: c_int) -> Option<c_int
     if domain != libc::AF_UNIX {
         return None;
     }
+    log::warn!(
+        "[unix] socket type={:#x} protocol={} cloexec={:#x} nonblock={:#x}",
+        type_,
+        protocol,
+        libc::SOCK_CLOEXEC,
+        libc::O_NONBLOCK
+    );
     let created = crate::vfs::unix_socket::UnixSocketFile::new_file(type_, protocol);
     Some(match created {
         Ok(ops) => match install_one(ops) {
@@ -556,6 +570,7 @@ pub fn unix_socket(domain: c_int, type_: c_int, protocol: c_int) -> Option<c_int
 /// `bind(2)` on a local socket, or `None` when `fd` is not one.
 pub fn unix_bind(fd: c_int, addr: *const u8, len: usize) -> Option<c_int> {
     let ops = unix_socket_ops(fd)?;
+    log::warn!("[unix] bind fd={} len={}", fd, len);
     Some(
         match (|| -> Result<(), Error> {
             let path = sockaddr_un_path(addr, len)?;
@@ -584,6 +599,7 @@ pub fn unix_connect(fd: c_int, addr: *const u8, len: usize) -> Option<c_int> {
 /// `listen(2)` on a local socket, or `None` when `fd` is not one.
 pub fn unix_listen(fd: c_int, backlog: c_int) -> Option<c_int> {
     let ops = unix_socket_ops(fd)?;
+    log::warn!("[unix] listen fd={} backlog={}", fd, backlog);
     Some(match ops.listen_on(backlog) {
         Ok(()) => 0,
         Err(err) => err.to_errno(),
