@@ -605,15 +605,12 @@ impl UnixSocketFile {
         }
         let mut role = self.shared.role.lock();
         if !matches!(*role, Role::Unbound) {
-            log::warn!("[unix] bind: socket is not unbound");
             return Err(code::EINVAL);
         }
         let mut names = PATHS.lock();
         if names.contains_key(path) {
-            log::warn!("[unix] bind: {} already taken", path);
             return Err(code::EADDRINUSE);
         }
-        log::warn!("[unix] bind: published {}", path);
         let listener = Arc::new(PathListener::new(path.to_string()));
         names.insert(path.to_string(), listener.clone());
         *role = Role::Listening(listener);
@@ -632,10 +629,7 @@ impl UnixSocketFile {
                     .store(backlog.max(1) as usize, Ordering::Relaxed);
                 Ok(())
             }
-            _ => {
-                log::warn!("[unix] listen: socket is not bound");
-                Err(code::EINVAL)
-            }
+            _ => Err(code::EINVAL),
         }
     }
 
