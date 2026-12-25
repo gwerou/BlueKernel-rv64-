@@ -537,6 +537,9 @@ struct Shared {
 pub struct UnixSocketFile {
     shared: Arc<Shared>,
     open_flags: AtomicI32,
+    /// How this socket's owner spells the `sockaddr_un` header (see
+    /// [`FileOps::bind_path`]).
+    short_header: AtomicBool,
 }
 
 impl UnixSocketFile {
@@ -568,6 +571,7 @@ impl UnixSocketFile {
                 refs: AtomicUsize::new(1),
             }),
             open_flags: AtomicI32::new(libc::O_RDWR | flags),
+            short_header: AtomicBool::new(false),
         }))
     }
 
@@ -596,7 +600,8 @@ impl UnixSocketFile {
     }
 
     /// `bind(2)`: publish `path` in the kernel name space.
-    fn bind(&self, path: &str) -> Result<(), Error> {
+    fn bind(&self, path: &str, short_header: bool) -> Result<(), Error> {
+        self.short_header.store(short_header, Ordering::Relaxed);
         if path.is_empty() {
             return Err(code::EINVAL);
         }
@@ -650,7 +655,8 @@ impl UnixSocketFile {
     }
 
     /// `connect(2)`: join the queue under `path`.
-    fn connect(&self, path: &str) -> Result<(), Error> {
+    fn connect(&self, path: &str, short_header: bool) -> Result<(), Error> {
+        self.short_header.store(short_header, Ordering::Relaxed);
         {
             let role = self.shared.role.lock();
             if !matches!(*role, Role::Unbound) {
@@ -726,12 +732,16 @@ impl FileOps for UnixSocketFile {
         true
     }
 
-    fn bind_path(&self, path: &str) -> Result<(), Error> {
-        self.bind(path)
+    fn bind_path(&self, path: &str, short_header: bool) -> Result<(), Error> {
+        self.bind(path, short_header)
     }
 
-    fn connect_path(&self, path: &str) -> Result<(), Error> {
-        self.connect(path)
+    fn connect_path(&self, path: &str, short_header: bool) -> Result<(), Error> {
+        self.connect(path, short_header)
+    }
+
+    fn short_sockaddr_header(&self) -> bool {
+        self.short_header.load(Ordering::Relaxed)
     }
 
     fn listen_on(&self, backlog: c_int) -> Result<(), Error> {

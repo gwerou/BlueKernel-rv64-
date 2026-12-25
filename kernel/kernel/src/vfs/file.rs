@@ -262,14 +262,23 @@ pub trait FileOps: Send + Sync + Any {
         false
     }
     /// Publish `path` for `connect(2)` to find (`bind(2)`).
-    fn bind_path(&self, path: &str) -> Result<(), Error> {
-        let _ = path;
+    ///
+    /// `short_header` says how the caller spells the `sockaddr_un` header: a
+    /// `sa_family_t` at offset 0, or a length byte followed by a one byte
+    /// family. The caller's spelling is remembered so that the peer address
+    /// handed back by `accept(2)` is written the way that caller reads it.
+    fn bind_path(&self, path: &str, short_header: bool) -> Result<(), Error> {
+        let _ = (path, short_header);
         Err(code::ENOTSOCK)
     }
     /// Join the queue published under `path` (`connect(2)`).
-    fn connect_path(&self, path: &str) -> Result<(), Error> {
-        let _ = path;
+    fn connect_path(&self, path: &str, short_header: bool) -> Result<(), Error> {
+        let _ = (path, short_header);
         Err(code::ENOTSOCK)
+    }
+    /// Whether this socket's owner writes the short `sockaddr_un` header.
+    fn short_sockaddr_header(&self) -> bool {
+        false
     }
     /// Fix the backlog of a bound socket (`listen(2)`).
     fn listen_on(&self, backlog: c_int) -> Result<(), Error> {
