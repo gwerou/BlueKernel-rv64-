@@ -653,6 +653,15 @@ define_syscall_handler!(
         crate::vfs::memfd::memfd_create(name, flags)
     }
 );
+
+define_syscall_handler!(
+    eventfd(init: c_uint, flags: c_int) -> c_int {
+        match crate::vfs::eventfd::eventfd(init, flags) {
+            Ok(fd) => fd,
+            Err(err) => err.to_errno(),
+        }
+    }
+);
 define_syscall_handler!(
     symlink(target: *const c_char, linkpath: *const c_char) -> c_int {
         vfs_syscalls::symlink(target, linkpath)
@@ -1748,6 +1757,9 @@ syscall_table! {
     (Pipe2, pipe2),
     (SocketPair, socketpair),
     (MemfdCreate, memfd_create),
+    // A counter a descriptor stands for: the wakeup an event loop waiting in
+    // `poll(2)` needs from outside the descriptors it is watching.
+    (EventFd, eventfd),
     (Symlink, symlink),
     (Readlink, readlink),
 }

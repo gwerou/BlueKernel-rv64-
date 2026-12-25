@@ -106,6 +106,9 @@ pub trait Syscall {
     fn socketpair(fds: &mut [c_int], domain: c_int, type_: c_int, protocol: c_int) -> Result<()>;
     /// Create a shared anonymous memory object (`memfd_create(2)`).
     unsafe fn memfd_create(name: *const c_char, flags: c_int) -> Result<c_int>;
+    /// Create a counter object (`eventfd(2)`) that an event loop can wait on
+    /// and any thread can wake with an 8-byte write.
+    fn eventfd(init: c_uint, flags: c_int) -> Result<c_int>;
     fn pread(fildes: c_int, buf: &mut [u8], off: off_t) -> Result<usize>;
     fn pwrite(fildes: c_int, buf: &[u8], off: off_t) -> Result<usize>;
     unsafe fn socket(domain: c_int, type_: c_int, protocol: c_int) -> Result<c_int>;

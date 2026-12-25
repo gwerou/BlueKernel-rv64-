@@ -27,6 +27,7 @@ use log::debug;
 pub(crate) mod dcache;
 mod devfs;
 pub mod dirent;
+pub mod eventfd;
 #[cfg(rootfs_ext4)]
 mod ext4;
 #[cfg(fatfs)]

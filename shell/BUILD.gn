@@ -246,6 +246,7 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     ]
   }
 
+<<<<<<< HEAD
   # `/bin/std-listen`: a *named* `AF_UNIX` socket — `UnixListener::bind` on a
   # path, a client `UnixStream::connect` to it, `accept` on the other end, and
   # a `memfd` handed over that connection in `SCM_RIGHTS`. That is the whole
@@ -253,6 +254,14 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
   build_rust("std_listen_user") {
     crate_type = "bin"
     sources = [ "src/std_listen.rs" ]
+=======
+  # `/bin/std-eventfd`: the counter an event loop waits on, plus the positional
+  # pair (`pwrite`/`pread`) over a `memfd`. Both are things a compositor's main
+  # loop uses and no client-side check covers.
+  build_rust("std_eventfd_user") {
+    crate_type = "bin"
+    sources = [ "src/std_eventfd.rs" ]
+>>>>>>> 8410178c5 (vfs: add eventfd and positional I/O over a shared object)
     deps = [
       "//libs/libc",
       "//libs/librs:crt1",
@@ -449,12 +458,21 @@ if (filter_include(board_features, [ "user_shell" ]) != [] &&
     checker = "tests/std_rights.checker"
   }
 
+<<<<<<< HEAD
   # The same image driving `/bin/std-listen`: a name published with `bind`,
   # joined with `connect`, picked up with `accept`, then used for bytes and a
   # `memfd` in `SCM_RIGHTS`.
   run_qemu_check("run_std_listen_check") {
     runner = ":shell_solo_runner"
     checker = "tests/std_listen.checker"
+=======
+  # The same image driving `/bin/std-eventfd`: a counter drained by one read,
+  # a counting (`EFD_SEMAPHORE`) counter, and `pwrite`/`pread` on a shared
+  # object at an explicit offset.
+  run_qemu_check("run_std_eventfd_check") {
+    runner = ":shell_solo_runner"
+    checker = "tests/std_eventfd.checker"
+>>>>>>> 8410178c5 (vfs: add eventfd and positional I/O over a shared object)
   }
 
   run_qemu_check("run_shell_solo_small_check") {

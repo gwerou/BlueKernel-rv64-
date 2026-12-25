@@ -76,6 +76,7 @@ blueos_board("riscv64") {
       "//shell:run_std_sock_check",
       "//shell:run_std_shm_check",
       "//shell:run_std_rights_check",
+      "//shell:run_std_eventfd_check",
       "//shell:run_std_listen_check",
       "//shell:run_shell_solo_small_check",
     ]

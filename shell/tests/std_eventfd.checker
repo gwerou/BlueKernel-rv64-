@@ -1,0 +1,28 @@
+// TOTAL-TIMEOUT: 240
+// NEWLINE-TIMEOUT: 120
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
+// ASSERT-FAIL: user .* — killing process
+// ASSERT-FAIL: execve: loader pipeline failed
+// ASSERT-FAIL: Unknown command
+// COUNT: Hello, shell! == 1
+// COUNT: std eventfd fd \[0-9\]+ == 1
+// COUNT: std eventfd count 5 == 1
+// COUNT: std eventfd empty 1 == 1
+// COUNT: std eventfd sem 1 == 3
+// COUNT: std eventfd at positional == 1
+// COUNT: std eventfd done == 1
+// SEND-AFTER: Hello, shell! :: /bin/std-eventfd\r
+//
+// A `std` program over the two primitives a compositor's main loop needs.
+// `std eventfd count 5` is one write of five turned into one read of five;
+// `std eventfd empty 1` is the drained counter reporting `EAGAIN` instead of
+// waiting; `std eventfd sem 1` three times is the counting form taking one
+// wake per read. `std eventfd at positional` is `pwrite`/`pread` landing at
+// their own offset on a `memfd` after a sequential write moved the cursor,
+// which only works if the kernel stages the user buffer through the caller's
+// page table.
+//
+// Prose goes last on purpose: the directive parser stops at the first line it
+// does not recognise.

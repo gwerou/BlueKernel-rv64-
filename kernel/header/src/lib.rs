@@ -145,6 +145,10 @@ pub mod syscalls {
         // A shared anonymous memory object: the pool a Wayland client draws
         // into and hands over, mapped by both sides with `MAP_SHARED`.
         MemfdCreate,
+        // A counter a descriptor stands for (`eventfd(2)`): an event loop
+        // waiting in `poll(2)` has no other way to be woken from outside the
+        // descriptors it is already watching.
+        EventFd,
         LastNR,
     }
 }
