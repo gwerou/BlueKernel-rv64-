@@ -648,7 +648,6 @@ define_syscall_handler!(
     }
 );
 
-
 define_syscall_handler!(
     memfd_create(name: *const c_char, flags: c_int) -> c_int {
         crate::vfs::memfd::memfd_create(name, flags)
