@@ -1330,6 +1330,13 @@ define_syscall_handler!(
 // Socket syscall begin
 define_syscall_handler!(
     socket(domain: c_int, type_: c_int, protocol_: c_int) -> c_int {
+        // `AF_UNIX` is a local object here, not a connection the network
+        // stack owns: it has a name space in this layer and nothing to do
+        // with smoltcp.
+        #[cfg(enable_vfs)]
+        if let Some(fd) = vfs_syscalls::unix_socket(domain, type_, protocol_) {
+            return fd;
+        }
         unsafe{
             net_syscalls::socket(domain, type_, protocol_)
         }
@@ -1338,18 +1345,30 @@ define_syscall_handler!(
 
 define_syscall_handler!(
     bind(sockfd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int {
+        #[cfg(enable_vfs)]
+        if let Some(rc) = vfs_syscalls::unix_bind(sockfd, addr as *const u8, len as usize) {
+            return rc;
+        }
         net_syscalls::bind(sockfd, addr, len)
     }
 );
 
 define_syscall_handler!(
     connect(sockfd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int {
+        #[cfg(enable_vfs)]
+        if let Some(rc) = vfs_syscalls::unix_connect(sockfd, addr as *const u8, len as usize) {
+            return rc;
+        }
         net_syscalls::connect(sockfd, addr, len)
     }
 );
 
 define_syscall_handler!(
     listen(sockfd: c_int, backlog: c_int) -> c_int {
+        #[cfg(enable_vfs)]
+        if let Some(rc) = vfs_syscalls::unix_listen(sockfd, backlog) {
+            return rc;
+        }
         unsafe {
             net_syscalls::listen(sockfd, backlog)
         }
@@ -1358,6 +1377,10 @@ define_syscall_handler!(
 
 define_syscall_handler!(
     accept(sockfd: c_int, addr: *mut sockaddr, len: *mut socklen_t) -> c_int {
+        #[cfg(enable_vfs)]
+        if let Some(fd) = vfs_syscalls::unix_accept(sockfd, addr as *mut u8, len as *mut u32) {
+            return fd;
+        }
         net_syscalls::accept(sockfd, addr, len)
     }
 );
@@ -1398,6 +1421,11 @@ define_syscall_handler!(
 
 define_syscall_handler!(
     shutdown(sockfd: c_int, how: c_int) -> c_int {
+        // A local socket closes a direction without giving up the descriptor.
+        #[cfg(enable_vfs)]
+        if let Some(rc) = vfs_syscalls::unix_shutdown(sockfd, how) {
+            return rc;
+        }
         unsafe {
             net_syscalls::shutdown(sockfd, how)
         }

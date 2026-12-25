@@ -1,0 +1,29 @@
+// TOTAL-TIMEOUT: 240
+// NEWLINE-TIMEOUT: 120
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
+// ASSERT-FAIL: user .* — killing process
+// ASSERT-FAIL: execve: loader pipeline failed
+// ASSERT-FAIL: Unknown command
+// COUNT: Hello, shell! == 1
+// COUNT: std listen bound == 1
+// COUNT: std listen connected == 1
+// COUNT: std listen accepted == 1
+// COUNT: std listen request ping == 1
+// COUNT: std listen reply pong == 1
+// COUNT: std listen pool \[0-9\]+ == 1
+// COUNT: std listen payload shared-pixels == 1
+// COUNT: std listen done == 1
+// SEND-AFTER: Hello, shell! :: /bin/std-listen\r
+//
+// A `std` program walking the handshake a Wayland client and compositor use,
+// started by the shell through fork/execve. `bind` publishes a name, `connect`
+// joins it before anyone accepts (the backlog), `accept` returns the other end
+// as its own descriptor, and then bytes cross in both directions followed by a
+// `memfd` in `SCM_RIGHTS` data. `std listen payload shared-pixels` is the line
+// that matters for `wl_shm`: the receiver reads the sender's bytes out of the
+// descriptor it was handed over a *named* socket.
+//
+// Prose goes last on purpose: the directive parser stops at the first line it
+// does not recognise.

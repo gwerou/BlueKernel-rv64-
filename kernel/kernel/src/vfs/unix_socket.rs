@@ -12,26 +12,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Connected `AF_UNIX` pairs (`socketpair(2)`).
+//! `AF_UNIX` sockets: connected pairs and named endpoints.
 //!
 //! A pair is two descriptors holding opposite ends of one bidirectional byte
 //! stream. Unlike a pipe, each descriptor reads *and* writes: what one end
 //! writes the other end reads, in both directions, through two independent
 //! bounded queues. That is the shape a Wayland connection has — a client and
-//! a compositor exchange requests and events over one socket — so it is the
-//! first piece of the socket layer the display path needs.
+//! a compositor exchange requests and events over one socket — so it was the
+//! first piece of the socket layer the display path needed.
+//!
+//! The second piece is the name. A Wayland client is not handed a pair; it
+//! calls `connect(2)` on `$XDG_RUNTIME_DIR/wayland-0`, a path the compositor
+//! published with `bind(2)` and `listen(2)`. So a descriptor here is either
+//! *unbound*, *listening on a name*, or *connected* to a peer inside
+//! [`SocketInner`], and the name space lives in the kernel rather than in a
+//! filesystem: `bind` records the string and `connect` looks it up, so the
+//! file itself never has to exist. A compositor can bind before its runtime
+//! directory is populated, and nothing has to be unlinked on exit.
 //!
 //! Close semantics differ from a pipe as well. Closing one end makes the
 //! other end's reads return EOF once its queue drains, and its writes fail
 //! with `EPIPE`; the descriptor itself stays usable for the direction whose
-//! peer is still there. Blocking follows the pipe's cooperative
-//! `scheduler::yield_me()` pattern, and `O_NONBLOCK` turns both waits into
-//! `EAGAIN`.
+//! peer is still there. `shutdown(2)` moves the same two markers without
+//! giving up the descriptor, which is how a Wayland connection ends politely.
+//! Blocking follows the pipe's cooperative `scheduler::yield_me()` pattern,
+//! and `O_NONBLOCK` turns those waits into `EAGAIN`.
 //!
-//! Not here yet, and deliberately so: pathname binding (`bind`/`connect`),
-//! `SCM_RIGHTS` credentials passing, `SOCK_SEQPACKET`/`SOCK_DGRAM` message
-//! boundaries. `socketpair(2)` is the smallest complete socket two processes
-//! can already talk through today.
+//! Not here yet, and deliberately so: the abstract name space (`sun_path[0]`
+//! == NUL), `SOCK_SEQPACKET`/`SOCK_DGRAM` message boundaries, and peer
+//! credentials.
 
 use crate::{
     error::{code, Error},
@@ -45,17 +54,40 @@ use crate::{
         utils::SeekFrom,
     },
 };
-use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    string::{String, ToString},
+    sync::Arc,
+    vec::Vec,
+};
 use core::{
     ffi::c_int,
-    sync::atomic::{AtomicBool, AtomicI32, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
 };
 use spin::Mutex;
 
 /// Capacity of one direction, matching the pipe buffer.
 pub const SOCKET_CAPACITY: usize = 64 * 1024;
 
-/// Which half of the pair a descriptor is.
+/// Longest name a `sockaddr_un` can carry, matching Linux's `sun_path` minus
+/// its terminator.
+pub const UNIX_PATH_MAX: usize = 107;
+
+/// Backlog a listener starts with before `listen(2)` picks one.
+const DEFAULT_BACKLOG: usize = 128;
+
+/// `shutdown(2)` markers, one bit per direction.
+const SHUT_READ: u8 = 1;
+const SHUT_WRITE: u8 = 2;
+
+/// Names published by `bind(2)`, keyed by path.
+///
+/// A kernel-side table keeps the display path independent of whether the
+/// runtime directory exists yet and of what filesystem is mounted there; it
+/// also means a compositor never has to unlink a stale socket file.
+static PATHS: Mutex<BTreeMap<String, Arc<PathListener>>> = Mutex::new(BTreeMap::new());
+
+/// Which half of a connection a descriptor is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
     A,
@@ -77,15 +109,20 @@ struct SocketState {
     to_a: VecDeque<u8>,
     /// Bytes travelling `A` → `B`: what `B` reads.
     to_b: VecDeque<u8>,
-    /// Number of open descriptors at each end. A new pair starts with one of
-    /// each; `dup` adds to one side, and closing the last descriptor of a side
-    /// wakes the opposite end (EOF / `EPIPE`).
+    /// Number of open descriptors at each end. A new connection starts with
+    /// one of each; `dup` adds to one side, and closing the last descriptor of
+    /// a side wakes the opposite end (EOF / `EPIPE`).
     a_open: usize,
     b_open: usize,
     /// `SCM_RIGHTS` packages waiting to be picked up with the bytes they came
     /// with, one queue per direction like the bytes themselves.
     control_to_a: VecDeque<Control>,
     control_to_b: VecDeque<Control>,
+    /// `SHUT_RD`/`SHUT_WR` asked for on each end. A read on a half that asked
+    /// for `SHUT_RD` reports EOF; a write toward a peer that shut its read half
+    /// fails with `EPIPE`, the same as a closed peer.
+    a_shutdown: u8,
+    b_shutdown: u8,
 }
 
 struct SocketInner {
@@ -102,12 +139,40 @@ impl SocketInner {
                 b_open: 1,
                 control_to_a: VecDeque::new(),
                 control_to_b: VecDeque::new(),
+                a_shutdown: 0,
+                b_shutdown: 0,
             }),
         })
     }
+
+    /// Retire one end without a descriptor: used when a listener that never
+    /// accepted a queued connection goes away.
+    fn drop_side(&self, side: Side) {
+        let mut state = self.state.lock();
+        match side {
+            Side::A => state.a_open = state.a_open.saturating_sub(1),
+            Side::B => state.b_open = state.b_open.saturating_sub(1),
+        }
+    }
+
+    /// Move one direction's `shutdown(2)` marker.
+    fn shutdown(&self, side: Side, how: c_int) -> Result<(), Error> {
+        let bits = match how {
+            0 => SHUT_READ,
+            1 => SHUT_WRITE,
+            2 => SHUT_READ | SHUT_WRITE,
+            _ => return Err(code::EINVAL),
+        };
+        let mut state = self.state.lock();
+        match side {
+            Side::A => state.a_shutdown |= bits,
+            Side::B => state.b_shutdown |= bits,
+        }
+        Ok(())
+    }
 }
 
-/// One end of a connected `AF_UNIX` pair.
+/// One end of a connected `AF_UNIX` stream.
 pub struct UnixEnd {
     inner: Arc<SocketInner>,
     side: Side,
@@ -137,11 +202,7 @@ impl UnixEnd {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        let mut state = self.inner.state.lock();
-        match self.side {
-            Side::A => state.a_open = state.a_open.saturating_sub(1),
-            Side::B => state.b_open = state.b_open.saturating_sub(1),
-        }
+        self.inner.drop_side(self.side);
     }
 }
 
@@ -152,10 +213,13 @@ impl FileOps for UnixEnd {
         }
         loop {
             let mut state = self.inner.state.lock();
-            let peer_open = match self.side {
-                Side::A => state.b_open,
-                Side::B => state.a_open,
+            let (own_shutdown, peer_shutdown, peer_open) = match self.side {
+                Side::A => (state.a_shutdown, state.b_shutdown, state.b_open),
+                Side::B => (state.b_shutdown, state.a_shutdown, state.a_open),
             };
+            if own_shutdown & SHUT_READ != 0 {
+                return Ok(0);
+            }
             let inbox = match self.side {
                 Side::A => &mut state.to_a,
                 Side::B => &mut state.to_b,
@@ -170,7 +234,7 @@ impl FileOps for UnixEnd {
                 return Ok(n);
             }
             // The peer hung up and the queue drained: end of file.
-            if peer_open == 0 {
+            if peer_open == 0 || peer_shutdown & SHUT_WRITE != 0 {
                 return Ok(0);
             }
             drop(state);
@@ -187,11 +251,11 @@ impl FileOps for UnixEnd {
         }
         loop {
             let mut state = self.inner.state.lock();
-            let peer_open = match self.side {
-                Side::A => state.b_open,
-                Side::B => state.a_open,
+            let (own_shutdown, peer_shutdown, peer_open) = match self.side {
+                Side::A => (state.a_shutdown, state.b_shutdown, state.b_open),
+                Side::B => (state.b_shutdown, state.a_shutdown, state.a_open),
             };
-            if peer_open == 0 {
+            if own_shutdown & SHUT_WRITE != 0 || peer_open == 0 || peer_shutdown & SHUT_READ != 0 {
                 return Err(code::EPIPE);
             }
             let outbox = match self.side {
@@ -218,15 +282,39 @@ impl FileOps for UnixEnd {
 
     fn poll_ready(&self, events: i16) -> i16 {
         let state = self.inner.state.lock();
-        let (inbox_len, outbox_len, peer_open) = match self.side {
-            Side::A => (state.to_a.len(), state.to_b.len(), state.b_open),
-            Side::B => (state.to_b.len(), state.to_a.len(), state.a_open),
+        let (inbox_len, outbox_len, peer_open, peer_shutdown, own_shutdown) = match self.side {
+            Side::A => (
+                state.to_a.len(),
+                state.to_b.len(),
+                state.b_open,
+                state.b_shutdown,
+                state.a_shutdown,
+            ),
+            Side::B => (
+                state.to_b.len(),
+                state.to_a.len(),
+                state.a_open,
+                state.a_shutdown,
+                state.b_shutdown,
+            ),
         };
         let mut ready = 0;
-        if events & POLLIN != 0 && inbox_len > 0 {
+        // A read that would return 0 immediately counts as ready: bytes are
+        // waiting, the peer stopped writing, or this half shut its read side.
+        if events & POLLIN != 0
+            && (inbox_len > 0
+                || peer_open == 0
+                || peer_shutdown & SHUT_WRITE != 0
+                || own_shutdown & SHUT_READ != 0)
+        {
             ready |= POLLIN;
         }
-        if events & POLLOUT != 0 && peer_open > 0 && outbox_len < SOCKET_CAPACITY {
+        if events & POLLOUT != 0
+            && peer_open > 0
+            && peer_shutdown & SHUT_READ == 0
+            && own_shutdown & SHUT_WRITE == 0
+            && outbox_len < SOCKET_CAPACITY
+        {
             ready |= POLLOUT;
         }
         if peer_open == 0 {
@@ -244,6 +332,10 @@ impl FileOps for UnixEnd {
 
     fn is_local_socket(&self) -> bool {
         true
+    }
+
+    fn shutdown(&self, how: c_int) -> Result<(), Error> {
+        self.inner.shutdown(self.side, how)
     }
 
     fn send_with_control(&self, buf: &[u8], fds: FdPackage) -> Option<ControlSend> {
@@ -309,13 +401,386 @@ impl FileOps for UnixEnd {
     }
 
     fn stat(&self) -> FileAttr {
-        FileAttr {
-            mode: (crate::vfs::inode_mode::InodeFileType::Socket as u32) | 0o600,
-            nlinks: 1,
-            blk_size: 4096,
-            size: 0,
-            ..Default::default()
+        socket_attr()
+    }
+
+    fn flags(&self) -> OpenFlags {
+        OpenFlags::from_bits_truncate(self.open_flags.load(Ordering::Relaxed))
+    }
+
+    fn set_flags(&self, flags: OpenFlags) {
+        let access = self.open_flags.load(Ordering::Relaxed) & libc::O_ACCMODE;
+        self.open_flags
+            .store(access | flags.bits(), Ordering::Relaxed);
+    }
+}
+
+fn socket_attr() -> FileAttr {
+    FileAttr {
+        mode: (crate::vfs::inode_mode::InodeFileType::Socket as u32) | 0o600,
+        nlinks: 1,
+        blk_size: 4096,
+        size: 0,
+        ..Default::default()
+    }
+}
+
+/// The queue of connections waiting under one published name.
+struct PathListener {
+    path: String,
+    /// Far ends of connections whose client has already returned from
+    /// `connect(2)`, waiting for `accept(2)`.
+    pending: Mutex<VecDeque<Arc<SocketInner>>>,
+    capacity: AtomicUsize,
+    /// Cleared when the listening descriptor closes: `connect` then refuses
+    /// and a blocked `accept` gives up instead of waiting forever.
+    live: AtomicBool,
+}
+
+impl PathListener {
+    fn new(path: String) -> Self {
+        Self {
+            path,
+            pending: Mutex::new(VecDeque::new()),
+            capacity: AtomicUsize::new(DEFAULT_BACKLOG),
+            live: AtomicBool::new(true),
         }
+    }
+
+    /// Hand the far end of a new connection to a waiting `accept`.
+    fn push(&self, inner: Arc<SocketInner>, nonblock: bool) -> Result<(), Error> {
+        loop {
+            if !self.live.load(Ordering::Acquire) {
+                return Err(code::ECONNREFUSED);
+            }
+            {
+                let mut pending = self.pending.lock();
+                if pending.len() < self.capacity.load(Ordering::Relaxed) {
+                    pending.push_back(inner);
+                    return Ok(());
+                }
+            }
+            if nonblock {
+                return Err(code::EAGAIN);
+            }
+            scheduler::yield_me();
+        }
+    }
+
+    /// Take the next connection, waiting for one when the socket is blocking.
+    fn pop(&self, nonblock: bool) -> Result<Arc<SocketInner>, Error> {
+        loop {
+            {
+                let mut pending = self.pending.lock();
+                if let Some(inner) = pending.pop_front() {
+                    return Ok(inner);
+                }
+            }
+            if !self.live.load(Ordering::Acquire) {
+                return Err(code::EINVAL);
+            }
+            if nonblock {
+                return Err(code::EAGAIN);
+            }
+            scheduler::yield_me();
+        }
+    }
+
+    fn has_waiting(&self) -> bool {
+        !self.pending.lock().is_empty()
+    }
+
+    /// Withdraw the name and refuse everyone still queued.
+    fn close(&self) {
+        self.live.store(false, Ordering::Release);
+        {
+            let mut names = PATHS.lock();
+            // Only the listener the table still points at owns the name: a
+            // newer `bind` may already have replaced an older one.
+            let ours = names
+                .get(&self.path)
+                .is_some_and(|current| core::ptr::eq(Arc::as_ptr(current), self));
+            if ours {
+                names.remove(&self.path);
+            }
+        }
+        let waiting: Vec<Arc<SocketInner>> = {
+            let mut pending = self.pending.lock();
+            pending.drain(..).collect()
+        };
+        for inner in waiting {
+            // Nobody will ever accept these, so the server end is gone.
+            inner.drop_side(Side::B);
+        }
+    }
+}
+
+/// What a named socket descriptor is doing right now.
+enum Role {
+    /// `socket(2)` returned it and `bind(2)` has not named it yet.
+    Unbound,
+    /// `bind(2)` published a name; `accept(2)` draws from the queue.
+    Listening(Arc<PathListener>),
+    /// A peer is on the other end and bytes move both ways.
+    Connected(Arc<UnixEnd>),
+}
+
+struct Shared {
+    role: Mutex<Role>,
+    /// Descriptors sharing this open file description. `close` tears down only
+    /// when the last one goes, like every other driver here.
+    refs: AtomicUsize,
+}
+
+/// A named `AF_UNIX` socket: the descriptor a compositor binds and a client
+/// connects to.
+pub struct UnixSocketFile {
+    shared: Arc<Shared>,
+    open_flags: AtomicI32,
+}
+
+impl UnixSocketFile {
+    /// Create the object `socket(AF_UNIX, SOCK_STREAM, 0)` returns.
+    ///
+    /// The type word carries `SOCK_CLOEXEC`/`SOCK_NONBLOCK` below the base
+    /// type, exactly as `socketpair(2)` reads it.
+    pub fn new_file(type_: c_int, protocol: c_int) -> Result<Arc<dyn FileOps>, Error> {
+        const SOCK_TYPE_MASK: c_int = 0xf;
+        if protocol != 0 {
+            return Err(code::ENOTSUP);
+        }
+        if type_ & SOCK_TYPE_MASK != libc::SOCK_STREAM {
+            return Err(code::ENOTSUP);
+        }
+        if type_ & !(SOCK_TYPE_MASK | libc::O_NONBLOCK | libc::SOCK_CLOEXEC) != 0 {
+            return Err(code::EINVAL);
+        }
+        let mut flags = 0;
+        if type_ & libc::O_NONBLOCK != 0 {
+            flags |= libc::O_NONBLOCK;
+        }
+        if type_ & libc::SOCK_CLOEXEC != 0 {
+            flags |= libc::O_CLOEXEC;
+        }
+        Ok(Arc::new(Self {
+            shared: Arc::new(Shared {
+                role: Mutex::new(Role::Unbound),
+                refs: AtomicUsize::new(1),
+            }),
+            open_flags: AtomicI32::new(libc::O_RDWR | flags),
+        }))
+    }
+
+    /// Wrap an already connected end, for the descriptor `accept(2)` returns.
+    fn from_end(end: Arc<UnixEnd>) -> Arc<dyn FileOps> {
+        Arc::new(Self {
+            shared: Arc::new(Shared {
+                role: Mutex::new(Role::Connected(end)),
+                refs: AtomicUsize::new(1),
+            }),
+            open_flags: AtomicI32::new(libc::O_RDWR),
+        })
+    }
+
+    fn is_nonblock(&self) -> bool {
+        self.flags().contains(OpenFlags::O_NONBLOCK)
+    }
+
+    /// The peer, when this descriptor is connected.
+    fn connected(&self) -> Option<Arc<UnixEnd>> {
+        let role = self.shared.role.lock();
+        match &*role {
+            Role::Connected(end) => Some(end.clone()),
+            _ => None,
+        }
+    }
+
+    /// `bind(2)`: publish `path` in the kernel name space.
+    fn bind(&self, path: &str) -> Result<(), Error> {
+        if path.is_empty() {
+            return Err(code::EINVAL);
+        }
+        if path.len() > UNIX_PATH_MAX {
+            return Err(code::ENAMETOOLONG);
+        }
+        let mut role = self.shared.role.lock();
+        if !matches!(*role, Role::Unbound) {
+            return Err(code::EINVAL);
+        }
+        let mut names = PATHS.lock();
+        if names.contains_key(path) {
+            return Err(code::EADDRINUSE);
+        }
+        let listener = Arc::new(PathListener::new(path.to_string()));
+        names.insert(path.to_string(), listener.clone());
+        *role = Role::Listening(listener);
+        Ok(())
+    }
+
+    /// `listen(2)`: fix the backlog of a bound socket.
+    fn listen(&self, backlog: c_int) -> Result<(), Error> {
+        let role = self.shared.role.lock();
+        match &*role {
+            Role::Listening(listener) => {
+                // A zero or negative backlog still accepts one connection, as
+                // Linux does.
+                listener
+                    .capacity
+                    .store(backlog.max(1) as usize, Ordering::Relaxed);
+                Ok(())
+            }
+            _ => Err(code::EINVAL),
+        }
+    }
+
+    /// `accept(2)`: take the next connection and give it its own descriptor.
+    fn accept(&self) -> Result<Arc<dyn FileOps>, Error> {
+        let listener = {
+            let role = self.shared.role.lock();
+            match &*role {
+                Role::Listening(listener) => listener.clone(),
+                _ => return Err(code::EINVAL),
+            }
+        };
+        let inner = listener.pop(self.is_nonblock())?;
+        // `accept(2)` does not carry the listener's `O_NONBLOCK` or
+        // `O_CLOEXEC`; Linux hands back a plain blocking descriptor.
+        let end = UnixEnd::new(inner, Side::B, 0);
+        Ok(Self::from_end(end))
+    }
+
+    /// `connect(2)`: join the queue under `path`.
+    fn connect(&self, path: &str) -> Result<(), Error> {
+        {
+            let role = self.shared.role.lock();
+            if !matches!(*role, Role::Unbound) {
+                return Err(code::EISCONN);
+            }
+        }
+        let listener = PATHS.lock().get(path).cloned();
+        let Some(listener) = listener else {
+            return Err(code::ECONNREFUSED);
+        };
+        let inner = SocketInner::new();
+        listener.push(inner.clone(), self.is_nonblock())?;
+        let end = UnixEnd::new(inner, Side::A, 0);
+        let mut role = self.shared.role.lock();
+        *role = Role::Connected(end);
+        Ok(())
+    }
+}
+
+impl FileOps for UnixSocketFile {
+    fn read(&self, buf: &mut [u8]) -> Result<usize, Error> {
+        match self.connected() {
+            Some(end) => end.read(buf),
+            None => Err(code::ENOTCONN),
+        }
+    }
+
+    fn write(&self, buf: &[u8]) -> Result<usize, Error> {
+        match self.connected() {
+            Some(end) => end.write(buf),
+            None => Err(code::ENOTCONN),
+        }
+    }
+
+    fn seek(&self, _seek_from: SeekFrom) -> Result<usize, Error> {
+        Err(code::ESPIPE)
+    }
+
+    fn poll_ready(&self, events: i16) -> i16 {
+        if let Some(end) = self.connected() {
+            return end.poll_ready(events);
+        }
+        let role = self.shared.role.lock();
+        if let Role::Listening(listener) = &*role {
+            // A listener is readable when a connection is already waiting.
+            return if listener.has_waiting() && events & POLLIN != 0 {
+                POLLIN
+            } else {
+                0
+            };
+        }
+        0
+    }
+
+    fn close(&self) -> Result<(), Error> {
+        if self.shared.refs.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return Ok(());
+        }
+        let role = core::mem::replace(&mut *self.shared.role.lock(), Role::Unbound);
+        match role {
+            Role::Listening(listener) => listener.close(),
+            Role::Connected(end) => end.release_end(),
+            Role::Unbound => {}
+        }
+        Ok(())
+    }
+
+    fn is_local_socket(&self) -> bool {
+        true
+    }
+
+    fn is_unix_socket(&self) -> bool {
+        true
+    }
+
+    fn bind_path(&self, path: &str) -> Result<(), Error> {
+        self.bind(path)
+    }
+
+    fn connect_path(&self, path: &str) -> Result<(), Error> {
+        self.connect(path)
+    }
+
+    fn listen_on(&self, backlog: c_int) -> Result<(), Error> {
+        self.listen(backlog)
+    }
+
+    fn accept_peer(&self) -> Result<Arc<dyn FileOps>, Error> {
+        self.accept()
+    }
+
+    fn shutdown(&self, how: c_int) -> Result<(), Error> {
+        match self.connected() {
+            Some(end) => end.shutdown(how),
+            None => Err(code::ENOTCONN),
+        }
+    }
+
+    fn send_with_control(&self, buf: &[u8], fds: FdPackage) -> Option<ControlSend> {
+        match self.connected() {
+            Some(end) => end.send_with_control(buf, fds),
+            None => Some(Err(code::ENOTCONN)),
+        }
+    }
+
+    fn recv_with_control(&self, buf: &mut [u8]) -> Option<ControlRecv> {
+        match self.connected() {
+            Some(end) => end.recv_with_control(buf),
+            None => Some(Err(code::ENOTCONN)),
+        }
+    }
+
+    fn resize(&self, _new_size: usize) -> Result<(), Error> {
+        Err(code::EINVAL)
+    }
+
+    fn dup(&self, close_on_exec: bool) -> Result<Arc<dyn FileOps>, Error> {
+        self.shared.refs.fetch_add(1, Ordering::AcqRel);
+        let mut flags = self.flags();
+        if close_on_exec {
+            flags |= OpenFlags::O_CLOEXEC;
+        }
+        Ok(Arc::new(Self {
+            shared: self.shared.clone(),
+            open_flags: AtomicI32::new(libc::O_RDWR | flags.bits()),
+        }))
+    }
+
+    fn stat(&self) -> FileAttr {
+        socket_attr()
     }
 
     fn flags(&self) -> OpenFlags {

@@ -246,6 +246,31 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     ]
   }
 
+  # `/bin/std-listen`: a *named* `AF_UNIX` socket — `UnixListener::bind` on a
+  # path, a client `UnixStream::connect` to it, `accept` on the other end, and
+  # a `memfd` handed over that connection in `SCM_RIGHTS`. That is the whole
+  # Wayland handshake, so it gets its own binary.
+  build_rust("std_listen_user") {
+    crate_type = "bin"
+    sources = [ "src/std_listen.rs" ]
+    deps = [
+      "//libs/libc",
+      "//libs/librs:crt1",
+      "//libs/librs:librs_swi",
+    ]
+    configs += [ "//build/boards/${board}:app_config" ]
+    linker_script = "link.x"
+    rustflags = [
+      "-Cpanic=abort",
+      "-Crelocation-model=static",
+      "-Clink-arg=-Wl,-static",
+      "-Clink-arg=-Wl,--no-pie",
+      "-Clink-arg=-nostartfiles",
+      "-Clink-arg=-Wl,-u,_start",
+      "-Clink-arg=-Wl,-e,_start",
+    ]
+  }
+
   # Interactive framebuffer/input test console shipped as `/bin/fb-paint`: it
   # `open`s `/dev/fb0`, reads live geometry with `FBIOGET_*`, maps the scanout
   # with `MAP_SHARED`, draws the real-parameter dashboard/pages with a software
@@ -422,6 +447,14 @@ if (filter_include(board_features, [ "user_shell" ]) != [] &&
   run_qemu_check("run_std_rights_check") {
     runner = ":shell_solo_runner"
     checker = "tests/std_rights.checker"
+  }
+
+  # The same image driving `/bin/std-listen`: a name published with `bind`,
+  # joined with `connect`, picked up with `accept`, then used for bytes and a
+  # `memfd` in `SCM_RIGHTS`.
+  run_qemu_check("run_std_listen_check") {
+    runner = ":shell_solo_runner"
+    checker = "tests/std_listen.checker"
   }
 
   run_qemu_check("run_shell_solo_small_check") {

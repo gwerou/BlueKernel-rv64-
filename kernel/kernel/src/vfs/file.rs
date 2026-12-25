@@ -26,6 +26,7 @@ use crate::{
 use alloc::sync::Arc;
 use core::{
     any::Any,
+    ffi::c_int,
     sync::atomic::{AtomicI32, Ordering},
     time::Duration,
 };
@@ -250,6 +251,40 @@ pub trait FileOps: Send + Sync + Any {
     fn recv_with_control(&self, buf: &mut [u8]) -> Option<ControlRecv> {
         let _ = buf;
         None
+    }
+    /// Whether this descriptor is an `AF_UNIX` socket that can be named.
+    ///
+    /// A connected pair also answers [`is_local_socket`](Self::is_local_socket),
+    /// but only a nameable socket takes `bind`/`connect`/`listen`/`accept`.
+    /// The predicate is what lets those entries fall back to the TCP stack
+    /// instead of reporting `ENOTSOCK` for its sockets.
+    fn is_unix_socket(&self) -> bool {
+        false
+    }
+    /// Publish `path` for `connect(2)` to find (`bind(2)`).
+    fn bind_path(&self, path: &str) -> Result<(), Error> {
+        let _ = path;
+        Err(code::ENOTSOCK)
+    }
+    /// Join the queue published under `path` (`connect(2)`).
+    fn connect_path(&self, path: &str) -> Result<(), Error> {
+        let _ = path;
+        Err(code::ENOTSOCK)
+    }
+    /// Fix the backlog of a bound socket (`listen(2)`).
+    fn listen_on(&self, backlog: c_int) -> Result<(), Error> {
+        let _ = backlog;
+        Err(code::ENOTSOCK)
+    }
+    /// Take the next connection as a new descriptor (`accept(2)`).
+    fn accept_peer(&self) -> Result<Arc<dyn FileOps>, Error> {
+        Err(code::ENOTSOCK)
+    }
+    /// Stop one or both directions without closing the descriptor
+    /// (`shutdown(2)`): `0` reads, `1` writes, `2` both.
+    fn shutdown(&self, how: c_int) -> Result<(), Error> {
+        let _ = how;
+        Err(code::ENOTSOCK)
     }
 }
 
