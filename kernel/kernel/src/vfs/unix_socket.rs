@@ -59,6 +59,16 @@ enum Side {
     B,
 }
 
+/// One `SCM_RIGHTS` package travelling with the byte stream.
+///
+/// The descriptors are kernel objects (`Arc<dyn FileOps>`), not numbers: the
+/// receiver installs them into whichever process is reading, so handing a
+/// `memfd` across a process boundary does not depend on the two sides agreeing
+/// on a number.
+struct Control {
+    fds: Vec<Arc<dyn FileOps>>,
+}
+
 struct SocketState {
     /// Bytes travelling `B` → `A`: what `A` reads.
     to_a: VecDeque<u8>,
@@ -69,6 +79,10 @@ struct SocketState {
     /// wakes the opposite end (EOF / `EPIPE`).
     a_open: usize,
     b_open: usize,
+    /// `SCM_RIGHTS` packages waiting to be picked up with the bytes they came
+    /// with, one queue per direction like the bytes themselves.
+    control_to_a: VecDeque<Control>,
+    control_to_b: VecDeque<Control>,
 }
 
 struct SocketInner {
@@ -83,6 +97,8 @@ impl SocketInner {
                 to_b: VecDeque::new(),
                 a_open: 1,
                 b_open: 1,
+                control_to_a: VecDeque::new(),
+                control_to_b: VecDeque::new(),
             }),
         })
     }
@@ -225,6 +241,51 @@ impl FileOps for UnixEnd {
 
     fn is_local_socket(&self) -> bool {
         true
+    }
+
+    fn send_with_control(
+        &self,
+        buf: &[u8],
+        fds: Vec<Arc<dyn FileOps>>,
+    ) -> Option<Result<usize, Error>> {
+        Some((|| {
+            // The bytes go first: a peer that has gone away has to fail this
+            // call, and a queued descriptor nobody will read is a leak.
+            let n = self.write(buf)?;
+            if !fds.is_empty() {
+                let mut state = self.inner.state.lock();
+                let peer_queue = match self.side {
+                    Side::A => &mut state.control_to_b,
+                    Side::B => &mut state.control_to_a,
+                };
+                peer_queue.push_back(Control { fds });
+            }
+            Ok(n)
+        })())
+    }
+
+    fn recv_with_control(
+        &self,
+        buf: &mut [u8],
+    ) -> Option<Result<(usize, Vec<Arc<dyn FileOps>>), Error>> {
+        Some((|| {
+            let n = self.read(buf)?;
+            // A package is delivered with the next successful read, which is
+            // the message boundary the sender meant: one `sendmsg` with one
+            // `SCM_RIGHTS` becomes one `recvmsg` carrying it.
+            let fds = {
+                let mut state = self.inner.state.lock();
+                let queue = match self.side {
+                    Side::A => &mut state.control_to_a,
+                    Side::B => &mut state.control_to_b,
+                };
+                queue
+                    .pop_front()
+                    .map(|control| control.fds)
+                    .unwrap_or_default()
+            };
+            Ok((n, fds))
+        })())
     }
 
     fn resize(&self, _new_size: usize) -> Result<(), Error> {

@@ -226,6 +226,29 @@ pub trait FileOps: Send + Sync + Any {
     fn shared_region(&self) -> Option<(usize, usize)> {
         None
     }
+    /// Send `buf` carrying `fds` as `SCM_RIGHTS` ancillary data, if this is a
+    /// descriptor that can: a local socket pair can, and returns `None` when it
+    /// is not one so the syscall entry can fall back to the TCP stack.
+    ///
+    /// The descriptors travel as kernel objects, not numbers: the receiver
+    /// installs them into its own table, which is what makes passing a `memfd`
+    /// from one process to another mean anything.
+    fn send_with_control(
+        &self,
+        buf: &[u8],
+        fds: alloc::vec::Vec<Arc<dyn FileOps>>,
+    ) -> Option<Result<usize, crate::error::Error>> {
+        let _ = (buf, fds);
+        None
+    }
+    /// Receive data plus any `SCM_RIGHTS` descriptors that came with it.
+    fn recv_with_control(
+        &self,
+        buf: &mut [u8],
+    ) -> Option<Result<(usize, alloc::vec::Vec<Arc<dyn FileOps>>), crate::error::Error>> {
+        let _ = buf;
+        None
+    }
 }
 
 // system file handler
