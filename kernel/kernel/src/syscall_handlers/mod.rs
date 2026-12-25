@@ -1359,6 +1359,13 @@ define_syscall_handler!(
 
 define_syscall_handler!(
     send(sockfd: c_int, buffer: *const core::ffi::c_void, length: c_size_t, flags: c_int) -> c_ssize_t {
+        crate::kearly_println!("send: fd={} len={} flags={:#x}", sockfd, length, flags);
+        // A local pair is an ordinary descriptor; only a TCP socket needs the
+        // network stack.
+        #[cfg(enable_vfs)]
+        if let Some(sent) = vfs_syscalls::send_local(sockfd, buffer as *const u8, length as usize, flags) {
+            return sent as c_ssize_t;
+        }
         net_syscalls::send(sockfd, buffer, length, flags)
     }
 );
@@ -1371,6 +1378,11 @@ define_syscall_handler!(
 
 define_syscall_handler!(
     recv(sockfd: c_int, buffer: *mut core::ffi::c_void, length: c_size_t, flags: c_int) -> c_ssize_t {
+        crate::kearly_println!("recv: fd={} len={} flags={:#x}", sockfd, length, flags);
+        #[cfg(enable_vfs)]
+        if let Some(got) = vfs_syscalls::recv_local(sockfd, buffer as *mut u8, length as usize, flags) {
+            return got as c_ssize_t;
+        }
         net_syscalls::recv(sockfd, buffer, length, flags)
     }
 );

@@ -385,12 +385,8 @@ pub fn write_fd_pair(fds: *mut c_int, pair: [c_int; 2]) -> c_int {
     bytes[width..].copy_from_slice(&pair[1].to_ne_bytes());
 
     let addr = fds as usize;
-    let root = crate::mm::user_access::current_root();
-    crate::kearly_println!("write_fd_pair: addr=0x{:x} root={:?}", addr, root.is_ok());
-    if let Ok(root) = root {
-        let copied = crate::mm::user_access::copy_to_user(root, addr, &bytes);
-        crate::kearly_println!("write_fd_pair: copy -> {:?}", copied);
-        if copied.is_ok() {
+    if let Ok(root) = crate::mm::user_access::current_root() {
+        if crate::mm::user_access::copy_to_user(root, addr, &bytes).is_ok() {
             return 0;
         }
     }
@@ -399,6 +395,83 @@ pub fn write_fd_pair(fds: *mut c_int, pair: [c_int; 2]) -> c_int {
     // SAFETY: `bytes` holds exactly the two slots the caller offered.
     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), fds as *mut u8, bytes.len()) };
     0
+}
+
+/// Flags `send`/`recv` accept on a local pair.
+///
+/// `MSG_NOSIGNAL` asks for no `SIGPIPE` when the peer is gone; this kernel does
+/// not deliver one for a socket write, so accepting it is the whole handling.
+/// `MSG_DONTWAIT` is a per-call `O_NONBLOCK`, which the descriptor's own flags
+/// already express here.
+const LOCAL_SEND_FLAGS: c_int = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
+
+/// `send(2)` on a local socket pair, or `None` when `fd` is not one.
+///
+/// A connected `AF_UNIX` pair carries bytes through the same `write` path
+/// `write(2)` uses, so there is no second implementation to keep in step. The
+/// `None` case is what lets the syscall entry fall back to the TCP stack, whose
+/// sockets share the descriptor table.
+pub fn send_local(fd: c_int, buf: *const u8, len: usize, flags: c_int) -> Option<isize> {
+    if !is_local_socket(fd) {
+        return None;
+    }
+    if flags & !LOCAL_SEND_FLAGS != 0 {
+        return Some(-libc::EOPNOTSUPP as isize);
+    }
+    if len == 0 {
+        return Some(0);
+    }
+    if buf.is_null() {
+        return Some(-libc::EFAULT as isize);
+    }
+    let file_ops = {
+        current_fd!(fd_manager, err: Some(-libc::EBADF as isize));
+        match fd_manager.get_file_ops(fd) {
+            Some(ops) => ops,
+            None => return Some(-libc::EBADF as isize),
+        }
+    };
+    let slice = unsafe { slice::from_raw_parts(buf, len) };
+    Some(match file_ops.write(slice) {
+        Ok(n) => n as isize,
+        Err(e) => e.to_errno() as isize,
+    })
+}
+
+/// `recv(2)` on a local socket pair, or `None` when `fd` is not one.
+pub fn recv_local(fd: c_int, buf: *mut u8, len: usize, flags: c_int) -> Option<isize> {
+    if !is_local_socket(fd) {
+        return None;
+    }
+    if flags & !LOCAL_SEND_FLAGS != 0 {
+        return Some(-libc::EOPNOTSUPP as isize);
+    }
+    if len == 0 {
+        return Some(0);
+    }
+    if buf.is_null() {
+        return Some(-libc::EFAULT as isize);
+    }
+    let file_ops = {
+        current_fd!(fd_manager, err: Some(-libc::EBADF as isize));
+        match fd_manager.get_file_ops(fd) {
+            Some(ops) => ops,
+            None => return Some(-libc::EBADF as isize),
+        }
+    };
+    let slice = unsafe { slice::from_raw_parts_mut(buf, len) };
+    Some(match file_ops.read(slice) {
+        Ok(n) => n as isize,
+        Err(e) => e.to_errno() as isize,
+    })
+}
+
+/// Whether `fd` is one end of a local socket pair.
+fn is_local_socket(fd: c_int) -> bool {
+    current_fd!(fd_manager, err: false);
+    fd_manager
+        .get_file_ops(fd)
+        .is_some_and(|ops| ops.is_local_socket())
 }
 
 pub fn ioctl(fd: c_int, request: c_ulong, arg: *mut c_void) -> c_int {
