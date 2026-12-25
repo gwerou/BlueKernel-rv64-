@@ -240,6 +240,16 @@ pub unsafe extern "C" fn socketpair(
     .syscall_failed()
 }
 
+/// Create a shared anonymous memory object.
+///
+/// Not a POSIX function: Linux added `memfd_create(2)` for objects that have no
+/// path but still have a descriptor, which is how a `wl_shm` pool is handed to
+/// the compositor. `name` is a label and is not stored.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memfd_create(name: *const c_char, flags: c_int) -> c_int {
+    unsafe { Sys::memfd_create(name, flags) }.syscall_failed()
+}
+
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/pread.html>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pread(

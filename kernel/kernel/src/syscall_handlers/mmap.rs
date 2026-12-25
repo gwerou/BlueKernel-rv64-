@@ -57,7 +57,12 @@ pub fn do_mmap(
 
     // --- A descriptor means the caller wants its memory, not fresh pages. ---
     if fd != -1 {
-        return map_framebuffer(addr, length, prot, flags, fd, offset);
+        // Shared memory is a plain physical run and the framebuffer is a device
+        // run; both map the same way, so the descriptor decides which.
+        return match map_shared_memory(addr, length, prot, flags, fd, offset) {
+            Some(result) => result,
+            None => map_framebuffer(addr, length, prot, flags, fd, offset),
+        };
     }
     if flags & MAP_ANONYMOUS == 0 || flags & MAP_PRIVATE == 0 {
         return error::code::EINVAL.to_errno() as isize;
@@ -189,6 +194,90 @@ fn place(
 /// `FBIOGET_FSCREENINFO` rather than by type — a device that can describe its
 /// memory is exactly what this mapping needs, and nothing else has to know
 /// which driver answered.
+/// Map a shared memory object into the calling process, or `None` when the
+/// descriptor is not one.
+///
+/// This is the `MAP_SHARED` half of `memfd`: the object is a contiguous
+/// physical run, so the range becomes a device-like VMA whose leaves point at
+/// `base + offset` and no frame is ever allocated for the mapping. Two
+/// processes mapping the same object get leaves to the same frames, which is
+/// what makes the pixels one process writes visible to the other.
+///
+/// `MAP_SHARED` is required: a private copy would draw nowhere.
+fn map_shared_memory(
+    addr: usize,
+    length: usize,
+    prot: usize,
+    flags: usize,
+    fd: i32,
+    offset: isize,
+) -> Option<isize> {
+    use crate::{
+        error,
+        mm::{address_space::MMAP_MIN_DEFAULT, MemFlags},
+        scheduler,
+    };
+
+    let ops = {
+        crate::vfs::syscalls::current_fd!(fd_manager, err: None);
+        fd_manager.get_file_ops(fd)?
+    };
+    let (base, capacity) = ops.shared_region()?;
+
+    let fail = |code: error::Error| Some(code.to_errno() as isize);
+    if flags & MAP_SHARED == 0 || flags & MAP_ANONYMOUS != 0 {
+        return fail(error::code::EINVAL);
+    }
+    if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+        return fail(error::code::EINVAL);
+    }
+    let page_size = MMAP_MIN_DEFAULT;
+    if length == 0 || !length.is_multiple_of(page_size) {
+        return fail(error::code::EINVAL);
+    }
+    if offset < 0 || !(offset as usize).is_multiple_of(page_size) {
+        return fail(error::code::EINVAL);
+    }
+    let offset = offset as usize;
+    let Some(last) = offset.checked_add(length) else {
+        return fail(error::code::EINVAL);
+    };
+    if last > capacity {
+        // Mapping past the object would hand the process frames that belong to
+        // whatever buddy handed out next.
+        return fail(error::code::EINVAL);
+    }
+    let Some(phys) = base.checked_add(offset) else {
+        return fail(error::code::EINVAL);
+    };
+
+    let mut kflags = MemFlags::READ;
+    if prot & PROT_WRITE != 0 {
+        kflags |= MemFlags::WRITE;
+    }
+    if prot & PROT_EXEC != 0 {
+        kflags |= MemFlags::EXECUTE;
+    }
+
+    let thread = scheduler::current_thread_ref();
+    let Some(proc) = thread.process() else {
+        return fail(error::code::EINVAL);
+    };
+    Some(place(
+        proc.address_space(),
+        addr,
+        length,
+        flags,
+        page_size,
+        "shared memory",
+        |start, end| {
+            proc.address_space()
+                .reserve_device(start, end, kflags, phys)
+                .map(|_| ())
+        },
+    ))
+}
+
 fn map_framebuffer(
     addr: usize,
     length: usize,

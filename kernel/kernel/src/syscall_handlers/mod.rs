@@ -648,6 +648,12 @@ define_syscall_handler!(
     }
 );
 
+
+define_syscall_handler!(
+    memfd_create(name: *const c_char, flags: c_int) -> c_int {
+        crate::vfs::memfd::memfd_create(name, flags)
+    }
+);
 define_syscall_handler!(
     symlink(target: *const c_char, linkpath: *const c_char) -> c_int {
         vfs_syscalls::symlink(target, linkpath)
@@ -1693,6 +1699,7 @@ syscall_table! {
     (Pwrite, pwrite),
     (Pipe2, pipe2),
     (SocketPair, socketpair),
+    (MemfdCreate, memfd_create),
     (Symlink, symlink),
     (Readlink, readlink),
 }
