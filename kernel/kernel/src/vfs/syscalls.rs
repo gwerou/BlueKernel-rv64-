@@ -577,7 +577,7 @@ fn read_user<T: Copy>(root: Option<usize>, at: usize) -> Option<T> {
         slice::from_raw_parts_mut(value.as_mut_ptr() as *mut u8, core::mem::size_of::<T>())
     };
     let copied = match root {
-        Some(root) => crate::mm::user_access::copy_from_user(root, &mut bytes, at).is_ok(),
+        Some(root) => crate::mm::user_access::copy_from_user(root, bytes, at).is_ok(),
         // No user space: the caller is a kernel thread and the address is its
         // own buffer.
         None => {

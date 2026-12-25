@@ -106,6 +106,15 @@ impl From<i32> for OpenFlags {
 }
 
 #[derive(Debug, Clone, Default)]
+/// A package of descriptors travelling as `SCM_RIGHTS` ancillary data.
+pub type FdPackage = alloc::vec::Vec<Arc<dyn FileOps>>;
+
+/// `send_with_control`'s result: bytes moved, or the reason they did not.
+pub type ControlSend = Result<usize, crate::error::Error>;
+
+/// `recv_with_control`'s result: bytes read together with any descriptors.
+pub type ControlRecv = Result<(usize, FdPackage), crate::error::Error>;
+
 pub struct FileAttr {
     pub dev: usize,
     pub ino: InodeNo,
@@ -233,19 +242,12 @@ pub trait FileOps: Send + Sync + Any {
     /// The descriptors travel as kernel objects, not numbers: the receiver
     /// installs them into its own table, which is what makes passing a `memfd`
     /// from one process to another mean anything.
-    fn send_with_control(
-        &self,
-        buf: &[u8],
-        fds: alloc::vec::Vec<Arc<dyn FileOps>>,
-    ) -> Option<Result<usize, crate::error::Error>> {
+    fn send_with_control(&self, buf: &[u8], fds: FdPackage) -> Option<ControlSend> {
         let _ = (buf, fds);
         None
     }
     /// Receive data plus any `SCM_RIGHTS` descriptors that came with it.
-    fn recv_with_control(
-        &self,
-        buf: &mut [u8],
-    ) -> Option<Result<(usize, alloc::vec::Vec<Arc<dyn FileOps>>), crate::error::Error>> {
+    fn recv_with_control(&self, buf: &mut [u8]) -> Option<ControlRecv> {
         let _ = buf;
         None
     }

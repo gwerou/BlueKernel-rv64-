@@ -37,7 +37,10 @@ use crate::{
     error::{code, Error},
     scheduler,
     vfs::{
-        file::{FileAttr, FileOps, OpenFlags, POLLERR, POLLHUP, POLLIN, POLLOUT},
+        file::{
+            ControlRecv, ControlSend, FdPackage, FileAttr, FileOps, OpenFlags, POLLERR, POLLHUP,
+            POLLIN, POLLOUT,
+        },
         syscalls::current_fd,
         utils::SeekFrom,
     },
@@ -243,11 +246,7 @@ impl FileOps for UnixEnd {
         true
     }
 
-    fn send_with_control(
-        &self,
-        buf: &[u8],
-        fds: Vec<Arc<dyn FileOps>>,
-    ) -> Option<Result<usize, Error>> {
+    fn send_with_control(&self, buf: &[u8], fds: FdPackage) -> Option<ControlSend> {
         Some((|| {
             // The bytes go first: a peer that has gone away has to fail this
             // call, and a queued descriptor nobody will read is a leak.
@@ -264,10 +263,7 @@ impl FileOps for UnixEnd {
         })())
     }
 
-    fn recv_with_control(
-        &self,
-        buf: &mut [u8],
-    ) -> Option<Result<(usize, Vec<Arc<dyn FileOps>>), Error>> {
+    fn recv_with_control(&self, buf: &mut [u8]) -> Option<ControlRecv> {
         Some((|| {
             let n = self.read(buf)?;
             // A package is delivered with the next successful read, which is
