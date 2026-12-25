@@ -128,7 +128,6 @@ impl UnixEnd {
 
 impl FileOps for UnixEnd {
     fn read(&self, buf: &mut [u8]) -> Result<usize, Error> {
-        crate::kearly_println!("unix read: len={}", buf.len());
         if buf.is_empty() {
             return Ok(0);
         }
@@ -164,7 +163,6 @@ impl FileOps for UnixEnd {
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, Error> {
-        crate::kearly_println!("unix write: len={}", buf.len());
         if buf.is_empty() {
             return Ok(0);
         }
