@@ -449,7 +449,7 @@ impl Syscall for Sys {
             .map(|_| ())
     }
     unsafe fn memfd_create(name: *const c_char, flags: c_int) -> Result<c_int> {
-        to_result(bk_syscall!(MemfdCreate, name, flags) as usize)
+        to_result(bk_syscall!(MemfdCreate, name, flags) as usize).map(|fd| fd as c_int)
     }
     fn pread(fildes: c_int, buf: &mut [u8], off: off_t) -> Result<usize> {
         to_result(bk_syscall!(

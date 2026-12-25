@@ -325,8 +325,8 @@ if (_initramfs_enabled) {
       _rng_elf_path,
       _abi_elf_path,
       _std_elf_path,
-      _std_sock_elf_path,
       _std_shm_elf_path,
+      _std_sock_elf_path,
     ]
     deps = [
       _abi_elf_label,
@@ -335,8 +335,8 @@ if (_initramfs_enabled) {
       _rng_elf_label,
       _shell_elf_label,
       _std_elf_label,
-      _std_sock_elf_label,
       _std_shm_elf_label,
+      _std_sock_elf_label,
     ]
     args = [
       "--output",
