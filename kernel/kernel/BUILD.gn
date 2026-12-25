@@ -336,10 +336,10 @@ if (_initramfs_enabled) {
       _abi_elf_label,
       _echo_elf_label,
       _fb_paint_elf_label,
+      _rights_elf_label,
       _rng_elf_label,
       _shell_elf_label,
       _std_elf_label,
-      _rights_elf_label,
       _std_shm_elf_label,
       _std_sock_elf_label,
     ]
