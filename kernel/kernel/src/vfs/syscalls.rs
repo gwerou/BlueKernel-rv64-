@@ -402,79 +402,139 @@ pub fn write_fd_pair(fds: *mut c_int, pair: [c_int; 2]) -> c_int {
 /// `MSG_NOSIGNAL` asks for no `SIGPIPE` when the peer is gone; this kernel does
 /// not deliver one for a socket write, so accepting it is the whole handling.
 /// `MSG_DONTWAIT` is a per-call `O_NONBLOCK`, which the descriptor's own flags
-/// already express here.
+/// already express here. The in-tree `libc` does not export either name for
+/// this target, so the Linux values are spelled out.
 const MSG_NOSIGNAL: c_int = 0x4000;
 const MSG_DONTWAIT: c_int = 0x40;
 
 const LOCAL_SEND_FLAGS: c_int = MSG_NOSIGNAL | MSG_DONTWAIT;
 
+/// Size of the kernel buffer a user range is staged through.
+///
+/// A user pointer is only reachable by walking the caller's page table, so the
+/// bytes take a hop through kernel memory; a page-sized hop keeps the stack
+/// cost fixed and still hands the socket large writes.
+const USER_STAGE: usize = 4096;
+
+/// One end of a local socket pair, or `None` when `fd` is something else.
+///
+/// `send`/`recv` need the distinction because the TCP stack keys its own
+/// sockets in the same descriptor table.
+fn local_socket_ops(fd: c_int) -> Option<Arc<dyn FileOps>> {
+    current_fd!(fd_manager, err: None);
+    fd_manager
+        .get_file_ops(fd)
+        .filter(|ops| ops.is_local_socket())
+}
+
 /// `send(2)` on a local socket pair, or `None` when `fd` is not one.
 ///
 /// A connected `AF_UNIX` pair carries bytes through the same `write` path
 /// `write(2)` uses, so there is no second implementation to keep in step. The
-/// `None` case is what lets the syscall entry fall back to the TCP stack, whose
-/// sockets share the descriptor table.
+/// `None` case is what lets the syscall entry fall back to the TCP stack.
 pub fn send_local(fd: c_int, buf: *const u8, len: usize, flags: c_int) -> Option<isize> {
-    if !is_local_socket(fd) {
-        return None;
-    }
     if flags & !LOCAL_SEND_FLAGS != 0 {
-        return Some(-libc::EOPNOTSUPP as isize);
+        return local_socket_ops(fd).map(|_| -libc::EOPNOTSUPP as isize);
     }
     if len == 0 {
-        return Some(0);
+        return local_socket_ops(fd).map(|_| 0);
     }
     if buf.is_null() {
-        return Some(-libc::EFAULT as isize);
+        return local_socket_ops(fd).map(|_| -libc::EFAULT as isize);
     }
-    let file_ops = {
-        current_fd!(fd_manager, err: Some(-libc::EBADF as isize));
-        match fd_manager.get_file_ops(fd) {
-            Some(ops) => ops,
-            None => return Some(-libc::EBADF as isize),
-        }
-    };
-    let slice = unsafe { slice::from_raw_parts(buf, len) };
-    Some(match file_ops.write(slice) {
-        Ok(n) => n as isize,
-        Err(e) => e.to_errno() as isize,
-    })
+    let ops = local_socket_ops(fd)?;
+    Some(stage_through(&ops, buf as usize, len, true))
 }
 
 /// `recv(2)` on a local socket pair, or `None` when `fd` is not one.
 pub fn recv_local(fd: c_int, buf: *mut u8, len: usize, flags: c_int) -> Option<isize> {
-    if !is_local_socket(fd) {
-        return None;
-    }
     if flags & !LOCAL_SEND_FLAGS != 0 {
-        return Some(-libc::EOPNOTSUPP as isize);
+        return local_socket_ops(fd).map(|_| -libc::EOPNOTSUPP as isize);
     }
     if len == 0 {
-        return Some(0);
+        return local_socket_ops(fd).map(|_| 0);
     }
     if buf.is_null() {
-        return Some(-libc::EFAULT as isize);
+        return local_socket_ops(fd).map(|_| -libc::EFAULT as isize);
     }
-    let file_ops = {
-        current_fd!(fd_manager, err: Some(-libc::EBADF as isize));
-        match fd_manager.get_file_ops(fd) {
-            Some(ops) => ops,
-            None => return Some(-libc::EBADF as isize),
-        }
-    };
-    let slice = unsafe { slice::from_raw_parts_mut(buf, len) };
-    Some(match file_ops.read(slice) {
-        Ok(n) => n as isize,
-        Err(e) => e.to_errno() as isize,
-    })
+    let ops = local_socket_ops(fd)?;
+    Some(stage_through(&ops, buf as usize, len, false))
 }
 
-/// Whether `fd` is one end of a local socket pair.
-fn is_local_socket(fd: c_int) -> bool {
-    current_fd!(fd_manager, err: false);
-    fd_manager
-        .get_file_ops(fd)
-        .is_some_and(|ops| ops.is_local_socket())
+/// Move up to `len` bytes between a user range and `ops`, one stage at a time.
+///
+/// `to_file` reads the range and writes it to the descriptor (`send`); the
+/// other direction reads the descriptor and fills the range (`recv`). Reads
+/// stop early and return what was transferred, which is what a stream socket
+/// promises: a short result is progress, not an error.
+///
+/// A caller without a user space — an app thread that passes the syscall its
+/// own buffer — is reached directly instead, the same way the fd-array
+/// delivery picks its path.
+fn stage_through(ops: &Arc<dyn FileOps>, addr: usize, len: usize, to_file: bool) -> isize {
+    let root = crate::mm::user_access::current_root().ok();
+    let mut stage = [0u8; USER_STAGE];
+    let mut done = 0usize;
+    while done < len {
+        let want = core::cmp::min(USER_STAGE, len - done);
+        let chunk = &mut stage[..want];
+        let at = addr + done;
+        if to_file {
+            let staged = match root {
+                Some(root) => crate::mm::user_access::copy_from_user(root, chunk, at).is_ok(),
+                None => false,
+            };
+            if !staged {
+                // SAFETY: the caller is a kernel thread with no user space, so
+                // the range is a kernel buffer it owns.
+                unsafe {
+                    copy_nonoverlapping(at as *const u8, chunk.as_mut_ptr(), want);
+                }
+            }
+            match ops.write(chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    done += n;
+                    if n < want {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if done == 0 {
+                        return e.to_errno() as isize;
+                    }
+                    break;
+                }
+            }
+        } else {
+            let n = match ops.read(chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    if done == 0 {
+                        return e.to_errno() as isize;
+                    }
+                    break;
+                }
+            };
+            let filled = &chunk[..n];
+            let copied = match root {
+                Some(root) => crate::mm::user_access::copy_to_user(root, at, filled).is_ok(),
+                None => false,
+            };
+            if !copied {
+                // SAFETY: as above — no user space means a kernel buffer.
+                unsafe {
+                    copy_nonoverlapping(filled.as_ptr(), at as *mut u8, n);
+                }
+            }
+            done += n;
+            if n < want {
+                break;
+            }
+        }
+    }
+    done as isize
 }
 
 pub fn ioctl(fd: c_int, request: c_ulong, arg: *mut c_void) -> c_int {
