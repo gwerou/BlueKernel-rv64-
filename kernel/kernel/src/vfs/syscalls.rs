@@ -403,7 +403,10 @@ pub fn write_fd_pair(fds: *mut c_int, pair: [c_int; 2]) -> c_int {
 /// not deliver one for a socket write, so accepting it is the whole handling.
 /// `MSG_DONTWAIT` is a per-call `O_NONBLOCK`, which the descriptor's own flags
 /// already express here.
-const LOCAL_SEND_FLAGS: c_int = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
+const MSG_NOSIGNAL: c_int = 0x4000;
+const MSG_DONTWAIT: c_int = 0x40;
+
+const LOCAL_SEND_FLAGS: c_int = MSG_NOSIGNAL | MSG_DONTWAIT;
 
 /// `send(2)` on a local socket pair, or `None` when `fd` is not one.
 ///
