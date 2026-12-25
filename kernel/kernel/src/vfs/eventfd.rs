@@ -140,11 +140,11 @@ impl FileOps for EventFdFile {
         }
         loop {
             let mut counter = self.counter.lock();
-            if let Some(sum) = counter.checked_add(value) {
-                if sum < COUNTER_MAX {
-                    *counter = sum;
-                    return Ok(core::mem::size_of::<u64>());
-                }
+            if let Some(sum) = counter.checked_add(value)
+                && sum < COUNTER_MAX
+            {
+                *counter = sum;
+                return Ok(core::mem::size_of::<u64>());
             }
             drop(counter);
             if self.is_nonblock() {
