@@ -37,6 +37,7 @@ mod fs;
 pub mod fsenv;
 mod inode;
 pub(crate) mod inode_mode;
+pub mod memfd;
 mod mount;
 pub mod path;
 pub mod pipe;

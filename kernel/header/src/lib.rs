@@ -142,6 +142,9 @@ pub mod syscalls {
         // connection a client and a compositor exchange requests over is this
         // shape, and nothing below the socket layer had a peer descriptor.
         SocketPair,
+        // A shared anonymous memory object: the pool a Wayland client draws
+        // into and hands over, mapped by both sides with `MAP_SHARED`.
+        MemfdCreate,
         LastNR,
     }
 }

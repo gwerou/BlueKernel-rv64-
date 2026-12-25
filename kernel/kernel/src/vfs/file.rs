@@ -217,6 +217,15 @@ pub trait FileOps: Send + Sync + Any {
     fn is_local_socket(&self) -> bool {
         false
     }
+    /// The physical run this descriptor stands for, if it is shared memory.
+    ///
+    /// `MAP_SHARED` on such a descriptor installs leaves that point at the run,
+    /// which is what makes one process's drawing visible to another. The pair
+    /// is `(base, length)`; descriptors that are not shared memory return
+    /// `None` and the mapping falls back to its own backing.
+    fn shared_region(&self) -> Option<(usize, usize)> {
+        None
+    }
 }
 
 // system file handler
