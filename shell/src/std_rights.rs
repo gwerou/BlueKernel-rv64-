@@ -131,8 +131,11 @@ fn main() {
     // the check reads the object rather than its offset.
     file.seek(std::io::SeekFrom::Start(0)).expect("seek");
     file.read_to_string(&mut payload).expect("read received");
-    assert_eq!(payload, "shared-pixels", "payload");
-    println!("std rights payload {}", payload);
+    // The object is 64 bytes: what the sender wrote, then the zero fill the
+    // size implies. The check is on the prefix, which is the data that moved.
+    const MARKER: &str = "shared-pixels";
+    assert!(payload.starts_with(MARKER), "payload");
+    println!("std rights payload {}", MARKER);
     core::mem::forget(file);
 
     println!("std rights done");
