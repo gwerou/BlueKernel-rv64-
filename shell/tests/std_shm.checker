@@ -12,14 +12,17 @@
 // COUNT: std shm map ok 0x[0-9a-f]+ 0x[0-9a-f]+ == 1
 // COUNT: std shm zero 1 == 1
 // COUNT: std shm shared 0x5a17c0de == 1
+// COUNT: std shm read 0x5a17c0de == 1
 // COUNT: std shm done == 1
 // SEND-AFTER: Hello, shell! :: /bin/std-shm\r
 //
 // A `std` program holding one shared memory object (`memfd_create` +
 // `ftruncate`) mapped twice with `MAP_SHARED`. The four lines are the
 // client-side proof of the pool a `wl_shm` buffer lives in: the object starts
-// zeroed, and a store through the first mapping is visible through the second,
-// so both mappings really name one run of frames instead of two copies.
+// zeroed, a store through the first mapping is visible through the second, so
+// both mappings really name one run of frames instead of two copies, and
+// `read(2)` on the descriptor returns the same bytes — the user buffer of a
+// syscall is reachable through the caller's page table.
 //
 // Prose goes last on purpose: the directive parser stops at the first line it
 // does not recognise.
