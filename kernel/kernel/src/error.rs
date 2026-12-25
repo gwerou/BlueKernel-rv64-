@@ -25,6 +25,7 @@ pub mod code {
     pub const ENOSPC: super::Error = super::Error(-libc::ENOSPC);
     pub const ENODATA: super::Error = super::Error(-libc::ENODATA);
     pub const ENOMEM: super::Error = super::Error(-libc::ENOMEM);
+    pub const EMFILE: super::Error = super::Error(-libc::EMFILE);
     pub const ENOSYS: super::Error = super::Error(-libc::ENOSYS);
     pub const EBUSY: super::Error = super::Error(-libc::EBUSY);
     pub const EIO: super::Error = super::Error(-libc::EIO);

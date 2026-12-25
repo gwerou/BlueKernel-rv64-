@@ -643,6 +643,12 @@ define_syscall_handler!(
 );
 
 define_syscall_handler!(
+    socketpair(fds: *mut c_int, domain: c_int, type_: c_int, protocol: c_int) -> c_int {
+        crate::vfs::unix_socket::socketpair(fds, domain, type_, protocol)
+    }
+);
+
+define_syscall_handler!(
     symlink(target: *const c_char, linkpath: *const c_char) -> c_int {
         vfs_syscalls::symlink(target, linkpath)
     }
@@ -1676,6 +1682,7 @@ syscall_table! {
     (Pread, pread),
     (Pwrite, pwrite),
     (Pipe2, pipe2),
+    (SocketPair, socketpair),
     (Symlink, symlink),
     (Readlink, readlink),
 }

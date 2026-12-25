@@ -24,7 +24,7 @@ use blueos_header::syscalls::NR::{
     Getsockopt, Ioctl, Link, Listen, Lseek, Mkdir, Mmap, MqClose, MqGetSetAttr, MqOpen,
     MqTimedReceive, MqTimedSend, MqUnlink, Munmap, Open, Pipe2, Pread, Pwrite, Read, Readlink,
     Recv, Recvfrom, Recvmsg, Rename, Rmdir, RtSigProcmask, RtSigSuspend, SchedYield, Send, Sendmsg,
-    Sendto, Setsockopt, Shutdown, Socket, Statfs, Symlink, Unlink, Write,
+    Sendto, Setsockopt, Shutdown, Socket, SocketPair, Statfs, Symlink, Unlink, Write,
 };
 use blueos_scal::bk_syscall;
 use libc::{
@@ -439,6 +439,13 @@ impl Syscall for Sys {
             return Err(Errno(libc::EINVAL));
         }
         to_result(bk_syscall!(Pipe2, fds.as_mut_ptr(), flags) as usize).map(|_| ())
+    }
+    fn socketpair(fds: &mut [c_int], domain: c_int, type_: c_int, protocol: c_int) -> Result<()> {
+        if fds.len() < 2 {
+            return Err(Errno(libc::EINVAL));
+        }
+        to_result(bk_syscall!(SocketPair, fds.as_mut_ptr(), domain, type_, protocol) as usize)
+            .map(|_| ())
     }
     fn pread(fildes: c_int, buf: &mut [u8], off: off_t) -> Result<usize> {
         to_result(bk_syscall!(

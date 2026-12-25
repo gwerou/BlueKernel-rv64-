@@ -138,6 +138,10 @@ pub mod syscalls {
         Symlink,
         // Read a symbolic link's target (`readlink(2)`) without following it.
         Readlink,
+        // A connected `AF_UNIX` pair. Appended with the rest: the Wayland
+        // connection a client and a compositor exchange requests over is this
+        // shape, and nothing below the socket layer had a peer descriptor.
+        SocketPair,
         LastNR,
     }
 }

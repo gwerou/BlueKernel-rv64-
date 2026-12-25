@@ -173,6 +173,31 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     ]
   }
 
+  # `/bin/std-sock`: a `std` program on both ends of an `AF_UNIX` pair. It is
+  # the client-side proof of the socket layer — `UnixStream::pair()` is the
+  # same connected stream a Wayland connection uses — so it gets its own
+  # binary rather than riding on `std_smoke_user`.
+  build_rust("std_sock_user") {
+    crate_type = "bin"
+    sources = [ "src/std_sock.rs" ]
+    deps = [
+      "//libs/libc",
+      "//libs/librs:crt1",
+      "//libs/librs:librs_swi",
+    ]
+    configs += [ "//build/boards/${board}:app_config" ]
+    linker_script = "link.x"
+    rustflags = [
+      "-Cpanic=abort",
+      "-Crelocation-model=static",
+      "-Clink-arg=-Wl,-static",
+      "-Clink-arg=-Wl,--no-pie",
+      "-Clink-arg=-nostartfiles",
+      "-Clink-arg=-Wl,-u,_start",
+      "-Clink-arg=-Wl,-e,_start",
+    ]
+  }
+
   # Interactive framebuffer/input test console shipped as `/bin/fb-paint`: it
   # `open`s `/dev/fb0`, reads live geometry with `FBIOGET_*`, maps the scanout
   # with `MAP_SHARED`, draws the real-parameter dashboard/pages with a software
@@ -328,6 +353,13 @@ if (filter_include(board_features, [ "user_shell" ]) != [] &&
   run_qemu_check("run_std_smoke_check") {
     runner = ":shell_solo_runner"
     checker = "tests/std_smoke.checker"
+  }
+
+  # The same image driving `/bin/std-sock`: two descriptors of one connected
+  # `AF_UNIX` stream, both directions, then a clean EOF when the peer goes.
+  run_qemu_check("run_std_sock_check") {
+    runner = ":shell_solo_runner"
+    checker = "tests/std_sock.checker"
   }
 
   run_qemu_check("run_shell_solo_small_check") {
