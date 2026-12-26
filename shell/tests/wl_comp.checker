@@ -1,0 +1,37 @@
+// TOTAL-TIMEOUT: 240
+// NEWLINE-TIMEOUT: 120
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
+// ASSERT-FAIL: user .* — killing process
+// ASSERT-FAIL: execve: loader pipeline failed
+// ASSERT-FAIL: Unknown command
+// COUNT: Hello, shell! == 1
+// COUNT: wl comp geometry [0-9]+x[0-9]+ 32bpp [0-9]+ stride == 1
+// COUNT: wl comp listening /tmp/wayland-0 == 1
+// COUNT: wl comp accepted == 1
+// COUNT: wl comp frame 1 pixel 4278190080 4278206271 == 1
+// COUNT: wl comp frame 2 pixel 4210688 4226879 == 1
+// COUNT: wl comp client exit 0 == 1
+// COUNT: wl comp restored == 1
+// COUNT: wl comp done == 1
+// SEND-AFTER: Hello, shell! :: /bin/wl-comp\r
+//
+// A compositor and a client in two processes. `/bin/wl-comp` maps `/dev/fb0`,
+// publishes `/tmp/wayland-0`, forks, and serves; the child allocates its own
+// `wl_shm` pool after the fork, so the descriptor really does cross the socket
+// rather than the compositor reading memory it already had a copy of.
+//
+// Two frames, two patterns, and the numbers are each frame's own corner
+// pixels read back out of the scanout mapping: `0xff000000`/`0xff003f3f` are
+// 4278190080/4278206271 for the first, `0x00404000`/`0x00407f3f` are
+// 4210688/4226879 for the second. The second frame replaces the first on the
+// panel, which is what makes "the compositor kept serving after the first
+// commit" a measured fact instead of a claim.
+//
+// The client exits rather than closing politely, so the loop ends on
+// end-of-file and `wl comp client exit 0` is the reaped status: a compositor
+// that treated a dead client as a protocol error would fail here.
+//
+// Prose goes last on purpose: the directive parser stops at the first line it
+// does not recognise.

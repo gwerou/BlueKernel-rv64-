@@ -331,6 +331,9 @@ if (_initramfs_enabled) {
   _wl_fb_elf_label = "//shell:wl_fb_user"
   _wl_fb_elf_path =
       get_label_info(_wl_fb_elf_label, "root_out_dir") + "/bin/wl_fb_user"
+  _wl_comp_elf_label = "//shell:wl_comp_user"
+  _wl_comp_elf_path =
+      get_label_info(_wl_comp_elf_label, "root_out_dir") + "/bin/wl_comp_user"
   _wl_draw_elf_label = "//shell:wl_draw_user"
   _wl_draw_elf_path =
       get_label_info(_wl_draw_elf_label, "root_out_dir") + "/bin/wl_draw_user"
@@ -353,6 +356,7 @@ if (_initramfs_enabled) {
       _evfd_elf_path,
       _wl_proto_elf_path,
       _wl_hello_elf_path,
+      _wl_comp_elf_path,
       _wl_draw_elf_path,
       _wl_fb_elf_path,
     ]
@@ -368,6 +372,7 @@ if (_initramfs_enabled) {
       _std_elf_label,
       _std_shm_elf_label,
       _std_sock_elf_label,
+      _wl_comp_elf_label,
       _wl_draw_elf_label,
       _wl_fb_elf_label,
       _wl_hello_elf_label,
@@ -408,6 +413,8 @@ if (_initramfs_enabled) {
       "/bin/wl-draw=" + rebase_path(_wl_draw_elf_path),
       "--file",
       "/bin/wl-fb=" + rebase_path(_wl_fb_elf_path),
+      "--file",
+      "/bin/wl-comp=" + rebase_path(_wl_comp_elf_path),
     ]
   }
 
