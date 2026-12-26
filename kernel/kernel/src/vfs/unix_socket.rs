@@ -340,17 +340,41 @@ impl FileOps for UnixEnd {
 
     fn send_with_control(&self, buf: &[u8], fds: FdPackage) -> Option<ControlSend> {
         Some((|| {
-            // The bytes go first: a peer that has gone away has to fail this
-            // call, and a queued descriptor nobody will read is a leak.
-            let n = self.write(buf)?;
-            if !fds.is_empty() {
+            // The package is queued before the bytes are published. A receiver
+            // blocked in `read` wakes the moment the write lands, and pairs the
+            // descriptors it finds with the message it just read, so publishing
+            // the bytes first leaves a window in which the message arrives with
+            // no descriptor attached: harmless when both ends are the same
+            // thread, a real race as soon as they are two processes.
+            let queued = if fds.is_empty() {
+                false
+            } else {
                 let mut state = self.inner.state.lock();
                 let peer_queue = match self.side {
                     Side::A => &mut state.control_to_b,
                     Side::B => &mut state.control_to_a,
                 };
                 peer_queue.push_back(Control { fds });
-            }
+                true
+            };
+            let n = match self.write(buf) {
+                Ok(n) => n,
+                Err(error) => {
+                    // Nothing was delivered, so nothing pairs with the package:
+                    // take it back rather than leave a descriptor waiting for a
+                    // message that will never come. A failed write has already
+                    // broken the connection, so this is the only writer.
+                    if queued {
+                        let mut state = self.inner.state.lock();
+                        let peer_queue = match self.side {
+                            Side::A => &mut state.control_to_b,
+                            Side::B => &mut state.control_to_a,
+                        };
+                        peer_queue.pop_back();
+                    }
+                    return Err(error);
+                }
+            };
             Ok(n)
         })())
     }
