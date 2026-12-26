@@ -30,15 +30,19 @@
 //! [`conn`] the connection and object table on top of them: ids to interfaces,
 //! `sendmsg`/`recvmsg` so a descriptor travels with the message that names it,
 //! and one walk over a batch that leaves the stream synchronised even when it
-//! meets a message it cannot interpret.
+//! meets a message it cannot interpret. [`comp`] is the compositor side built
+//! on that, with [`shm`] for the pools a client draws into.
 
 #![no_std]
 
+pub mod comp;
 pub mod conn;
 pub mod fd;
 pub mod proto;
+pub mod shm;
 pub mod wire;
 
+pub use comp::{Canvas, Compositor};
 pub use conn::{Connection, Direction, Objects};
 pub use proto::{Interface, Message, Signature};
 pub use wire::{decode, Arg, Header, Reader, Value, Writer, HEADER_LEN, MAX_FDS, MAX_MESSAGE};

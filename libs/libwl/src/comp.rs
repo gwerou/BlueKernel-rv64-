@@ -1,0 +1,625 @@
+// Copyright (c) 2026 vivo Mobile Communication Co., Ltd.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//       http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The compositor half of a session: the requests a client's window is made
+//! of, answered into pixels.
+//!
+//! [`crate::conn`] gets a batch of messages off a socket and keeps the object
+//! ids straight; this turns those requests into what the screen shows. The
+//! path is short on purpose — `wl_shm.create_pool` maps the descriptor the
+//! client sent, `wl_shm_pool.create_buffer` records a rectangle inside that
+//! mapping, and `wl_surface.commit` copies the rectangle into the output and
+//! hands the buffer back. Nothing is allocated and nothing is copied twice:
+//! a frame is a `memcpy` of rows out of a pool both ends already share.
+//!
+//! The output is a [`Canvas`] rather than a framebuffer, because the same code
+//! has to run where there is no `/dev/fb0` at all. A device compositor
+//! implements it over the scanout and gets `/bin/fb-paint`'s pixels on the
+//! panel; the check in this tree implements it over memory and gets the same
+//! pixels where they can be compared with what the client wrote.
+
+use crate::conn::{self, Connection, Event, Objects};
+use crate::proto;
+use crate::shm;
+use crate::wire::Value;
+
+/// `WL_SHM_FORMAT_XRGB8888`: one 32-bit word per pixel, alpha ignored. The one
+/// format every `wl_shm` client can be asked for, and the one the scanout of
+/// this board already takes.
+pub const FORMAT_XRGB8888: u32 = 1;
+
+/// Pools a session may hold open at once.
+pub const MAX_POOLS: usize = 4;
+
+/// Buffers, live or attached, across all pools.
+pub const MAX_BUFFERS: usize = 8;
+
+/// Surfaces, which is to say windows: one per client application.
+pub const MAX_SURFACES: usize = 4;
+
+/// `WL_DISPLAY_ERROR_INVALID_METHOD`.
+const INVALID_METHOD: u32 = 1;
+
+/// `WL_DISPLAY_ERROR_INVALID_ARGUMENT`: what a pool, buffer or surface that
+/// cannot exist is reported as. The finer `wl_shm` errors say the same thing
+/// with more words, and a client has to handle this one anyway.
+const INVALID_ARGUMENT: u32 = 2;
+
+/// The globals a session offers, with the versions this implementation speaks.
+pub const GLOBALS: [(&str, u32); 2] = [("wl_compositor", 4), ("wl_shm", 1)];
+
+/// Where a compositor's frames end up.
+pub trait Canvas {
+    /// Pixels across.
+    fn width(&self) -> u32;
+    /// Pixels down.
+    fn height(&self) -> u32;
+    /// Store one pixel, in the pool's own byte order.
+    fn put(&mut self, x: u32, y: u32, pixel: u32);
+    /// Read one back, which is how a check compares a frame with its source.
+    fn get(&self, x: u32, y: u32) -> u32;
+}
+
+/// A client's pixel storage: a descriptor, its length, and the mapping of it.
+#[derive(Clone, Copy)]
+pub struct Pool {
+    id: u32,
+    fd: i32,
+    size: u32,
+    base: *mut u8,
+}
+
+/// A rectangle inside a [`Pool`], ready to be shown.
+#[derive(Clone, Copy)]
+pub struct Buffer {
+    id: u32,
+    pool: u32,
+    offset: u32,
+    width: u32,
+    height: u32,
+    stride: u32,
+}
+
+/// A window: the buffer last committed to it, and where it sits.
+#[derive(Clone, Copy)]
+pub struct Surface {
+    id: u32,
+    /// `None` until the client attaches something, which is a window that
+    /// exists but shows nothing.
+    buffer: Option<u32>,
+    pending: Option<u32>,
+    x: i32,
+    y: i32,
+}
+
+/// The compositor's state: what clients have created, and the output.
+pub struct Compositor<C: Canvas> {
+    canvas: C,
+    pools: [Option<Pool>; MAX_POOLS],
+    buffers: [Option<Buffer>; MAX_BUFFERS],
+    surfaces: [Option<Surface>; MAX_SURFACES],
+    /// Frames shown, so a client that stops drawing is visible in a log.
+    pub commits: usize,
+    /// Buffers handed back, which a client waits for before reusing one.
+    pub releases: usize,
+}
+
+impl<C: Canvas> Compositor<C> {
+    /// A compositor with no clients yet, drawing into `canvas`.
+    pub fn new(canvas: C) -> Self {
+        Self {
+            canvas,
+            pools: [None; MAX_POOLS],
+            buffers: [None; MAX_BUFFERS],
+            surfaces: [None; MAX_SURFACES],
+            commits: 0,
+            releases: 0,
+        }
+    }
+
+    /// The output, for a caller that wants to look at what was drawn.
+    pub fn canvas(&self) -> &C {
+        &self.canvas
+    }
+
+    /// Answer one request.
+    ///
+    /// `Ok(())` when the request was handled or safely ignored: a client is
+    /// allowed to send requests this implementation does not care about, and
+    /// dropping one it will never hear about again is correct. `Err(())` means
+    /// a `wl_display.error` was sent and the client is expected to close.
+    pub fn handle(
+        &mut self,
+        conn: &mut Connection,
+        objects: &mut Objects,
+        event: Event,
+    ) -> Result<(), ()> {
+        // An object this end never heard of belongs to a newer peer: skip it,
+        // the stream stays framed, and nothing has to be said.
+        let Some(interface) = event.interface else {
+            return Ok(());
+        };
+        // A known object with an opcode its interface does not have is a
+        // protocol error, and the peer waits for the answer.
+        if !event.known {
+            self.error(conn, event.object, INVALID_METHOD, "no such request");
+            return Err(());
+        }
+        match (interface.name, event.opcode) {
+            ("wl_display", 0) => self.sync(conn, objects, event),
+            ("wl_display", 1) => self.get_registry(conn, objects, event),
+            ("wl_registry", 0) => self.bind(conn, objects, event),
+            ("wl_compositor", 0) => self.create_surface(conn, objects, event),
+            ("wl_shm", 0) => self.create_pool(conn, objects, event),
+            ("wl_shm_pool", 0) => self.create_buffer(conn, objects, event),
+            ("wl_shm_pool", 1) => {
+                self.destroy_pool(conn, objects, event);
+                Ok(())
+            }
+            ("wl_surface", 0) => {
+                self.destroy_surface(objects, event);
+                Ok(())
+            }
+            ("wl_surface", 1) => {
+                self.attach(objects, event);
+                Ok(())
+            }
+            ("wl_surface", 6) => self.commit(conn, objects, event),
+            ("wl_buffer", 0) => {
+                self.destroy_buffer(objects, event);
+                Ok(())
+            }
+            // `damage`, `set_buffer_scale` and the rest of `wl_surface` carry
+            // hints this implementation does not need: it copies whole
+            // buffers, so a hint changes nothing it would draw.
+            _ => Ok(()),
+        }
+    }
+
+    /// `wl_display.sync`: a `done` for the id the client chose, then the id is
+    /// released. Keeping it would leak the client's id space one round trip at
+    /// a time.
+    fn sync(
+        &mut self,
+        conn: &mut Connection,
+        objects: &mut Objects,
+        event: Event,
+    ) -> Result<(), ()> {
+        let Some(Value::NewId(callback)) = event.values.get(0) else {
+            self.error(conn, event.object, INVALID_ARGUMENT, "sync without id");
+            return Err(());
+        };
+        objects
+            .insert(conn::Object {
+                id: callback,
+                interface: &proto::WL_CALLBACK,
+            })
+            .ok_or(())?;
+        conn.request(callback, 0, |w| w.uint(callback)).ok_or(())?;
+        conn.flush().ok_or(())?;
+        objects.remove(callback);
+        conn.request(conn::DISPLAY_ID, 1, |w| w.uint(callback))
+            .ok_or(())?;
+        conn.flush().ok_or(())
+    }
+
+    /// `wl_display.get_registry`: one `global` per interface, named by its
+    /// position plus one, because zero is not a name the protocol uses.
+    fn get_registry(
+        &mut self,
+        conn: &mut Connection,
+        objects: &mut Objects,
+        event: Event,
+    ) -> Result<(), ()> {
+        let Some(Value::NewId(registry)) = event.values.get(0) else {
+            self.error(conn, event.object, INVALID_ARGUMENT, "no registry id");
+            return Err(());
+        };
+        objects
+            .insert(conn::Object {
+                id: registry,
+                interface: &proto::WL_REGISTRY,
+            })
+            .ok_or(())?;
+        for (index, (name, version)) in GLOBALS.iter().enumerate() {
+            conn.request(registry, 0, |w| {
+                w.uint(index as u32 + 1)?;
+                w.string(Some(name))?;
+                w.uint(*version)
+            })
+            .ok_or(())?;
+        }
+        conn.flush().ok_or(())
+    }
+
+    /// `wl_registry.bind`: the id is the client's, and the interface comes from
+    /// the name in the request rather than from this end's table, so a client
+    /// that binds something this compositor does not implement gets an object
+    /// it can talk to and no answers.
+    fn bind(
+        &mut self,
+        conn: &mut Connection,
+        objects: &mut Objects,
+        event: Event,
+    ) -> Result<(), ()> {
+        let (Some(Value::Uint(_name)), Some(Value::Str(interface))) =
+            (event.values.get(0), event.values.get(1))
+        else {
+            self.error(conn, event.object, INVALID_ARGUMENT, "bind without name");
+            return Err(());
+        };
+        let (Some(Value::Uint(version)), Some(Value::NewId(id))) =
+            (event.values.get(2), event.values.get(3))
+        else {
+            self.error(conn, event.object, INVALID_ARGUMENT, "bind without id");
+            return Err(());
+        };
+        let Some(name) = interface else {
+            self.error(
+                conn,
+                event.object,
+                INVALID_ARGUMENT,
+                "bind without interface",
+            );
+            return Err(());
+        };
+        let Some(known) = proto::lookup(name) else {
+            self.error(conn, event.object, INVALID_ARGUMENT, "unknown interface");
+            return Err(());
+        };
+        objects
+            .insert(conn::Object {
+                id,
+                interface: known,
+            })
+            .ok_or(())?;
+        // A client will not allocate a pool before it knows a format, so the
+        // announcement is part of the bind rather than an optional extra.
+        if known.name == "wl_shm" {
+            conn.request(id, 0, |w| w.uint(FORMAT_XRGB8888)).ok_or(())?;
+            conn.flush().ok_or(())?;
+        }
+        let _ = version;
+        Ok(())
+    }
+
+    /// `wl_compositor.create_surface`.
+    fn create_surface(
+        &mut self,
+        conn: &mut Connection,
+        objects: &mut Objects,
+        event: Event,
+    ) -> Result<(), ()> {
+        let Some(Value::NewId(id)) = event.values.get(0) else {
+            self.error(conn, event.object, INVALID_ARGUMENT, "no surface id");
+            return Err(());
+        };
+        objects
+            .insert(conn::Object {
+                id,
+                interface: &proto::WL_SURFACE,
+            })
+            .ok_or(())?;
+        for slot in self.surfaces.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(Surface {
+                    id,
+                    buffer: None,
+                    pending: None,
+                    x: 0,
+                    y: 0,
+                });
+                return Ok(());
+            }
+        }
+        self.error(conn, id, INVALID_ARGUMENT, "too many surfaces");
+        Err(())
+    }
+
+    /// `wl_shm.create_pool`: the descriptor arrives as `SCM_RIGHTS` data and is
+    /// mapped, after which the client's writes are this compositor's reads.
+    fn create_pool(
+        &mut self,
+        conn: &mut Connection,
+        objects: &mut Objects,
+        event: Event,
+    ) -> Result<(), ()> {
+        let (Some(Value::NewId(id)), Some(Value::Fd(index)), Some(Value::Int(size))) = (
+            event.values.get(0),
+            event.values.get(1),
+            event.values.get(2),
+        ) else {
+            self.error(
+                conn,
+                event.object,
+                INVALID_ARGUMENT,
+                "malformed create_pool",
+            );
+            return Err(());
+        };
+        let Some(&fd) = event.fds.get(index as usize) else {
+            self.error(conn, event.object, INVALID_ARGUMENT, "missing descriptor");
+            return Err(());
+        };
+        if size <= 0 {
+            self.error(conn, event.object, INVALID_ARGUMENT, "empty pool");
+            return Err(());
+        }
+        let Some(base) = shm::map(fd, size as u32) else {
+            self.error(conn, event.object, INVALID_ARGUMENT, "cannot map pool");
+            return Err(());
+        };
+        objects
+            .insert(conn::Object {
+                id,
+                interface: &proto::WL_SHM_POOL,
+            })
+            .ok_or(())?;
+        for slot in self.pools.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(Pool {
+                    id,
+                    fd,
+                    size: size as u32,
+                    base,
+                });
+                return Ok(());
+            }
+        }
+        // No slot left: the mapping is dropped here rather than leaked, since
+        // the client keeps its own descriptor and loses nothing by it.
+        unsafe { shm::unmap(base, size as usize) };
+        self.error(conn, id, INVALID_ARGUMENT, "too many pools");
+        Err(())
+    }
+
+    /// `wl_shm_pool.create_buffer`: the rectangle is checked against the pool
+    /// before it is recorded, because a buffer that runs past its mapping would
+    /// be read out of bounds on the frame that commits it.
+    fn create_buffer(
+        &mut self,
+        conn: &mut Connection,
+        objects: &mut Objects,
+        event: Event,
+    ) -> Result<(), ()> {
+        let (Some(Value::NewId(id)), Some(Value::Int(offset)), Some(Value::Int(width))) = (
+            event.values.get(0),
+            event.values.get(1),
+            event.values.get(2),
+        ) else {
+            self.error(conn, event.object, INVALID_ARGUMENT, "malformed buffer");
+            return Err(());
+        };
+        let (Some(Value::Int(height)), Some(Value::Int(stride)), Some(Value::Uint(format))) = (
+            event.values.get(3),
+            event.values.get(4),
+            event.values.get(5),
+        ) else {
+            self.error(conn, event.object, INVALID_ARGUMENT, "malformed buffer");
+            return Err(());
+        };
+        let Some(pool) = self.pool(event.object) else {
+            self.error(
+                conn,
+                event.object,
+                INVALID_ARGUMENT,
+                "buffer outside a pool",
+            );
+            return Err(());
+        };
+        if width <= 0 || height <= 0 {
+            self.error(conn, id, INVALID_ARGUMENT, "empty buffer");
+            return Err(());
+        }
+        if format != FORMAT_XRGB8888 {
+            self.error(conn, id, INVALID_ARGUMENT, "unsupported format");
+            return Err(());
+        }
+        let minimum = width as u32 * 4;
+        if (stride as u32) < minimum {
+            self.error(conn, id, INVALID_ARGUMENT, "stride shorter than a row");
+            return Err(());
+        }
+        let end = offset as u32 + stride as u32 * height as u32;
+        if offset < 0 || end > pool.size {
+            self.error(conn, id, INVALID_ARGUMENT, "buffer past its pool");
+            return Err(());
+        }
+        objects
+            .insert(conn::Object {
+                id,
+                interface: &proto::WL_BUFFER,
+            })
+            .ok_or(())?;
+        for slot in self.buffers.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(Buffer {
+                    id,
+                    pool: pool.id,
+                    offset: offset as u32,
+                    width: width as u32,
+                    height: height as u32,
+                    stride: stride as u32,
+                });
+                return Ok(());
+            }
+        }
+        self.error(conn, id, INVALID_ARGUMENT, "too many buffers");
+        Err(())
+    }
+
+    /// `wl_shm_pool.destroy`: the mapping goes back with it. The descriptor is
+    /// the client's and is not closed here.
+    fn destroy_pool(&mut self, _conn: &mut Connection, objects: &mut Objects, event: Event) {
+        let mut released = None;
+        for slot in self.pools.iter_mut() {
+            let Some(pool) = *slot else { continue };
+            if pool.id == event.object {
+                *slot = None;
+                released = Some(pool);
+            }
+        }
+        if let Some(pool) = released {
+            // The pages are this pool's alone while it lives, and it no longer
+            // does.
+            unsafe { shm::unmap(pool.base, pool.size as usize) };
+        }
+        // A destroyed pool takes its buffers with it: the protocol says so, and
+        // their ids are the client's to release.
+        for slot in self.buffers.iter_mut() {
+            let Some(buffer) = *slot else { continue };
+            if released.map(|pool| pool.id) == Some(buffer.pool) {
+                *slot = None;
+            }
+        }
+        objects.remove(event.object);
+    }
+
+    /// `wl_surface.destroy`.
+    fn destroy_surface(&mut self, objects: &mut Objects, event: Event) {
+        for slot in self.surfaces.iter_mut() {
+            let Some(surface) = *slot else { continue };
+            if surface.id == event.object {
+                *slot = None;
+            }
+        }
+        objects.remove(event.object);
+    }
+
+    /// `wl_buffer.destroy`.
+    fn destroy_buffer(&mut self, objects: &mut Objects, event: Event) {
+        for slot in self.buffers.iter_mut() {
+            let Some(buffer) = *slot else { continue };
+            if buffer.id == event.object {
+                *slot = None;
+            }
+        }
+        objects.remove(event.object);
+    }
+
+    /// `wl_surface.attach`: remembered until the commit. A null buffer detaches
+    /// the surface, which is a window that keeps its place and shows nothing.
+    fn attach(&mut self, _objects: &mut Objects, event: Event) {
+        let buffer = match event.values.get(0) {
+            Some(Value::Object(id)) if id != 0 => Some(id),
+            _ => None,
+        };
+        let x = match event.values.get(1) {
+            Some(Value::Int(x)) => x,
+            _ => 0,
+        };
+        let y = match event.values.get(2) {
+            Some(Value::Int(y)) => y,
+            _ => 0,
+        };
+        for slot in self.surfaces.iter_mut() {
+            let Some(surface) = slot else { continue };
+            if surface.id == event.object {
+                surface.pending = buffer;
+                surface.x = x;
+                surface.y = y;
+            }
+        }
+    }
+
+    /// `wl_surface.commit`: the pending buffer becomes the window's contents,
+    /// and is handed back so the client may draw the next frame into it.
+    fn commit(
+        &mut self,
+        conn: &mut Connection,
+        _objects: &mut Objects,
+        event: Event,
+    ) -> Result<(), ()> {
+        let mut shown = None;
+        for slot in self.surfaces.iter_mut() {
+            let Some(surface) = slot else { continue };
+            if surface.id == event.object {
+                surface.buffer = surface.pending;
+                shown = Some(*surface);
+            }
+        }
+        let Some(surface) = shown else {
+            return Ok(());
+        };
+        let Some(buffer_id) = surface.buffer else {
+            return Ok(());
+        };
+        self.blit(surface, buffer_id);
+        self.commits += 1;
+        // A buffer is single-use until released: the client waits for this
+        // before writing the next frame, so the copy above has to be done.
+        conn.request(buffer_id, 0, |_w| Some(())).ok_or(())?;
+        self.releases += 1;
+        conn.flush().ok_or(())
+    }
+
+    /// Copy one buffer into the output at the surface's position, clipped to
+    /// both the buffer and the output.
+    fn blit(&mut self, surface: Surface, buffer_id: u32) {
+        let Some(buffer) = self.buffer(buffer_id) else {
+            return;
+        };
+        let Some(pool) = self.pool(buffer.pool) else {
+            return;
+        };
+        let width = self.canvas.width() as i64;
+        let height = self.canvas.height() as i64;
+        for row in 0..buffer.height as i64 {
+            let y = surface.y as i64 + row;
+            if y < 0 || y >= height {
+                continue;
+            }
+            for column in 0..buffer.width as i64 {
+                let x = surface.x as i64 + column;
+                if x < 0 || x >= width {
+                    continue;
+                }
+                let at = buffer.offset as usize
+                    + buffer.stride as usize * row as usize
+                    + 4 * column as usize;
+                // The pool is mapped for this process and the bounds were
+                // checked when the buffer was created.
+                let pixel = unsafe { *(pool.base.add(at) as *const u32) };
+                self.canvas.put(x as u32, y as u32, pixel);
+            }
+        }
+    }
+
+    fn pool(&self, id: u32) -> Option<Pool> {
+        self.pools
+            .iter()
+            .flatten()
+            .find(|pool| pool.id == id)
+            .copied()
+    }
+
+    fn buffer(&self, id: u32) -> Option<Buffer> {
+        self.buffers
+            .iter()
+            .flatten()
+            .find(|buffer| buffer.id == id)
+            .copied()
+    }
+
+    /// Tell the client which request it may not send, which is the only answer
+    /// the protocol has for one.
+    fn error(&mut self, conn: &mut Connection, object: u32, code: u32, message: &str) {
+        let _ = conn.request(conn::DISPLAY_ID, 0, |w| {
+            w.object(object)?;
+            w.uint(code)?;
+            w.string(Some(message))
+        });
+        let _ = conn.flush();
+    }
+}

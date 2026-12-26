@@ -1,0 +1,48 @@
+// TOTAL-TIMEOUT: 240
+// NEWLINE-TIMEOUT: 120
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
+// ASSERT-FAIL: user .* — killing process
+// ASSERT-FAIL: execve: loader pipeline failed
+// ASSERT-FAIL: Unknown command
+// COUNT: Hello, shell! == 1
+// COUNT: wl draw connected == 1
+// COUNT: wl draw globals 2 == 1
+// COUNT: wl draw bound wl_compositor 3 == 1
+// COUNT: wl draw bound wl_shm 4 == 1
+// COUNT: wl draw format 1 == 1
+// COUNT: wl draw surface 5 == 1
+// COUNT: wl draw pool 6 16384 == 1
+// COUNT: wl draw buffer 7 64x64 == 1
+// COUNT: wl draw release == 2
+// COUNT: wl draw commits 1 == 1
+// COUNT: wl draw pixel 4278190080 4278206271 == 1
+// COUNT: wl draw pool 8 16384 == 1
+// COUNT: wl draw buffer 9 64x64 == 1
+// COUNT: wl draw commits 2 == 1
+// COUNT: wl draw pixel 4210688 4226879 == 1
+// COUNT: wl draw releases 2 == 1
+// COUNT: wl draw done == 1
+// SEND-AFTER: Hello, shell! :: /bin/wl-draw\r
+//
+// A frame, all the way from a client's pool to the compositor's output: the
+// descriptor crosses as `SCM_RIGHTS`, the pool is mapped `MAP_SHARED`, and a
+// commit copies rows out of it into the canvas.
+//
+// The two `pixel` lines are the check. Each pool is filled with a pattern in
+// which every pixel differs — `base | (y << 8) | x` — so the first pixel of a
+// frame (`0,0`) is the base colour and the last (`63,63`) is the base with the
+// corner's coordinates folded in. `0xff000000` and `0xff003f3f` are 4278190080
+// and 4278206271; `0x00404000` and `0x00407f3f` are 4210688 and 4226879. A
+// compositor that used the wrong stride, read the wrong pool, or never applied
+// the second commit would land on different numbers, not on a plausible image.
+//
+// `wl draw releases 2` is the buffers coming back: a release per commit, which
+// is what tells a client its pixels have been taken and the buffer is free
+// again. `wl draw format 1` is `wl_shm.format` with `XRGB8888`, sent in answer
+// to the bind because a client will not allocate a pool before it knows a
+// format it can draw in.
+//
+// Prose goes last on purpose: the directive parser stops at the first line it
+// does not recognise.
