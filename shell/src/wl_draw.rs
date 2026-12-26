@@ -52,8 +52,14 @@ const POOL_SIZE: i32 = STRIDE * SIDE;
 unsafe extern "C" {
     fn memfd_create(name: *const u8, flags: i32) -> i32;
     fn ftruncate(fd: i32, length: i64) -> i32;
-    fn pwrite(fd: i32, buf: *const core::ffi::c_void, count: usize, offset: i64) -> isize;
+    fn mmap(addr: *mut u8, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
 }
+
+/// `mmap(2)` protection bits and flags, spelled out because the target's C
+/// headers are newlib's.
+const PROT_READ: i32 = 1;
+const PROT_WRITE: i32 = 2;
+const MAP_SHARED: i32 = 1;
 
 /// The output a compositor draws into: a plain buffer here, the scanout on a
 /// board with a display.
@@ -91,25 +97,23 @@ impl Canvas for TestCanvas {
     }
 }
 
-/// Write one buffer's worth of a pattern: every pixel distinct, so a frame
-/// copied at the wrong stride or offset reads a value that is not its own.
-fn fill(pool: i32, base: u32) {
-    let mut row = [0u8; (SIDE * 4) as usize];
+/// Fill a pool through the client's own mapping, the way a real client draws:
+/// every pixel distinct, so a frame copied at the wrong stride or offset reads
+/// a value that is not its own.
+///
+/// The writes go through the mapping rather than through `write`, which is
+/// also half the point: the compositor reads these pages through a *different*
+/// mapping of the same object, so a frame arriving intact says the descriptor
+/// handed over by `SCM_RIGHTS` names that object and not a copy of it.
+fn fill(mapping: *mut u8, base: u32) {
     for y in 0..SIDE as u32 {
         for x in 0..SIDE as u32 {
             let pixel = base | (y << 8) | x;
-            let at = (x * 4) as usize;
-            row[at..at + 4].copy_from_slice(&pixel.to_le_bytes());
+            let at = (y * STRIDE as u32 + x * 4) as usize;
+            // `write_volatile` keeps every store in the program: the point is
+            // the memory the other end reads, not what the compiler can prove.
+            unsafe { core::ptr::write_volatile(mapping.add(at) as *mut u32, pixel) };
         }
-        let written = unsafe {
-            pwrite(
-                pool,
-                row.as_ptr() as *const core::ffi::c_void,
-                row.len(),
-                y as i64 * STRIDE as i64,
-            )
-        };
-        assert_eq!(written, row.len() as isize, "pwrite row");
     }
 }
 
@@ -224,7 +228,18 @@ fn make_pool(
     let pool = unsafe { memfd_create(b"wl-draw\0".as_ptr(), 0) };
     assert!(pool >= 0, "memfd_create");
     assert_eq!(unsafe { ftruncate(pool, POOL_SIZE as i64) }, 0, "ftruncate");
-    fill(pool, base);
+    let mapping = unsafe {
+        mmap(
+            core::ptr::null_mut(),
+            POOL_SIZE as usize,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            pool,
+            0,
+        )
+    };
+    assert_ne!(mapping as isize, -1, "mmap pool");
+    fill(mapping, base);
     client
         .request(shm, 0, |w| {
             w.object(pool_object)?;
