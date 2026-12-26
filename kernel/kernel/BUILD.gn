@@ -419,7 +419,8 @@ if (_initramfs_enabled) {
       "--file",
       "/bin/wl-fb=" + rebase_path(_wl_fb_elf_path),
       "--file",
-      "/bin/wl-client=" + rebase_path(_wl_client_elf_path),
+      "/bin/wl-client=" + rebase_path(_wlclient_path),
+      "--file",
       "/bin/wl-comp=" + rebase_path(_wl_comp_elf_path),
     ]
   }
