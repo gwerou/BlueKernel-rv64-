@@ -1,0 +1,40 @@
+// TOTAL-TIMEOUT: 240
+// NEWLINE-TIMEOUT: 120
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
+// ASSERT-FAIL: user .* — killing process
+// ASSERT-FAIL: execve: loader pipeline failed
+// ASSERT-FAIL: Unknown command
+// COUNT: Hello, shell! == 1
+// COUNT: wl proto connect == 1
+// COUNT: wl proto hex 010000000c00010002000000 == 1
+// COUNT: wl proto request wl_display.get_registry n=2 == 1
+// COUNT: wl proto request wl_registry.bind u=3 s=wl_compositor u=4 n=4 == 1
+// COUNT: wl proto request wl_shm.create_pool n=5 h=0 i=4096 == 1
+// COUNT: wl proto pool BGRX via [0-9]+ == 1
+// COUNT: wl proto pool size 4096 == 1
+// COUNT: wl proto request wl_surface.attach o=0 i=0 i=0 == 1
+// COUNT: wl proto request wl_surface.commit == 1
+// COUNT: wl proto event wl_callback.done u=1 == 1
+// COUNT: wl proto event wl_registry.global u=1 s=wl_compositor u=4 == 1
+// COUNT: wl proto skip 32 == 1
+// COUNT: wl proto event wl_registry.global_remove u=7 == 1
+// COUNT: wl proto done == 1
+// SEND-AFTER: Hello, shell! :: /bin/wl-proto\r
+//
+// `libs/libwl`'s wire format over the socket it exists to serve, both ends in
+// one image and started by the shell through fork/execve.
+//
+// The hex line pins the smallest core message byte for byte:
+// `wl_display.get_registry` is object 1, size 12, opcode 1, one word of
+// argument, little-endian. `wl_registry.bind` checks that a thirteen byte
+// interface name is padded so the version that follows stays on its word, and
+// `create_pool` checks that the descriptor arrives as index 0 while the pool
+// the receiver reads is the sender's `memfd` (its first four bytes and its
+// size). `wl proto skip 32` is the property a compositor cannot do without: a
+// message for an object this end does not know is stepped over by its own size
+// word, and the next message still parses as `global_remove`.
+//
+// Prose goes last on purpose: the directive parser stops at the first line it
+// does not recognise.
