@@ -26,14 +26,19 @@
 //! the second: the format is a documented, stable ABI, and every tool a client
 //! needs on our side is a few hundred lines of `core`.
 //!
-//! [`wire`] is the byte format, [`proto`] the core interfaces as data. A
-//! transport and an object table follow once the codec has a real peer to talk
-//! to; both build on exactly these two.
+//! [`wire`] is the byte format, [`proto`] the core interfaces as data, and
+//! [`conn`] the connection and object table on top of them: ids to interfaces,
+//! `sendmsg`/`recvmsg` so a descriptor travels with the message that names it,
+//! and one walk over a batch that leaves the stream synchronised even when it
+//! meets a message it cannot interpret.
 
 #![no_std]
 
+pub mod conn;
+pub mod fd;
 pub mod proto;
 pub mod wire;
 
+pub use conn::{Connection, Direction, Objects};
 pub use proto::{Interface, Message, Signature};
 pub use wire::{decode, Arg, Header, Reader, Value, Writer, HEADER_LEN, MAX_FDS, MAX_MESSAGE};

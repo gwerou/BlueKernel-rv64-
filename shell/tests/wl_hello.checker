@@ -1,0 +1,46 @@
+// TOTAL-TIMEOUT: 240
+// NEWLINE-TIMEOUT: 120
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
+// ASSERT-FAIL: user .* — killing process
+// ASSERT-FAIL: execve: loader pipeline failed
+// ASSERT-FAIL: Unknown command
+// COUNT: Hello, shell! == 1
+// COUNT: wl hello connected == 1
+// COUNT: wl hello global 1 wl_compositor 4 == 1
+// COUNT: wl hello global 2 wl_shm 1 == 1
+// COUNT: wl hello global 3 wl_seat 7 == 1
+// COUNT: wl hello bound wl_compositor 4 == 1
+// COUNT: wl hello bound wl_shm 1 == 1
+// COUNT: wl hello callback 5 == 1
+// COUNT: wl hello deleted 5 == 1
+// COUNT: wl hello pool 4096 == 1
+// COUNT: wl hello marker BGRX == 1
+// COUNT: wl hello surface 7 == 1
+// COUNT: wl hello error 3 1 no such request == 1
+// COUNT: wl hello totals globals=3 done=1 deleted=1 errors=1 == 1
+// COUNT: wl hello done == 1
+// SEND-AFTER: Hello, shell! :: /bin/wl-hello\r
+//
+// A Wayland session in one image: a client and a compositor that are both
+// `libs/libwl`, talking over a name published with `bind` and joined with
+// `connect`.
+//
+// The ids in these lines are the client's, chosen by `Objects::allocate` and
+// therefore consecutive: the display is 1, the registry 2, the compositor 3,
+// the allocator 4, the callback 5, the pool 6 and the surface 7. Both tables
+// have to agree on every one of them, which is why `bound` names the
+// interface the compositor resolved from the registry's string rather than
+// the id it was told.
+//
+// `wl hello callback 5` and `wl hello deleted 5` are the round trip and its
+// release: `wl_display.sync` creates the callback, `done` echoes its id, and
+// `delete_id` says the id may be used again. `wl hello marker BGRX` is the
+// client's own bytes read out of the descriptor the compositor received — a
+// `wl_shm` pool is shared, not copied. `wl hello error 3 1 no such request`
+// is the answer to `wl_compositor`'s opcode 9, which the interface does not
+// have.
+//
+// Prose goes last on purpose: the directive parser stops at the first line it
+// does not recognise.
