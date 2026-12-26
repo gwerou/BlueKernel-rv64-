@@ -84,17 +84,20 @@ impl Signature {
     /// The codes one at a time, in wire order, with `?` dropped: it qualifies
     /// the argument that follows rather than being one.
     pub fn iter(&self) -> impl Iterator<Item = Arg> + '_ {
-        self.text.bytes().filter(|code| *code != b'?').map(|code| match code {
-            b'i' => Arg::Int,
-            b'u' => Arg::Uint,
-            b'f' => Arg::Fixed,
-            b's' => Arg::Str,
-            b'a' => Arg::Array,
-            b'o' => Arg::Object,
-            b'n' => Arg::NewId,
-            b'h' => Arg::Fd,
-            _ => unreachable!("Signature::new checked every code"),
-        })
+        self.text
+            .bytes()
+            .filter(|code| *code != b'?')
+            .map(|code| match code {
+                b'i' => Arg::Int,
+                b'u' => Arg::Uint,
+                b'f' => Arg::Fixed,
+                b's' => Arg::Str,
+                b'a' => Arg::Array,
+                b'o' => Arg::Object,
+                b'n' => Arg::NewId,
+                b'h' => Arg::Fd,
+                _ => unreachable!("Signature::new checked every code"),
+            })
     }
 }
 
@@ -211,10 +214,7 @@ const WL_SEAT_REQUESTS: &[Message] = &[
     Message::new("release", ""),
 ];
 
-const WL_SEAT_EVENTS: &[Message] = &[
-    Message::new("capabilities", "u"),
-    Message::new("name", "s"),
-];
+const WL_SEAT_EVENTS: &[Message] = &[Message::new("capabilities", "u"), Message::new("name", "s")];
 
 const WL_POINTER_REQUESTS: &[Message] = &[
     // The `u` before the surface is the serial of the enter event; the object
