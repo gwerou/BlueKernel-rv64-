@@ -33,14 +33,13 @@
 use core::arch::asm;
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 
-use blueos_header::syscalls::NR::{ExitThread, Fork, Wait4};
+use blueos_header::syscalls::NR::{Execve, ExitThread, Fork, Wait4};
 use librs::syscall::{Sys, Syscall};
 use libwl::comp::{Canvas, Compositor};
 use libwl::conn::{self, Connection, Direction, Event, Objects};
-use libwl::proto;
-use libwl::wire::{Value, MAX_MESSAGE};
+use libwl::wire::MAX_MESSAGE;
 
 // Nothing here names `librs` beyond the syscall wrapper: the C layer `std`
 // calls lives there, so the crate has to be in the link either way.
@@ -49,26 +48,17 @@ extern crate librs;
 const PATH: &str = "/tmp/wayland-0";
 
 const SIDE: i32 = 64;
-const STRIDE: i32 = SIDE * 4;
-const POOL_SIZE: i32 = STRIDE * SIDE;
 const PLACE_X: i32 = 5;
 const PLACE_Y: i32 = 3;
 
-/// The two patterns the client draws, one per frame: the second one replaces
-/// the first on the panel, so a compositor that stopped at the first commit is
-/// caught by the last readback rather than by the exit status.
-const FRAME_1: u32 = 0xff00_0000;
-const FRAME_2: u32 = 0x0040_4000;
-const FRAMES: usize = 2;
-
+/// The compositor needs the panel's address and the client needs the pool's,
+/// and they are no longer the same address space: this one maps `/dev/fb0`.
 const PAGE: usize = 4096;
 const PROT_READ: i32 = 1;
 const PROT_WRITE: i32 = 2;
 const MAP_SHARED: i32 = 1;
 
 unsafe extern "C" {
-    fn memfd_create(name: *const u8, flags: i32) -> i32;
-    fn ftruncate(fd: i32, length: i64) -> i32;
     fn mmap(addr: *mut u8, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
 }
 
@@ -164,146 +154,6 @@ impl Canvas for FbCanvas {
     }
 }
 
-fn fill(mapping: *mut u8, base: u32) {
-    for y in 0..SIDE as u32 {
-        for x in 0..SIDE as u32 {
-            let pixel = base | (y << 8) | x;
-            let at = (y * STRIDE as u32 + x * 4) as usize;
-            unsafe { core::ptr::write_volatile(mapping.add(at) as *mut u32, pixel) };
-        }
-    }
-}
-
-/// The client half, run by the child process.
-///
-/// It allocates its own pool *after* the fork, so nothing it draws is memory
-/// the compositor could see without the descriptor crossing the socket.
-fn run_client() {
-    let stream = UnixStream::connect(PATH).expect("connect");
-    let mut client = Connection::new(stream.as_raw_fd());
-    let mut objects = Objects::new();
-
-    let registry = objects.allocate().expect("id");
-    objects
-        .insert(conn::Object {
-            id: registry,
-            interface: &proto::WL_REGISTRY,
-        })
-        .expect("registry");
-    client
-        .request(conn::DISPLAY_ID, 1, |w| w.object(registry))
-        .expect("get_registry");
-    client.flush().expect("flush");
-
-    let mut compositor = 0;
-    let mut shm = 0;
-    for (index, (interface, version)) in libwl::comp::GLOBALS.iter().enumerate() {
-        let id = objects.allocate().expect("id");
-        client
-            .request(registry, 0, |w| {
-                w.uint(index as u32 + 1)?;
-                w.string(Some(interface))?;
-                w.uint(*version)?;
-                w.object(id)
-            })
-            .expect("bind");
-        client.flush().expect("flush bind");
-        objects
-            .insert(conn::Object {
-                id,
-                interface: proto::lookup(interface).expect("interface"),
-            })
-            .expect("client object");
-        if *interface == "wl_compositor" {
-            compositor = id;
-        } else {
-            shm = id;
-        }
-    }
-
-    let surface = objects.allocate().expect("id");
-    objects
-        .insert(conn::Object {
-            id: surface,
-            interface: &proto::WL_SURFACE,
-        })
-        .expect("surface");
-    client
-        .request(compositor, 0, |w| w.object(surface))
-        .expect("create_surface");
-    client.flush().expect("flush surface");
-
-    // Two frames, two pools: a frame's pixels belong to the frame, so the
-    // second one does not wait for a release to reuse the first.
-    for base in [FRAME_1, FRAME_2] {
-        let pool_object = objects.allocate().expect("id");
-        objects
-            .insert(conn::Object {
-                id: pool_object,
-                interface: &proto::WL_SHM_POOL,
-            })
-            .expect("pool");
-        let pool = unsafe { memfd_create(b"wl-comp\0".as_ptr(), 0) };
-        assert!(pool >= 0, "memfd_create");
-        assert_eq!(unsafe { ftruncate(pool, POOL_SIZE as i64) }, 0, "ftruncate");
-        let mapping = unsafe {
-            mmap(
-                core::ptr::null_mut(),
-                POOL_SIZE as usize,
-                PROT_READ | PROT_WRITE,
-                MAP_SHARED,
-                pool,
-                0,
-            )
-        };
-        assert_ne!(mapping as isize, -1, "mmap pool");
-        fill(mapping, base);
-        // What the client itself reads back out of its own pool. If the panel
-        // disagrees with these two numbers the pixels crossed the socket; if
-        // they are already wrong here, the fill did not land.
-        println!(
-            "wl comp client pool filled {} {}",
-            unsafe { *(mapping as *const u32) },
-            unsafe { *(mapping.add(((SIDE * SIDE - 1) * 4) as usize) as *const u32) }
-        );
-        client
-            .request(shm, 0, |w| {
-                w.object(pool_object)?;
-                w.fd(pool)?;
-                w.int(POOL_SIZE)
-            })
-            .expect("create_pool");
-        client.flush().expect("flush pool");
-
-        let buffer = objects.allocate().expect("id");
-        objects
-            .insert(conn::Object {
-                id: buffer,
-                interface: &proto::WL_BUFFER,
-            })
-            .expect("buffer");
-        client
-            .request(pool_object, 0, |w| {
-                w.object(buffer)?;
-                w.int(0)?;
-                w.int(SIDE)?;
-                w.int(SIDE)?;
-                w.int(STRIDE)?;
-                w.uint(libwl::comp::FORMAT_XRGB8888)
-            })
-            .expect("create_buffer");
-        client
-            .request(surface, 1, |w| {
-                w.object(buffer)?;
-                w.int(PLACE_X)?;
-                w.int(PLACE_Y)
-            })
-            .expect("attach");
-        client.request(surface, 6, |_w| Some(())).expect("commit");
-        client.flush().expect("flush commit");
-    }
-}
-
 fn main() {
     let file = OpenOptions::new()
         .read(true)
@@ -373,10 +223,26 @@ fn main() {
     let pid = unsafe { raw_syscall3(Fork as usize, 0, 0, 0) } as isize;
     assert!(pid >= 0, "fork");
     if pid == 0 {
-        run_client();
+        // Replace the child image outright: from here on the client is
+        // `/bin/wl-client`, which has no compositor, no `/dev/fb0` and no way
+        // to reach the panel except by asking. `execve` returns only on
+        // failure, and a failure is reported rather than retried.
+        let path = b"/bin/wl-client\0";
+        let argv = [path.as_ptr() as *const u8, core::ptr::null()];
+        let envp: [*const u8; 1] = [core::ptr::null()];
+        println!("wl comp client exec /bin/wl-client");
+        let failed = unsafe {
+            raw_syscall3(
+                Execve as usize,
+                path.as_ptr() as usize,
+                argv.as_ptr() as usize,
+                envp.as_ptr() as usize,
+            )
+        } as isize;
+        println!("wl comp client exec failed {}", -failed);
         // `exit_group` would take the compositor down with it: the two are one
         // image until `execve`, and this one retires by itself.
-        unsafe { raw_syscall3(ExitThread as usize, 0, 0, 0) };
+        unsafe { raw_syscall3(ExitThread as usize, 127, 0, 0) };
         unreachable!();
     }
 
