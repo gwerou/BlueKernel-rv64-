@@ -719,9 +719,7 @@ define_syscall_handler!(application_begin_exit(status: c_int) -> c_long {
     #[cfg(loader_backend)]
     {
         let id = scheduler::current_thread_id();
-        let group = crate::loader::application::for_thread(id);
-        log::warn!("[app] begin_exit id={} found={}", id, group.is_some());
-        let Some(group) = group else {
+        let Some(group) = crate::loader::application::for_thread(id) else {
             return -(ESRCH as c_long);
         };
         group.begin_exit(id, status).map_or(-(EBUSY as c_long), |()| 0)
