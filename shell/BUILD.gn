@@ -314,6 +314,33 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     ]
   }
 
+  # `/bin/wl-hello`: a client and a compositor, both `libs/libwl`, talking over
+  # a named socket in one image. `wl-proto` pins the bytes of a message; this
+  # walks what the two ends do with them — globals, bind, a `sync` round trip
+  # that releases the callback id, a `wl_shm` pool shared as a descriptor, and
+  # the protocol error an unknown request earns.
+  build_rust("wl_hello_user") {
+    crate_type = "bin"
+    sources = [ "src/wl_hello.rs" ]
+    deps = [
+      "//libs/libc",
+      "//libs/librs:crt1",
+      "//libs/librs:librs_swi",
+      "//libs/libwl:libwl",
+    ]
+    configs += [ "//build/boards/${board}:app_config" ]
+    linker_script = "link.x"
+    rustflags = [
+      "-Cpanic=abort",
+      "-Crelocation-model=static",
+      "-Clink-arg=-Wl,-static",
+      "-Clink-arg=-Wl,--no-pie",
+      "-Clink-arg=-nostartfiles",
+      "-Clink-arg=-Wl,-u,_start",
+      "-Clink-arg=-Wl,-e,_start",
+    ]
+  }
+
   # Interactive framebuffer/input test console shipped as `/bin/fb-paint`: it
   # `open`s `/dev/fb0`, reads live geometry with `FBIOGET_*`, maps the scanout
   # with `MAP_SHARED`, draws the real-parameter dashboard/pages with a software
@@ -498,6 +525,15 @@ if (filter_include(board_features, [ "user_shell" ]) != [] &&
   run_qemu_check("run_std_listen_check") {
     runner = ":shell_solo_runner"
     checker = "tests/std_listen.checker"
+  }
+
+  # The same image driving `/bin/wl-hello`: one id space shared by a client
+  # and a compositor, a round trip that frees its id, a pool that stays one
+  # object across the socket, and the error reply to an opcode that does not
+  # exist.
+  run_qemu_check("run_wl_hello_check") {
+    runner = ":shell_solo_runner"
+    checker = "tests/wl_hello.checker"
   }
 
   # The same image driving `/bin/std-eventfd`: a counter drained by one read,

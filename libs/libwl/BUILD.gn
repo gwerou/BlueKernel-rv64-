@@ -19,4 +19,8 @@
 rust_library("libwl") {
   crate_name = "libwl"
   crate_root = "src/lib.rs"
+
+  # Only for `sendmsg`/`recvmsg` and the `msghdr` types: the codec and the
+  # object table are `core`.
+  deps = [ "//libs/libc" ]
 }
