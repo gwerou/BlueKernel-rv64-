@@ -6,10 +6,13 @@
 // ASSERT-FAIL: user .* — killing process
 // ASSERT-FAIL: execve: loader pipeline failed
 // ASSERT-FAIL: Unknown command
+// ASSERT-FAIL: wl comp reject
 // COUNT: Hello, shell! == 1
 // COUNT: wl comp geometry [0-9]+x[0-9]+ 32bpp [0-9]+ stride == 1
 // COUNT: wl comp listening /tmp/wayland-0 == 1
 // COUNT: wl comp accepted == 1
+// COUNT: wl comp client pool filled 4278190080 4278206271 == 1
+// COUNT: wl comp client pool filled 4210688 4226879 == 1
 // COUNT: wl comp frame 1 pixel 4278190080 4278206271 == 1
 // COUNT: wl comp frame 2 pixel 4210688 4226879 == 1
 // COUNT: wl comp client exit 0 == 1

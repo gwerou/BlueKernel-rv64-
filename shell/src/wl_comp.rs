@@ -258,6 +258,14 @@ fn run_client() {
         };
         assert_ne!(mapping as isize, -1, "mmap pool");
         fill(mapping, base);
+        // What the client itself reads back out of its own pool. If the panel
+        // disagrees with these two numbers the pixels crossed the socket; if
+        // they are already wrong here, the fill did not land.
+        println!(
+            "wl comp client pool filled {} {}",
+            unsafe { *(mapping as *const u32) },
+            unsafe { *(mapping.add(((SIDE * SIDE - 1) * 4) as usize) as *const u32) }
+        );
         client
             .request(shm, 0, |w| {
                 w.object(pool_object)?;
@@ -398,7 +406,14 @@ fn main() {
         let mut handler = |(conn, comp): &mut (&mut Connection, &mut Compositor<FbCanvas>),
                            objects: &mut Objects,
                            event: Event| {
-            comp.handle(conn, objects, event).expect("request");
+            let object = event.object;
+            let opcode = event.opcode;
+            let known = event.known;
+            if comp.handle(conn, objects, event).is_err() {
+                // Name the request instead of panicking on `()`: a rejection
+                // here is the only trace of *which* message was refused.
+                println!("wl comp reject {object} {opcode} known={known}");
+            }
         };
         conn::dispatch(
             &mut (&mut server, &mut comp),
