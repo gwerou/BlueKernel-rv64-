@@ -8,8 +8,13 @@
 // ASSERT-FAIL: Unknown command
 // COUNT: Hello, shell! == 1
 // COUNT: std listen bound == 1
+// COUNT: std listen name /tmp/wayland-0 == 1
 // COUNT: std listen connected == 1
+// COUNT: std listen peer /tmp/wayland-0 == 1
+// COUNT: std listen anonymous == 1
 // COUNT: std listen accepted == 1
+// COUNT: std listen server-address /tmp/wayland-0 == 1
+// COUNT: std listen caller-anonymous == 1
 // COUNT: std listen request ping == 1
 // COUNT: std listen reply pong == 1
 // COUNT: std listen pool [0-9]+ == 1
@@ -24,6 +29,11 @@
 // `memfd` in `SCM_RIGHTS` data. `std listen payload shared-pixels` is the line
 // that matters for `wl_shm`: the receiver reads the sender's bytes out of the
 // descriptor it was handed over a *named* socket.
+//
+// The four address lines are `getsockname(2)` and `getpeername(2)`: the
+// listener reads back the name it published, the client reads the name it
+// reached and reports that it has none of its own, and the accepted descriptor
+// stands on the server's side of the address.
 //
 // Prose goes last on purpose: the directive parser stops at the first line it
 // does not recognise.

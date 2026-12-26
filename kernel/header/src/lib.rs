@@ -149,6 +149,15 @@ pub mod syscalls {
         // waiting in `poll(2)` has no other way to be woken from outside the
         // descriptors it is already watching.
         EventFd,
+        // The name a socket was bound to (`getsockname(2)`). A compositor
+        // binds `$XDG_RUNTIME_DIR/wayland-0` and its runtime asks the
+        // descriptor what name it published, so the string has to come back
+        // out of the socket layer rather than be remembered beside it.
+        GetSockName,
+        // The name on the far end (`getpeername(2)`): what a client reports
+        // as the compositor it reached, and what `accept(2)` already answers
+        // on the new descriptor.
+        GetPeerName,
         LastNR,
     }
 }

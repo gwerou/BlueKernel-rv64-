@@ -1453,6 +1453,33 @@ define_syscall_handler!(
 );
 
 define_syscall_handler!(
+    getsockname(sockfd: c_int, addr: *mut sockaddr, len: *mut socklen_t) -> c_int {
+        // The local layer knows the name it published; the network stack does
+        // not answer this call, so a descriptor that is neither reports
+        // `ENOTSOCK` instead of a silently empty address.
+        #[cfg(enable_vfs)]
+        if let Some(rc) =
+            vfs_syscalls::unix_socket_name(sockfd, addr as *mut u8, len as *mut u32, false)
+        {
+            return rc;
+        }
+        -(libc::ENOTSOCK as c_int)
+    }
+);
+
+define_syscall_handler!(
+    getpeername(sockfd: c_int, addr: *mut sockaddr, len: *mut socklen_t) -> c_int {
+        #[cfg(enable_vfs)]
+        if let Some(rc) =
+            vfs_syscalls::unix_socket_name(sockfd, addr as *mut u8, len as *mut u32, true)
+        {
+            return rc;
+        }
+        -(libc::ENOTSOCK as c_int)
+    }
+);
+
+define_syscall_handler!(
     setsockopt(sockfd: c_int, level: c_int, option_name: c_int, option_value: *const core::ffi::c_void, option_len: socklen_t) -> c_int {
         net_syscalls::setsockopt(sockfd, level, option_name, option_value, option_len)
     }
@@ -1730,6 +1757,12 @@ syscall_table! {
     (Recv,recv),
     (Recvfrom,recvfrom),
     (Shutdown,shutdown),
+    // The two calls that read a socket's own name back out of the descriptor.
+    // A compositor binds a name and then asks what it published; a client
+    // asks which name it reached. Everything else about a Wayland connection
+    // could already be expressed without them.
+    (GetSockName,getsockname),
+    (GetPeerName,getpeername),
     (Setsockopt,setsockopt),
     (Getsockopt,getsockopt),
     (Sendmsg,sendmsg),

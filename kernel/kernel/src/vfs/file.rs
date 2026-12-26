@@ -23,7 +23,7 @@ use crate::{
         utils::SeekFrom,
     },
 };
-use alloc::sync::Arc;
+use alloc::{string::String, sync::Arc};
 use core::{
     any::Any,
     ffi::c_int,
@@ -288,6 +288,22 @@ pub trait FileOps: Send + Sync + Any {
     /// Take the next connection as a new descriptor (`accept(2)`).
     fn accept_peer(&self) -> Result<Arc<dyn FileOps>, Error> {
         Err(code::ENOTSOCK)
+    }
+    /// The name this socket is bound to, if it has one (`getsockname(2)`).
+    ///
+    /// A descriptor that never bound a name answers `None`, and the entry
+    /// reports a bare `AF_UNIX` family for it — the same thing Linux says
+    /// about a client that connected without binding.
+    fn local_address(&self) -> Option<String> {
+        None
+    }
+    /// The name on the far end of a connection (`getpeername(2)`).
+    ///
+    /// A peer that bound no name of its own has none, which is the usual case
+    /// for a client: it connects to a published name and keeps the anonymous
+    /// end.
+    fn peer_address(&self) -> Option<String> {
+        None
     }
     /// Stop one or both directions without closing the descriptor
     /// (`shutdown(2)`): `0` reads, `1` writes, `2` both.
