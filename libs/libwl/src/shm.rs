@@ -23,6 +23,13 @@
 
 use core::ffi::c_void;
 
+/// `mmap(2)` protection bits and flags, spelled out rather than taken from
+/// `libc`: the target's C headers are newlib's, which does not publish them,
+/// and the numbers are the ABI's, not a header's.
+const PROT_READ: i32 = 1;
+const PROT_WRITE: i32 = 2;
+const MAP_SHARED: i32 = 1;
+
 /// Map `size` bytes of `fd` shared, so a write on either end is seen on both.
 ///
 /// `None` when the kernel refuses: a pool larger than memory, a descriptor
@@ -36,13 +43,15 @@ pub fn map(fd: i32, size: u32) -> Option<*mut u8> {
         libc::mmap(
             core::ptr::null_mut(),
             size as usize,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
             fd,
             0,
         )
     };
-    if base == libc::MAP_FAILED {
+    // The C layer reports failure the way the ABI does, as `MAP_FAILED`: every
+    // bit set, which is a negative address.
+    if base as isize == -1 {
         return None;
     }
     Some(base as *mut u8)
