@@ -285,6 +285,35 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     ]
   }
 
+  # `/bin/wl-proto`: the Wayland wire format over a real `AF_UNIX` pair, with
+  # `libs/libwl` doing the encoding on both ends. Every message a compositor
+  # and a client must agree on is built by one side and decoded by the other,
+  # including the descriptor that carries a `wl_shm` pool and a message for an
+  # object the reader does not know. The client side is `std`, the way a
+  # Wayland client here will be, and the codec is the same crate the
+  # compositor links.
+  build_rust("wl_proto_user") {
+    crate_type = "bin"
+    sources = [ "src/wl_proto.rs" ]
+    deps = [
+      "//libs/libc",
+      "//libs/librs:crt1",
+      "//libs/librs:librs_swi",
+      "//libs/libwl:libwl",
+    ]
+    configs += [ "//build/boards/${board}:app_config" ]
+    linker_script = "link.x"
+    rustflags = [
+      "-Cpanic=abort",
+      "-Crelocation-model=static",
+      "-Clink-arg=-Wl,-static",
+      "-Clink-arg=-Wl,--no-pie",
+      "-Clink-arg=-nostartfiles",
+      "-Clink-arg=-Wl,-u,_start",
+      "-Clink-arg=-Wl,-e,_start",
+    ]
+  }
+
   # Interactive framebuffer/input test console shipped as `/bin/fb-paint`: it
   # `open`s `/dev/fb0`, reads live geometry with `FBIOGET_*`, maps the scanout
   # with `MAP_SHARED`, draws the real-parameter dashboard/pages with a software
@@ -477,6 +506,14 @@ if (filter_include(board_features, [ "user_shell" ]) != [] &&
   run_qemu_check("run_std_eventfd_check") {
     runner = ":shell_solo_runner"
     checker = "tests/std_eventfd.checker"
+  }
+
+  # The same image driving `/bin/wl-proto`: message layout, a `wl_shm` pool
+  # crossing the socket as a descriptor, and an unknown message that must be
+  # stepped over without losing the one after it.
+  run_qemu_check("run_wl_proto_check") {
+    runner = ":shell_solo_runner"
+    checker = "tests/wl_proto.checker"
   }
 
   run_qemu_check("run_shell_solo_small_check") {

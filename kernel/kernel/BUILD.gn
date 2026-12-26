@@ -322,6 +322,9 @@ if (_initramfs_enabled) {
   _evfd_elf_label = "//shell:std_eventfd_user"
   _evfd_elf_path =
       get_label_info(_evfd_elf_label, "root_out_dir") + "/bin/std_eventfd_user"
+  _wl_proto_elf_label = "//shell:wl_proto_user"
+  _wl_proto_elf_path =
+      get_label_info(_wl_proto_elf_label, "root_out_dir") + "/bin/wl_proto_user"
 
   _initramfs_out = "${target_gen_dir}/initramfs.cpio"
   action("initramfs") {
@@ -339,6 +342,7 @@ if (_initramfs_enabled) {
       _std_sock_elf_path,
       _listen_elf_path,
       _evfd_elf_path,
+      _wl_proto_elf_path,
     ]
     deps = [
       _abi_elf_label,
@@ -352,6 +356,7 @@ if (_initramfs_enabled) {
       _std_elf_label,
       _std_shm_elf_label,
       _std_sock_elf_label,
+      _wl_proto_elf_label,
     ]
     args = [
       "--output",
@@ -380,6 +385,8 @@ if (_initramfs_enabled) {
       "/bin/std-listen=" + rebase_path(_listen_elf_path),
       "--file",
       "/bin/std-eventfd=" + rebase_path(_evfd_elf_path),
+      "--file",
+      "/bin/wl-proto=" + rebase_path(_wl_proto_elf_path),
     ]
   }
 
