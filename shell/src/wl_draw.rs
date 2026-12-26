@@ -397,6 +397,6 @@ fn main() {
         comp.canvas().get(SIDE as u32 - 1, SIDE as u32 - 1)
     );
 
-    println!("wl draw releases {}", counters.releases);
+    println!("wl draw handed back {}", counters.releases);
     println!("wl draw done");
 }
