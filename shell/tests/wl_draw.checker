@@ -22,7 +22,7 @@
 // COUNT: wl draw buffer 9 64x64 == 1
 // COUNT: wl draw commits 2 == 1
 // COUNT: wl draw pixel 4210688 4226879 == 1
-// COUNT: wl draw releases 2 == 1
+// COUNT: wl draw handed back 2 == 1
 // COUNT: wl draw done == 1
 // SEND-AFTER: Hello, shell! :: /bin/wl-draw\r
 //
@@ -38,7 +38,7 @@
 // compositor that used the wrong stride, read the wrong pool, or never applied
 // the second commit would land on different numbers, not on a plausible image.
 //
-// `wl draw releases 2` is the buffers coming back: a release per commit, which
+// `wl draw handed back 2` is the buffers coming back: a release per commit, which
 // is what tells a client its pixels have been taken and the buffer is free
 // again. `wl draw format 1` is `wl_shm.format` with `XRGB8888`, sent in answer
 // to the bind because a client will not allocate a pool before it knows a
