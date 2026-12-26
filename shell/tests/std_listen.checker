@@ -13,6 +13,8 @@
 // COUNT: std listen peer /tmp/wayland-0 == 1
 // COUNT: std listen anonymous == 1
 // COUNT: std listen accepted == 1
+// COUNT: std listen raw listener rc 0 len 17 == 1
+// COUNT: std listen raw server rc 0 len 17 == 1
 // COUNT: std listen server-address /tmp/wayland-0 == 1
 // COUNT: std listen caller-anonymous == 1
 // COUNT: std listen request ping == 1

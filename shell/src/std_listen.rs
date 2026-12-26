@@ -68,6 +68,7 @@ unsafe extern "C" {
     fn ftruncate(fd: i32, length: i64) -> i32;
     fn sendmsg(socket: i32, message: *const libc::msghdr, flags: i32) -> isize;
     fn recvmsg(socket: i32, message: *mut libc::msghdr, flags: i32) -> isize;
+    fn getsockname(socket: i32, address: *mut libc::sockaddr, address_len: *mut u32) -> i32;
 }
 
 /// Send `payload` plus descriptor `fd` over `socket`.
@@ -155,6 +156,24 @@ fn main() {
 
     let (mut server, _peer) = listener.accept().expect("accept");
     println!("std listen accepted");
+
+    // The raw bytes the kernel hands back, so a disagreement with `std`'s
+    // reader is visible instead of inferred.
+    for (label, fd) in [
+        ("listener", listener.as_raw_fd()),
+        ("server", server.as_raw_fd()),
+    ] {
+        let mut raw = [0u8; 128];
+        let mut raw_len: u32 = raw.len() as u32;
+        let rc = unsafe { getsockname(fd, raw.as_mut_ptr() as *mut libc::sockaddr, &mut raw_len) };
+        println!(
+            "std listen raw {} rc {} len {} head {:?}",
+            label,
+            rc,
+            raw_len,
+            &raw[..8]
+        );
+    }
 
     // An accepted connection stands on the server's side of the address: its
     // own name is the published one, and the far end has none.
