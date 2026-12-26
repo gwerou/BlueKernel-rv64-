@@ -81,6 +81,7 @@ blueos_board("riscv64") {
       "//shell:run_wl_proto_check",
       "//shell:run_wl_hello_check",
       "//shell:run_wl_draw_check",
+      "//shell:run_wl_comp_check",
       "//shell:run_wl_fb_check",
       "//shell:run_shell_solo_small_check",
     ]
