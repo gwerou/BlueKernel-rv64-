@@ -12,7 +12,7 @@
 // COUNT: std listen accepted == 1
 // COUNT: std listen request ping == 1
 // COUNT: std listen reply pong == 1
-// COUNT: std listen pool \[0-9\]+ == 1
+// COUNT: std listen pool [0-9]+ == 1
 // COUNT: std listen payload shared-pixels == 1
 // COUNT: std listen done == 1
 // SEND-AFTER: Hello, shell! :: /bin/std-listen\r
