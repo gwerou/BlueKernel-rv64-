@@ -588,7 +588,10 @@ impl UnixSocketFile {
     /// `local` is the name the listener published: an accepted connection
     /// carries the server's address, exactly as Linux reports it, while the
     /// client on the far end bound nothing and has no address to report.
-    fn from_end(end: Arc<UnixEnd>, local: Option<String>) -> Arc<dyn FileOps> {
+    /// `short_header` is the listener's spelling of the `sockaddr_un` header,
+    /// inherited so that every address this connection reports is written the
+    /// way the process that opened it reads one.
+    fn from_end(end: Arc<UnixEnd>, local: Option<String>, short_header: bool) -> Arc<dyn FileOps> {
         Arc::new(Self {
             shared: Arc::new(Shared {
                 role: Mutex::new(Role::Connected(end)),
@@ -597,7 +600,7 @@ impl UnixSocketFile {
                 refs: AtomicUsize::new(1),
             }),
             open_flags: AtomicI32::new(libc::O_RDWR),
-            short_header: AtomicBool::new(false),
+            short_header: AtomicBool::new(short_header),
         })
     }
 
@@ -670,7 +673,11 @@ impl UnixSocketFile {
         // server's side of the address, which is what `getsockname(2)` reports
         // for it and `getpeername(2)` reports on the client.
         let end = UnixEnd::new(inner, Side::B, 0);
-        Ok(Self::from_end(end, Some(listener.path.clone())))
+        Ok(Self::from_end(
+            end,
+            Some(listener.path.clone()),
+            self.short_header.load(Ordering::Relaxed),
+        ))
     }
 
     /// `connect(2)`: join the queue under `path`.
