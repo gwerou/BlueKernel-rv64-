@@ -1,0 +1,38 @@
+// TOTAL-TIMEOUT: 240
+// NEWLINE-TIMEOUT: 120
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
+// ASSERT-FAIL: user .* — killing process
+// ASSERT-FAIL: execve: loader pipeline failed
+// ASSERT-FAIL: Unknown command
+// COUNT: Hello, shell! == 1
+// COUNT: wl fb geometry [0-9]+x[0-9]+ 32bpp [0-9]+ stride [0-9]+ bytes == 1
+// COUNT: wl fb connected == 1
+// COUNT: wl fb format 1 == 1
+// COUNT: wl fb release == 1
+// COUNT: wl fb commits 1 == 1
+// COUNT: wl fb pixel 4278190080 4278206271 == 1
+// COUNT: wl fb flush ok == 1
+// COUNT: wl fb restored == 1
+// COUNT: wl fb done == 1
+// SEND-AFTER: Hello, shell! :: /bin/wl-fb\r
+//
+// A Wayland frame on the panel: the compositor's canvas is `/dev/fb0`, mapped
+// with the geometry the driver reports, and the client's `wl_shm` pool is a
+// separate mapping of the descriptor that crossed the socket.
+//
+// The `pixel` line is read back through the *scanout* mapping, at the offset
+// the surface was attached at: `5,3` is the buffer's first pixel and
+// `5+63,3+63` its last. `0xff000000` and `0xff003f3f` are 4278190080 and
+// 4278206271 — the same two numbers `wl-draw` checks against a canvas in
+// memory, now coming back out of the framebuffer. A compositor that wrote
+// nowhere, a canvas that answered from its own copy, or a surface placed at the
+// wrong origin would not produce them.
+//
+// The rectangle is saved before the frame and restored after it, so the console
+// underneath a run is the console that comes back: `wl fb restored` is that
+// promise, and the next command's output is the evidence.
+//
+// Prose goes last on purpose: the directive parser stops at the first line it
+// does not recognise.

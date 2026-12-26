@@ -367,6 +367,32 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     ]
   }
 
+  # `/bin/wl-fb`: the same compositor as `/bin/wl-draw`, with the scanout as its
+  # canvas. Pixels are checked by reading them back out of the `/dev/fb0`
+  # mapping at the offset the surface was attached at, so a compositor that
+  # wrote nowhere cannot pass.
+  build_rust("wl_fb_user") {
+    crate_type = "bin"
+    sources = [ "src/wl_fb.rs" ]
+    deps = [
+      "//libs/libc",
+      "//libs/librs:crt1",
+      "//libs/librs:librs_swi",
+      "//libs/libwl:libwl",
+    ]
+    configs += [ "//build/boards/${board}:app_config" ]
+    linker_script = "link.x"
+    rustflags = [
+      "-Cpanic=abort",
+      "-Crelocation-model=static",
+      "-Clink-arg=-Wl,-static",
+      "-Clink-arg=-Wl,--no-pie",
+      "-Clink-arg=-nostartfiles",
+      "-Clink-arg=-Wl,-u,_start",
+      "-Clink-arg=-Wl,-e,_start",
+    ]
+  }
+
   # Interactive framebuffer/input test console shipped as `/bin/fb-paint`: it
   # `open`s `/dev/fb0`, reads live geometry with `FBIOGET_*`, maps the scanout
   # with `MAP_SHARED`, draws the real-parameter dashboard/pages with a software
@@ -487,6 +513,13 @@ if (filter_include(board_features, [ "user_shell" ]) != [] &&
   run_qemu_check("run_fb_paint_check") {
     runner = ":shell_solo_gpu_runner"
     checker = "tests/fb_paint.checker"
+  }
+
+  # The same image with a virtio-gpu, driving `/bin/wl-fb`: a Wayland frame
+  # composited onto `/dev/fb0` and read back out of it.
+  run_qemu_check("run_wl_fb_check") {
+    runner = ":shell_solo_gpu_runner"
+    checker = "tests/wl_fb.checker"
   }
 
   # The same single-file image on a machine that is not the default one: two
