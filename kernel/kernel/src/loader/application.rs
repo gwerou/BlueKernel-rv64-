@@ -208,7 +208,6 @@ impl Group {
             state.main = Some(thread.clone());
             state.members.push(thread.clone());
         }
-        log::warn!("[app] register id={}", id);
         assert!(MEMBERS.irqsave_lock().insert(id, self.clone()).is_none());
         Application {
             group: self.clone(),
@@ -226,7 +225,6 @@ impl Group {
             state.members.push(thread);
         }
         // The member retains its ThreadNode, preventing id reuse until cleanup.
-        log::warn!("[app] register child id={}", id);
         assert!(MEMBERS.irqsave_lock().insert(id, self.clone()).is_none());
         Ok(())
     }
@@ -252,7 +250,6 @@ impl Group {
 
     pub(crate) fn finish(self: &Arc<Self>, id: usize) {
         let registered = { MEMBERS.irqsave_lock().remove(&id) };
-        log::warn!("[app] finish id={} registered={}", id, registered.is_some());
         let (member, main, complete) = {
             let mut state = self.state.irqsave_lock();
             let Some(index) = state.members.iter().position(|t| Thread::id(t) == id) else {
