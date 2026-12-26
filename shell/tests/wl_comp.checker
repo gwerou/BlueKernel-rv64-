@@ -7,12 +7,15 @@
 // ASSERT-FAIL: execve: loader pipeline failed
 // ASSERT-FAIL: Unknown command
 // ASSERT-FAIL: wl comp reject
+// ASSERT-FAIL: wl comp client exec failed
 // COUNT: Hello, shell! == 1
 // COUNT: wl comp geometry [0-9]+x[0-9]+ 32bpp [0-9]+ stride == 1
 // COUNT: wl comp listening /tmp/wayland-0 == 1
 // COUNT: wl comp accepted == 1
-// COUNT: wl comp client pool filled 4278190080 4278206271 == 1
-// COUNT: wl comp client pool filled 4210688 4226879 == 1
+// COUNT: wl comp client exec /bin/wl-client == 1
+// COUNT: wl client pool filled 4278190080 4278206271 == 1
+// COUNT: wl client pool filled 4210688 4226879 == 1
+// COUNT: wl client done == 1
 // COUNT: wl comp frame 1 pixel 4278190080 4278206271 == 1
 // COUNT: wl comp frame 2 pixel 4210688 4226879 == 1
 // COUNT: wl comp client exit 0 == 1
@@ -31,6 +34,10 @@
 // 4210688/4226879 for the second. The second frame replaces the first on the
 // panel, which is what makes "the compositor kept serving after the first
 // commit" a measured fact instead of a claim.
+//
+// The child is replaced by `/bin/wl-client` with `execve`, so the two ends are
+// separate executables and the client cannot reach the panel at all; its own
+// pool readbacks are printed from inside that second image.
 //
 // The client exits rather than closing politely, so the loop ends on
 // end-of-file and `wl comp client exit 0` is the reaped status: a compositor
