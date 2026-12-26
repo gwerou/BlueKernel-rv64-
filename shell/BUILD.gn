@@ -341,6 +341,32 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     ]
   }
 
+  # `/bin/wl-draw`: a client's pixels reaching a compositor's output. The
+  # descriptor crosses as `SCM_RIGHTS`, the pool is mapped `MAP_SHARED`, and a
+  # commit copies rows out of it; the two frames come from two different pools,
+  # so a compositor that kept drawing from its first mapping is caught.
+  build_rust("wl_draw_user") {
+    crate_type = "bin"
+    sources = [ "src/wl_draw.rs" ]
+    deps = [
+      "//libs/libc",
+      "//libs/librs:crt1",
+      "//libs/librs:librs_swi",
+      "//libs/libwl:libwl",
+    ]
+    configs += [ "//build/boards/${board}:app_config" ]
+    linker_script = "link.x"
+    rustflags = [
+      "-Cpanic=abort",
+      "-Crelocation-model=static",
+      "-Clink-arg=-Wl,-static",
+      "-Clink-arg=-Wl,--no-pie",
+      "-Clink-arg=-nostartfiles",
+      "-Clink-arg=-Wl,-u,_start",
+      "-Clink-arg=-Wl,-e,_start",
+    ]
+  }
+
   # Interactive framebuffer/input test console shipped as `/bin/fb-paint`: it
   # `open`s `/dev/fb0`, reads live geometry with `FBIOGET_*`, maps the scanout
   # with `MAP_SHARED`, draws the real-parameter dashboard/pages with a software
@@ -534,6 +560,13 @@ if (filter_include(board_features, [ "user_shell" ]) != [] &&
   run_qemu_check("run_wl_hello_check") {
     runner = ":shell_solo_runner"
     checker = "tests/wl_hello.checker"
+  }
+
+  # The same image driving `/bin/wl-draw`: two frames out of two pools, checked
+  # pixel by pixel against the patterns the client wrote.
+  run_qemu_check("run_wl_draw_check") {
+    runner = ":shell_solo_runner"
+    checker = "tests/wl_draw.checker"
   }
 
   # The same image driving `/bin/std-eventfd`: a counter drained by one read,

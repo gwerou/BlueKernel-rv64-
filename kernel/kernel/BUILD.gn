@@ -328,6 +328,9 @@ if (_initramfs_enabled) {
   _wl_hello_elf_label = "//shell:wl_hello_user"
   _wl_hello_elf_path =
       get_label_info(_wl_hello_elf_label, "root_out_dir") + "/bin/wl_hello_user"
+  _wl_draw_elf_label = "//shell:wl_draw_user"
+  _wl_draw_elf_path =
+      get_label_info(_wl_draw_elf_label, "root_out_dir") + "/bin/wl_draw_user"
 
   _initramfs_out = "${target_gen_dir}/initramfs.cpio"
   action("initramfs") {
@@ -347,6 +350,7 @@ if (_initramfs_enabled) {
       _evfd_elf_path,
       _wl_proto_elf_path,
       _wl_hello_elf_path,
+      _wl_draw_elf_path,
     ]
     deps = [
       _abi_elf_label,
@@ -360,6 +364,7 @@ if (_initramfs_enabled) {
       _std_elf_label,
       _std_shm_elf_label,
       _std_sock_elf_label,
+      _wl_draw_elf_label,
       _wl_hello_elf_label,
       _wl_proto_elf_label,
     ]
@@ -394,6 +399,8 @@ if (_initramfs_enabled) {
       "/bin/wl-proto=" + rebase_path(_wl_proto_elf_path),
       "--file",
       "/bin/wl-hello=" + rebase_path(_wl_hello_elf_path),
+      "--file",
+      "/bin/wl-draw=" + rebase_path(_wl_draw_elf_path),
     ]
   }
 
