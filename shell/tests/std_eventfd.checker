@@ -7,7 +7,7 @@
 // ASSERT-FAIL: execve: loader pipeline failed
 // ASSERT-FAIL: Unknown command
 // COUNT: Hello, shell! == 1
-// COUNT: std eventfd fd \[0-9\]+ == 1
+// COUNT: std eventfd fd [0-9]+ == 1
 // COUNT: std eventfd count 5 == 1
 // COUNT: std eventfd empty 1 == 1
 // COUNT: std eventfd sem 1 == 3
