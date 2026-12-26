@@ -559,9 +559,17 @@ impl<C: Canvas> Compositor<C> {
         self.commits += 1;
         // A buffer is single-use until released: the client waits for this
         // before writing the next frame, so the copy above has to be done.
-        conn.request(buffer_id, 0, |_w| Some(())).ok_or(())?;
-        self.releases += 1;
-        conn.flush().ok_or(())
+        //
+        // The release itself is best effort. A client that has already closed
+        // its end cannot hear it, and that says nothing about *this* request:
+        // the frame is on the output either way, and a compositor that
+        // answered a closed connection with a protocol error would take itself
+        // down every time a window quit.
+        if conn.request(buffer_id, 0, |_w| Some(())).is_some() {
+            self.releases += 1;
+            let _ = conn.flush();
+        }
+        Ok(())
     }
 
     /// Copy one buffer into the output at the surface's position, clipped to
