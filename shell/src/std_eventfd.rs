@@ -58,7 +58,12 @@ unsafe extern "C" {
 fn main() {
     // --- a counter that wakes a poller --------------------------------------
     let counter = unsafe { eventfd(0, EFD_NONBLOCK) };
-    assert!(counter >= 0, "eventfd");
+    assert!(
+        counter >= 0,
+        "eventfd returned {} ({})",
+        counter,
+        std::io::Error::last_os_error()
+    );
     println!("std eventfd fd {}", counter);
     let mut counter_file = unsafe { <std::fs::File as FromRawFd>::from_raw_fd(counter) };
 
