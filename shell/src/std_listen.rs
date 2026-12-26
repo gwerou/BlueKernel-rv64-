@@ -22,10 +22,19 @@
 //! thread and in order:
 //!
 //! * `std listen bound` — `bind(2)` published the name;
+//! * `std listen name` — `getsockname(2)` reads that name back out of the
+//!   listening descriptor, the way a runtime that bound late reports where it
+//!   ended up;
 //! * `std listen connected` — `connect(2)` found it and joined the queue
 //!   *before* anyone accepted, which is what a backlog means;
+//! * `std listen peer` / `std listen anonymous` — the client reads the name it
+//!   reached with `getpeername(2)`, and has no address of its own because it
+//!   bound nothing;
 //! * `std listen accepted` — `accept(2)` returned the other end as a
 //!   descriptor of its own;
+//! * `std listen server-address` / `std listen caller-anonymous` — that new
+//!   descriptor stands on the server's side of the address: the published
+//!   name is its own, and the far end is still unnamed;
 //! * `std listen request ping` / `std listen reply pong` — bytes cross the
 //!   accepted connection in both directions;
 //! * `std listen pool <n>` / `std listen payload shared-pixels` — a `memfd`
@@ -39,6 +48,7 @@
 use std::io::{Read, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 
 // Nothing here names `librs`: the C layer `std` calls lives there, so the crate
 // has to be in the link even though no item of it is referenced.
@@ -58,6 +68,7 @@ unsafe extern "C" {
     fn ftruncate(fd: i32, length: i64) -> i32;
     fn sendmsg(socket: i32, message: *const libc::msghdr, flags: i32) -> isize;
     fn recvmsg(socket: i32, message: *mut libc::msghdr, flags: i32) -> isize;
+    fn getsockname(socket: i32, address: *mut libc::sockaddr, address_len: *mut u32) -> i32;
 }
 
 /// Send `payload` plus descriptor `fd` over `socket`.
@@ -112,14 +123,69 @@ fn main() {
     let listener = UnixListener::bind(PATH).expect("bind");
     println!("std listen bound");
 
+    // --- ask the descriptor what name it published --------------------------
+    // `getsockname(2)` is how a runtime that bound a name in a helper reports
+    // the name it ended up with; the string has to come back out of the
+    // socket layer, not from a copy kept beside it.
+    let published = listener.local_addr().expect("listener local_addr");
+    assert_eq!(published.as_pathname(), Some(Path::new(PATH)), "bound name");
+    println!(
+        "std listen name {}",
+        published.as_pathname().unwrap().display()
+    );
+
     // --- the client side: find that name ------------------------------------
     // The listener has not accepted yet. `connect(2)` has to succeed anyway —
     // the connection waits in the backlog until `accept(2)` picks it up.
     let mut client = UnixStream::connect(PATH).expect("connect");
     println!("std listen connected");
 
+    // The name this client reached, read back from its own descriptor.
+    let reached = client.peer_addr().expect("client peer_addr");
+    assert_eq!(reached.as_pathname(), Some(Path::new(PATH)), "peer name");
+    println!(
+        "std listen peer {}",
+        reached.as_pathname().unwrap().display()
+    );
+
+    // And the name this client *has*: none. It connected without binding, so
+    // the only address it can report is the bare family.
+    let own = client.local_addr().expect("client local_addr");
+    assert_eq!(own.as_pathname(), None, "client bound no name");
+    println!("std listen anonymous");
+
     let (mut server, _peer) = listener.accept().expect("accept");
     println!("std listen accepted");
+
+    // The raw bytes the kernel hands back, so a disagreement with `std`'s
+    // reader is visible instead of inferred.
+    for (label, fd) in [
+        ("listener", listener.as_raw_fd()),
+        ("server", server.as_raw_fd()),
+    ] {
+        let mut raw = [0u8; 128];
+        let mut raw_len: u32 = raw.len() as u32;
+        let rc = unsafe { getsockname(fd, raw.as_mut_ptr() as *mut libc::sockaddr, &mut raw_len) };
+        println!(
+            "std listen raw {} rc {} len {} head {:?}",
+            label,
+            rc,
+            raw_len,
+            &raw[..8]
+        );
+    }
+
+    // An accepted connection stands on the server's side of the address: its
+    // own name is the published one, and the far end has none.
+    let served = server.local_addr().expect("server local_addr");
+    assert_eq!(served.as_pathname(), Some(Path::new(PATH)), "server name");
+    println!(
+        "std listen server-address {}",
+        served.as_pathname().unwrap().display()
+    );
+    let caller = server.peer_addr().expect("server peer_addr");
+    assert_eq!(caller.as_pathname(), None, "client has no name");
+    println!("std listen caller-anonymous");
 
     // --- bytes both ways over the accepted connection -----------------------
     client.write_all(b"ping").expect("write request");

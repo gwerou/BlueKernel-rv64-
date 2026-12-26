@@ -527,6 +527,12 @@ enum Role {
 
 struct Shared {
     role: Mutex<Role>,
+    /// The name `bind(2)` published for this descriptor, if any. Kept beside
+    /// the role so `getsockname(2)` answers from one place whether the socket
+    /// is still listening or has already been connected.
+    local: Mutex<Option<String>>,
+    /// The name `connect(2)` resolved: the peer's address, as this end sees it.
+    peer: Mutex<Option<String>>,
     /// Descriptors sharing this open file description. `close` tears down only
     /// when the last one goes, like every other driver here.
     refs: AtomicUsize,
@@ -568,6 +574,8 @@ impl UnixSocketFile {
         Ok(Arc::new(Self {
             shared: Arc::new(Shared {
                 role: Mutex::new(Role::Unbound),
+                local: Mutex::new(None),
+                peer: Mutex::new(None),
                 refs: AtomicUsize::new(1),
             }),
             open_flags: AtomicI32::new(libc::O_RDWR | flags),
@@ -576,14 +584,23 @@ impl UnixSocketFile {
     }
 
     /// Wrap an already connected end, for the descriptor `accept(2)` returns.
-    fn from_end(end: Arc<UnixEnd>) -> Arc<dyn FileOps> {
+    ///
+    /// `local` is the name the listener published: an accepted connection
+    /// carries the server's address, exactly as Linux reports it, while the
+    /// client on the far end bound nothing and has no address to report.
+    /// `short_header` is the listener's spelling of the `sockaddr_un` header,
+    /// inherited so that every address this connection reports is written the
+    /// way the process that opened it reads one.
+    fn from_end(end: Arc<UnixEnd>, local: Option<String>, short_header: bool) -> Arc<dyn FileOps> {
         Arc::new(Self {
             shared: Arc::new(Shared {
                 role: Mutex::new(Role::Connected(end)),
+                local: Mutex::new(local),
+                peer: Mutex::new(None),
                 refs: AtomicUsize::new(1),
             }),
             open_flags: AtomicI32::new(libc::O_RDWR),
-            short_header: AtomicBool::new(false),
+            short_header: AtomicBool::new(short_header),
         })
     }
 
@@ -619,6 +636,7 @@ impl UnixSocketFile {
         }
         let listener = Arc::new(PathListener::new(path.to_string()));
         names.insert(path.to_string(), listener.clone());
+        *self.shared.local.lock() = Some(path.to_string());
         *role = Role::Listening(listener);
         Ok(())
     }
@@ -650,9 +668,16 @@ impl UnixSocketFile {
         };
         let inner = listener.pop(self.is_nonblock())?;
         // `accept(2)` does not carry the listener's `O_NONBLOCK` or
-        // `O_CLOEXEC`; Linux hands back a plain blocking descriptor.
+        // `O_CLOEXEC`; Linux hands back a plain blocking descriptor. It does
+        // carry the listener's name: the accepted connection stands on the
+        // server's side of the address, which is what `getsockname(2)` reports
+        // for it and `getpeername(2)` reports on the client.
         let end = UnixEnd::new(inner, Side::B, 0);
-        Ok(Self::from_end(end))
+        Ok(Self::from_end(
+            end,
+            Some(listener.path.clone()),
+            self.short_header.load(Ordering::Relaxed),
+        ))
     }
 
     /// `connect(2)`: join the queue under `path`.
@@ -673,6 +698,7 @@ impl UnixSocketFile {
         let end = UnixEnd::new(inner, Side::A, 0);
         let mut role = self.shared.role.lock();
         *role = Role::Connected(end);
+        *self.shared.peer.lock() = Some(path.to_string());
         Ok(())
     }
 }
@@ -751,6 +777,14 @@ impl FileOps for UnixSocketFile {
 
     fn accept_peer(&self) -> Result<Arc<dyn FileOps>, Error> {
         self.accept()
+    }
+
+    fn local_address(&self) -> Option<String> {
+        self.shared.local.lock().clone()
+    }
+
+    fn peer_address(&self) -> Option<String> {
+        self.shared.peer.lock().clone()
     }
 
     fn shutdown(&self, how: c_int) -> Result<(), Error> {

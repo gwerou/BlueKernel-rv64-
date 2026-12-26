@@ -483,6 +483,23 @@ fn read_user_bytes(at: usize, dst: &mut [u8]) -> bool {
     }
 }
 
+/// Copy a kernel range into a user range, the write half of
+/// [`read_user_bytes`].
+fn write_user_bytes(at: usize, src: &[u8]) -> bool {
+    if at == 0 {
+        return false;
+    }
+    match crate::mm::user_access::current_root() {
+        Ok(root) => crate::mm::user_access::copy_to_user(root, at, src).is_ok(),
+        Err(_) => {
+            // SAFETY: no user space means the caller is a kernel thread and
+            // the range is a buffer it owns.
+            unsafe { copy_nonoverlapping(src.as_ptr(), at as *mut u8, src.len()) };
+            true
+        }
+    }
+}
+
 /// The path inside a caller's `sockaddr_un`.
 ///
 /// Only the pathname form is understood: an abstract name (one that starts
@@ -638,6 +655,65 @@ pub fn unix_accept(fd: c_int, addr: *mut u8, len: *mut u32) -> Option<c_int> {
         }
     }
     Some(new_fd)
+}
+
+/// `getsockname(2)`/`getpeername(2)` on a local socket, or `None` when `fd` is
+/// not one.
+///
+/// The answer is the string `bind(2)` published, or the one `connect(2)`
+/// resolved when `peer` asks for the other end. A socket that never had a name
+/// reports a bare `AF_UNIX` family with a two byte length — what a client that
+/// connected without binding has to say — and the header goes back in the
+/// spelling this caller used, for the same reason `accept(2)` does it: a
+/// reader that checks `sun_family` has to see the layout it writes itself.
+pub fn unix_socket_name(fd: c_int, addr: *mut u8, len: *mut u32, peer: bool) -> Option<c_int> {
+    let ops = local_socket_ops(fd)?;
+    if addr.is_null() || len.is_null() {
+        return Some(-libc::EFAULT);
+    }
+    let root = crate::mm::user_access::current_root().ok();
+    let capacity = read_user::<u32>(root, len as usize).unwrap_or(0) as usize;
+    if capacity < SOCKADDR_UN_PATH_OFFSET {
+        // Not even the family fits. Linux reports the size it would have
+        // written and leaves the buffer alone; there is nothing to say here
+        // beyond the family itself, so the same answer is enough.
+        write_user::<u32>(root, len as usize, &(SOCKADDR_UN_PATH_OFFSET as u32));
+        return Some(0);
+    }
+    let name = if peer {
+        ops.peer_address()
+    } else {
+        ops.local_address()
+    };
+    let mut raw = [0u8; SOCKADDR_UN_LEN];
+    let family = libc::AF_UNIX as u16;
+    if ops.short_sockaddr_header() {
+        // A length byte, then the one byte family: the layout this caller used
+        // on `bind(2)`.
+        raw[0] = SOCKADDR_UN_LEN as u8;
+        raw[1] = family as u8;
+    } else {
+        raw[..SOCKADDR_UN_PATH_OFFSET].copy_from_slice(&family.to_ne_bytes());
+    }
+    let mut used = SOCKADDR_UN_PATH_OFFSET;
+    if let Some(name) = name {
+        let room = capacity - SOCKADDR_UN_PATH_OFFSET;
+        let bytes = name.as_bytes();
+        let copied = core::cmp::min(bytes.len(), room);
+        raw[SOCKADDR_UN_PATH_OFFSET..SOCKADDR_UN_PATH_OFFSET + copied]
+            .copy_from_slice(&bytes[..copied]);
+        used += copied;
+        // The terminator counts toward the reported length when it fits, which
+        // is what a `sockaddr_un` from Linux carries.
+        if copied < room {
+            used += 1;
+        }
+    }
+    if !write_user_bytes(addr as usize, &raw[..used]) {
+        return Some(-libc::EFAULT);
+    }
+    write_user::<u32>(root, len as usize, &(used as u32));
+    Some(0)
 }
 
 /// `shutdown(2)` on a local socket, or `None` when `fd` is not one.

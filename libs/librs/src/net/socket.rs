@@ -14,8 +14,8 @@
 
 use crate::errno::ERRNO;
 pub use blueos_header::syscalls::NR::{
-    Accept, Bind, Connect, Getsockopt, Listen, Recv, Recvfrom, Recvmsg, Send, Sendmsg, Sendto,
-    Setsockopt, Shutdown, Socket,
+    Accept, Bind, Connect, GetPeerName, GetSockName, Getsockopt, Listen, Recv, Recvfrom, Recvmsg,
+    Send, Sendmsg, Sendto, Setsockopt, Shutdown, Socket,
 };
 use blueos_scal::bk_syscall;
 use core::ffi::{c_int, c_size_t, c_ssize_t, c_void};
@@ -118,6 +118,44 @@ pub unsafe extern "C" fn accept(
     _address_len: *mut libc::socklen_t,
 ) -> c_int {
     syscall_result(bk_syscall!(Accept, sock_fd, _address, _address_len) as isize) as c_int
+}
+
+/// Get the socket's own address
+///
+/// # C API
+/// `int getsockname(int socket, struct sockaddr *restrict address, socklen_t *restrict address_len);`
+///
+/// # Returns
+/// 0 on success, -1 on error
+///
+/// # Reference
+/// <https://pubs.opengroup.org/onlinepubs/9799919799/functions/getsockname.html>
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getsockname(
+    socket: c_int,
+    address: *mut libc::sockaddr,
+    address_len: *mut libc::socklen_t,
+) -> c_int {
+    syscall_result(bk_syscall!(GetSockName, socket, address, address_len) as isize) as c_int
+}
+
+/// Get the address of the socket's peer
+///
+/// # C API
+/// `int getpeername(int socket, struct sockaddr *restrict address, socklen_t *restrict address_len);`
+///
+/// # Returns
+/// 0 on success, -1 on error
+///
+/// # Reference
+/// <https://pubs.opengroup.org/onlinepubs/9799919799/functions/getpeername.html>
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getpeername(
+    socket: c_int,
+    address: *mut libc::sockaddr,
+    address_len: *mut libc::socklen_t,
+) -> c_int {
+    syscall_result(bk_syscall!(GetPeerName, socket, address, address_len) as isize) as c_int
 }
 
 /// Send message through socket
