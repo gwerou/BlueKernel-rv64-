@@ -178,11 +178,11 @@ pub unsafe extern "C" fn exit(status: c_int) -> ! {
     if EXITING.swap(true, Ordering::AcqRel) {
         retire();
     }
-    // An application group tracks its main thread so that the image outlives
-    // every member. A process created by `fork` has no such group — the kernel
-    // only registers the images it starts itself — so a plain retirement is all
-    // that is left, and the parent collects the status with `wait4(2)`.
-    let tracked = bk_syscall!(ApplicationBeginExit, status) == 0;
+    assert_eq!(
+        bk_syscall!(ApplicationBeginExit, status),
+        0,
+        "application exit requires its main thread"
+    );
     loop {
         let callback = CALLBACKS.lock().pop();
         let Some(callback) = callback else { break };
@@ -197,12 +197,8 @@ pub unsafe extern "C" fn exit(status: c_int) -> ! {
     crate::pthread::cleanup_my_tcb();
     AUXV.store(ptr::null_mut(), Ordering::Release);
     unsafe { environ = ptr::null_mut() };
-    if tracked {
-        bk_syscall!(ApplicationFinishExit);
-        unreachable!("ApplicationFinishExit returned")
-    }
-    bk_syscall!(ExitThread, status);
-    unreachable!("ExitThread returned")
+    bk_syscall!(ApplicationFinishExit);
+    unreachable!("ApplicationFinishExit returned")
 }
 
 /// Run the relocated constructors in `[start, end)`.

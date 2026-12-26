@@ -322,6 +322,36 @@ impl Group {
     }
 }
 
+/// Register a freshly forked process as its own application group.
+///
+/// A child made by `fork(2)` shares the parent's image but not its exit
+/// coordination: `exit(3)` in the child has to report a status that `wait4(2)`
+/// in the parent can collect, and only a group can do that. The child thread
+/// becomes the group's main thread, so the same retirement path that ends a
+/// kernel-started application ends this one, and its `DeferredCleanup` releases
+/// the registry entry.
+pub(crate) fn adopt(thread: &ThreadNode) -> Result<(), ()> {
+    let id = Thread::id(thread);
+    if MEMBERS.irqsave_lock().contains_key(&id) {
+        return Err(());
+    }
+    let group = Group::prepare(Box::new(()));
+    {
+        let mut state = group.state.irqsave_lock();
+        state.phase = ApplicationState::Running;
+        state.main_id = id;
+        state.main = Some(thread.clone());
+        state.members.push(thread.clone());
+    }
+    #[cfg(enable_process)]
+    let cleanup = group.main_cleanup(thread.clone()).map_err(|_| ())?;
+    #[cfg(not(enable_process))]
+    let cleanup = group.main_cleanup().map_err(|_| ())?;
+    thread.lock().set_deferred_cleanup(cleanup);
+    MEMBERS.irqsave_lock().insert(id, group);
+    Ok(())
+}
+
 pub(crate) fn for_thread(id: usize) -> Option<Arc<Group>> {
     MEMBERS.irqsave_lock().get(&id).cloned()
 }

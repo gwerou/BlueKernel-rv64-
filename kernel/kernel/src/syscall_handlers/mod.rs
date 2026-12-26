@@ -970,6 +970,17 @@ fn fork_impl() -> core::ffi::c_long {
             unsafe { core::ptr::write(dst, child_ctx) };
         }
 
+        // Register the child as its own application before it can run: on
+        // another hart it may reach `exit(3)` the moment it is queued, and an
+        // unregistered thread has nowhere to report a status to `wait4(2)`.
+        #[cfg(loader_backend)]
+        if crate::loader::application::adopt(&child_thread).is_err() {
+            let mut t = child_thread.clone();
+            thread::GlobalQueueVisitor::remove(&mut t);
+            drop(ProcessManager::get().destroy_process(child.pid()));
+            return -(libc::EAGAIN as c_long);
+        }
+
         if !child.add_thread(child_thread.clone()) {
             let mut t = child_thread.clone();
             thread::GlobalQueueVisitor::remove(&mut t);
