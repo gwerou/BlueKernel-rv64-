@@ -657,8 +657,19 @@ define_syscall_handler!(
 define_syscall_handler!(
     eventfd(init: c_uint, flags: c_int) -> c_int {
         match crate::vfs::eventfd::eventfd(init, flags) {
-            Ok(fd) => fd,
-            Err(err) => err.to_errno(),
+            Ok(fd) => {
+                log::warn!("[eventfd] init={} flags={:#x} -> fd {}", init, flags, fd);
+                fd
+            }
+            Err(err) => {
+                log::warn!(
+                    "[eventfd] init={} flags={:#x} -> errno {}",
+                    init,
+                    flags,
+                    err.to_errno()
+                );
+                err.to_errno()
+            }
         }
     }
 );
