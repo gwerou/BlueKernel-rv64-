@@ -103,14 +103,14 @@ pub fn receive(
     let mut count = 0;
     let controllen = msg.msg_controllen as usize;
     if controllen >= CMSG_HEADER {
-        let total = usize::from_ne_bytes(control[..8].try_into().ok()?);
-        let level = i32::from_ne_bytes(control[8..12].try_into().ok()?);
-        let kind = i32::from_ne_bytes(control[12..16].try_into().ok()?);
+        let total = usize::from_ne_bytes(word(&control[..8])?);
+        let level = i32::from_ne_bytes(word(&control[8..12])?);
+        let kind = i32::from_ne_bytes(word(&control[12..16])?);
         if level == SOL_SOCKET && kind == SCM_RIGHTS && total >= CMSG_HEADER {
             let available = (total - CMSG_HEADER) / 4;
             for index in 0..available.min(MAX_RECEIVE_FDS) {
                 let at = CMSG_HEADER + 4 * index;
-                let item = i32::from_ne_bytes(control[at..at + 4].try_into().ok()?);
+                let item = i32::from_ne_bytes(word(&control[at..at + 4])?);
                 fds[index] = item;
                 count += 1;
             }
@@ -118,10 +118,21 @@ pub fn receive(
             // owns, so it is closed here.
             for index in MAX_RECEIVE_FDS..available {
                 let at = CMSG_HEADER + 4 * index;
-                let item = i32::from_ne_bytes(control[at..at + 4].try_into().ok()?);
+                let item = i32::from_ne_bytes(word(&control[at..at + 4])?);
                 unsafe { libc::close(item) };
             }
         }
     }
     Some((n as usize, count))
+}
+
+/// Four or eight bytes out of the control buffer, without `TryInto`: the crate
+/// builds without an edition that puts it in the prelude.
+fn word<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+    if bytes.len() < N {
+        return None;
+    }
+    let mut out = [0u8; N];
+    out.copy_from_slice(&bytes[..N]);
+    Some(out)
 }

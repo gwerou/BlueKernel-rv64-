@@ -118,9 +118,8 @@ impl Objects {
     /// Take `id` out of the table.
     pub fn remove(&mut self, id: u32) -> Option<Object> {
         for slot in self.slots.iter_mut() {
-            if let Some(object) = *slot
-                && object.id == id
-            {
+            let Some(object) = *slot else { continue };
+            if object.id == id {
                 *slot = None;
                 return Some(object);
             }
