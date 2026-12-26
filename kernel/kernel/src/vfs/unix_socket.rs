@@ -583,6 +583,7 @@ impl UnixSocketFile {
                 refs: AtomicUsize::new(1),
             }),
             open_flags: AtomicI32::new(libc::O_RDWR),
+            short_header: AtomicBool::new(false),
         })
     }
 
@@ -786,6 +787,7 @@ impl FileOps for UnixSocketFile {
         Ok(Arc::new(Self {
             shared: self.shared.clone(),
             open_flags: AtomicI32::new(libc::O_RDWR | flags.bits()),
+            short_header: AtomicBool::new(self.short_header.load(Ordering::Relaxed)),
         }))
     }
 
