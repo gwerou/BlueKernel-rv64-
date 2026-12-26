@@ -52,6 +52,15 @@ use spin::Mutex;
 /// `EFD_SEMAPHORE`: one count per read instead of a full drain.
 const EFD_SEMAPHORE: c_int = 1;
 
+/// `EFD_NONBLOCK` in the numbering an `rv64` caller uses.
+///
+/// This kernel resolves `libc` through its newlib module, where `O_NONBLOCK`
+/// is `0o40000`; a caller built against the Linux numbers — which is what the
+/// precompiled `std` and every program on the image do — passes `0o4000`. Both
+/// bits mean "do not block", so both are recognised and the kernel's own bit is
+/// what gets stored.
+const O_NONBLOCK_CALLER: c_int = 0o4000;
+
 /// A counter never reaches this value: `u64::MAX` is the "full" marker.
 const COUNTER_MAX: u64 = u64::MAX;
 
@@ -70,7 +79,9 @@ impl EventFdFile {
     /// `init` is the starting count; `u32::MAX` is the one value Linux
     /// rejects, because it is the read that would never be able to report it.
     pub fn new_file(init: u32, flags: c_int) -> Result<Arc<dyn FileOps>, Error> {
-        if flags & !(libc::O_CLOEXEC | libc::O_NONBLOCK | EFD_SEMAPHORE) != 0 {
+        let nonblock = flags & (O_NONBLOCK_CALLER | libc::O_NONBLOCK) != 0;
+        let known = O_NONBLOCK_CALLER | libc::O_NONBLOCK | libc::O_CLOEXEC | EFD_SEMAPHORE;
+        if flags & !known != 0 {
             return Err(code::EINVAL);
         }
         if init == u32::MAX {
@@ -80,7 +91,7 @@ impl EventFdFile {
         if flags & libc::O_CLOEXEC != 0 {
             file_flags |= libc::O_CLOEXEC;
         }
-        if flags & libc::O_NONBLOCK != 0 {
+        if nonblock {
             file_flags |= libc::O_NONBLOCK;
         }
         Ok(Arc::new(Self {
