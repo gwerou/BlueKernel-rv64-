@@ -3155,6 +3155,7 @@ unsafe extern "C" fn fb_paint_main(argc: usize, argv: *const *const c_char) -> !
     // owns and the compositor maps, and the frame reaches the display because
     // the compositor puts it there — nothing here touches the scanout.
     let mut wayland_client: Option<(libwl::Client, u32, u32)> = None;
+    let mut wayland_fd: i32 = -1;
     if wayland {
         let wl_fd = wayland_connect(PATH);
         let mut client = libwl::Client::new(wl_fd as i32).expect("wayland handshake");
@@ -3192,6 +3193,7 @@ unsafe extern "C" fn fb_paint_main(argc: usize, argv: *const *const c_char) -> !
         base = mapped as *mut u32;
         line = width as usize;
         double_buffered = false;
+        wayland_fd = wl_fd as i32;
         wayland_client = Some((client, surface, buffer));
         write_str("fb-paint: wayland client, pool ");
         write_dec(pool_size);
@@ -3309,7 +3311,19 @@ unsafe extern "C" fn fb_paint_main(argc: usize, argv: *const *const c_char) -> !
         write_str(" clicks=");
         write_dec(input.clicks as usize);
         write_str("\n");
+        // Let the compositor finish the blit of the last frame before the
+        // connection goes away, so the frame that was handed over is the one
+        // the panel holds.
+        sleep_ms(16);
         write_str("fb-paint: self-test all ok\n");
+        // A client owns its connection: closing it is how the compositor
+        // learns the session is over, and the thread exits afterwards.
+        if wayland_fd >= 0 {
+            // Say so on the wire before going away: the compositor reads the
+            // end of the stream, not the end of the process.
+            let _ = unsafe { raw_syscall(NR::Shutdown as usize, wayland_fd as usize, 1, 0) };
+            let _ = unsafe { raw_syscall(NR::Close as usize, wayland_fd as usize, 0, 0) };
+        }
         unsafe { raw_syscall(NR::ExitThread as usize, 0, 0, 0) };
         loop {
             core::hint::spin_loop();

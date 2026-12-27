@@ -101,6 +101,12 @@ enum Side {
 /// `memfd` across a process boundary does not depend on the two sides agreeing
 /// on a number.
 struct Control {
+    /// Bytes already queued for the receiver when this message was sent, so a
+    /// read can stop where the message starts.
+    prefix: usize,
+    /// Bytes this message carries: the receiver reads at most this many with
+    /// the descriptors below.
+    len: usize,
     fds: Vec<Arc<dyn FileOps>>,
 }
 
@@ -204,10 +210,14 @@ impl UnixEnd {
         }
         self.inner.drop_side(self.side);
     }
-}
 
-impl FileOps for UnixEnd {
-    fn read(&self, buf: &mut [u8]) -> Result<usize, Error> {
+    /// Move bytes into `buf` and pull every queued message the same number of
+    /// bytes closer to the front.
+    ///
+    /// `prefix` is a count of bytes still between the reader and that message,
+    /// so it has to shrink by exactly what just left; a caller that owns the
+    /// descriptor bookkeeping (the `recvmsg` path) uses this instead of `read`.
+    fn take(&self, buf: &mut [u8]) -> Result<usize, Error> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -220,16 +230,30 @@ impl FileOps for UnixEnd {
             if own_shutdown & SHUT_READ != 0 {
                 return Ok(0);
             }
-            let inbox = match self.side {
-                Side::A => &mut state.to_a,
-                Side::B => &mut state.to_b,
-            };
-            if !inbox.is_empty() {
-                let n = buf.len().min(inbox.len());
-                for slot in &mut buf[..n] {
-                    if let Some(byte) = inbox.pop_front() {
-                        *slot = byte;
+            let n = {
+                let inbox = match self.side {
+                    Side::A => &mut state.to_a,
+                    Side::B => &mut state.to_b,
+                };
+                if inbox.is_empty() {
+                    0
+                } else {
+                    let n = buf.len().min(inbox.len());
+                    for slot in &mut buf[..n] {
+                        if let Some(byte) = inbox.pop_front() {
+                            *slot = byte;
+                        }
                     }
+                    n
+                }
+            };
+            if n > 0 {
+                let controls = match self.side {
+                    Side::A => &mut state.control_to_a,
+                    Side::B => &mut state.control_to_b,
+                };
+                for control in controls.iter_mut() {
+                    control.prefix = control.prefix.saturating_sub(n);
                 }
                 return Ok(n);
             }
@@ -244,7 +268,40 @@ impl FileOps for UnixEnd {
             scheduler::yield_me();
         }
     }
+}
 
+impl FileOps for UnixEnd {
+    fn read(&self, buf: &mut [u8]) -> Result<usize, Error> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // A message that carries descriptors is only whole at its first byte,
+        // so a plain `read` stops in front of one: handing out those bytes
+        // would drop the descriptors with them. A reader that asked for bytes
+        // anyway takes the message and its descriptors are dropped with it, as
+        // Linux closes descriptors its reader never received.
+        let limit = {
+            let mut state = self.inner.state.lock();
+            let controls = match self.side {
+                Side::A => &mut state.control_to_a,
+                Side::B => &mut state.control_to_b,
+            };
+            match controls.front() {
+                None => 0,
+                Some(control) if control.prefix > 0 => control.prefix,
+                Some(control) => {
+                    let len = control.len;
+                    controls.pop_front();
+                    len
+                }
+            }
+        };
+        if limit == 0 {
+            return self.take(buf);
+        }
+        let want = buf.len().min(limit);
+        self.take(&mut buf[..want])
+    }
     fn write(&self, buf: &[u8]) -> Result<usize, Error> {
         if buf.is_empty() {
             return Ok(0);
@@ -340,23 +397,29 @@ impl FileOps for UnixEnd {
 
     fn send_with_control(&self, buf: &[u8], fds: FdPackage) -> Option<ControlSend> {
         Some((|| {
-            // The package is queued before the bytes are published. A receiver
-            // blocked in `read` wakes the moment the write lands, and pairs the
-            // descriptors it finds with the message it just read, so publishing
-            // the bytes first leaves a window in which the message arrives with
-            // no descriptor attached: harmless when both ends are the same
-            // thread, a real race as soon as they are two processes.
-            let queued = if fds.is_empty() {
-                false
-            } else {
-                let mut state = self.inner.state.lock();
+            // The package is queued before the bytes are published, and it
+            // records where its message starts and how long it is: a receiver
+            // blocked in `read` wakes the moment the write lands, and must find
+            // the descriptors paired with the message they came with, not with
+            // whatever the queue happened to hold.
+            let mut state = self.inner.state.lock();
+            let nfds = fds.len();
+            let peer_len = match self.side {
+                Side::A => state.to_b.len(),
+                Side::B => state.to_a.len(),
+            };
+            {
                 let peer_queue = match self.side {
                     Side::A => &mut state.control_to_b,
                     Side::B => &mut state.control_to_a,
                 };
-                peer_queue.push_back(Control { fds });
-                true
-            };
+                peer_queue.push_back(Control {
+                    prefix: peer_len,
+                    len: buf.len(),
+                    fds,
+                });
+            }
+            drop(state);
             let n = match self.write(buf) {
                 Ok(n) => n,
                 Err(error) => {
@@ -364,14 +427,12 @@ impl FileOps for UnixEnd {
                     // take it back rather than leave a descriptor waiting for a
                     // message that will never come. A failed write has already
                     // broken the connection, so this is the only writer.
-                    if queued {
-                        let mut state = self.inner.state.lock();
-                        let peer_queue = match self.side {
-                            Side::A => &mut state.control_to_b,
-                            Side::B => &mut state.control_to_a,
-                        };
-                        peer_queue.pop_back();
-                    }
+                    let mut state = self.inner.state.lock();
+                    let peer_queue = match self.side {
+                        Side::A => &mut state.control_to_b,
+                        Side::B => &mut state.control_to_a,
+                    };
+                    peer_queue.pop_back();
                     return Err(error);
                 }
             };
@@ -380,23 +441,90 @@ impl FileOps for UnixEnd {
     }
 
     fn recv_with_control(&self, buf: &mut [u8]) -> Option<ControlRecv> {
-        Some((|| {
-            let n = self.read(buf)?;
-            // A package is delivered with the next successful read, which is
-            // the message boundary the sender meant: one `sendmsg` with one
-            // `SCM_RIGHTS` becomes one `recvmsg` carrying it.
-            let fds = {
-                let mut state = self.inner.state.lock();
-                let queue = match self.side {
-                    Side::A => &mut state.control_to_a,
-                    Side::B => &mut state.control_to_b,
-                };
-                queue
-                    .pop_front()
-                    .map(|control| control.fds)
-                    .unwrap_or_default()
+        Some((|| loop {
+            // Descriptors belong to one message and one message only. The
+            // queue entry says where its message starts and how long it is, so
+            // a `recvmsg` takes exactly those bytes with exactly those
+            // descriptors, and a message that arrived while another was still
+            // queued cannot hand its descriptors to the wrong reader.
+            let mut state = self.inner.state.lock();
+            let inbox_len = match self.side {
+                Side::A => state.to_a.len(),
+                Side::B => state.to_b.len(),
             };
-            Ok((n, fds))
+            let (prefix, len) = match self.side {
+                Side::A => state
+                    .control_to_a
+                    .front()
+                    .map_or((usize::MAX, 0), |control| (control.prefix, control.len)),
+                Side::B => state
+                    .control_to_b
+                    .front()
+                    .map_or((usize::MAX, 0), |control| (control.prefix, control.len)),
+            };
+            let (peer_open, peer_shutdown, own_shutdown) = match self.side {
+                Side::A => (state.b_open, state.b_shutdown, state.a_shutdown),
+                Side::B => (state.a_open, state.a_shutdown, state.b_shutdown),
+            };
+            if own_shutdown & SHUT_READ != 0 {
+                return Ok((0, FdPackage::new()));
+            }
+            if inbox_len == 0 {
+                // Nothing has arrived yet, so there is no telling whether the
+                // bytes that will arrive start a message or continue one. Wait
+                // for them, then decide: a `recvmsg` that ran ahead here would
+                // take a message's bytes without its descriptors and leave the
+                // entry behind to pair with somebody else's message.
+                if peer_open == 0 || peer_shutdown & SHUT_WRITE != 0 {
+                    // The wait above is also where the end of the stream is
+                    // noticed: a peer that shut down or went away with nothing
+                    // queued is an `EOF`, not an empty queue to spin on.
+                    return Ok((0, FdPackage::new()));
+                }
+                drop(state);
+                if self.is_nonblock() {
+                    return Err(code::EAGAIN);
+                }
+                scheduler::yield_me();
+                continue;
+            }
+            if prefix > 0 || prefix == usize::MAX {
+                // Nothing queued, bytes in front of the next message, or no
+                // message at all: the plain read decides what is available.
+                let room = if prefix == usize::MAX {
+                    usize::MAX
+                } else {
+                    prefix
+                };
+                let want = buf.len().min(inbox_len).min(room.max(1));
+                if want == 0 {
+                    drop(state);
+                    let n = self.take(buf)?;
+                    return Ok((n, FdPackage::new()));
+                }
+                drop(state);
+                let n = self.take(&mut buf[..want])?;
+                return Ok((n, FdPackage::new()));
+            }
+            let want = buf.len().min(inbox_len).min(len);
+            // The descriptors go with the first piece of their message: a
+            // caller whose buffer is too small for the whole message still
+            // learns which descriptor came, and the bytes left over arrive
+            // without one, the way a truncated `recvmsg` behaves on Linux.
+            let control = match self.side {
+                Side::A => state.control_to_a.pop_front(),
+                Side::B => state.control_to_b.pop_front(),
+            };
+            let fds = control.map(|control| control.fds).unwrap_or_default();
+            drop(state);
+            if want == 0 {
+                return Ok((0, fds));
+            }
+            let n = self.take(&mut buf[..want])?;
+            if n == 0 {
+                return Ok((0, FdPackage::new()));
+            }
+            return Ok((n, fds));
         })())
     }
 

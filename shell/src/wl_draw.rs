@@ -118,6 +118,22 @@ fn fill(mapping: *mut u8, base: u32) {
 }
 
 /// Read one batch on the compositor's end and answer it.
+/// Read and dispatch exactly `times` messages from the other end.
+///
+/// One `flush` is one message, and only that message: a client and a
+/// compositor in one process cannot wait for a reply that the other end has
+/// not been asked to read yet, so every step says how much it sent.
+fn pump_server_n(
+    conn: &mut Connection,
+    objects: &mut Objects,
+    comp: &mut Compositor<TestCanvas>,
+    times: usize,
+) {
+    for _ in 0..times {
+        pump_server(conn, objects, comp);
+    }
+}
+
 fn pump_server(conn: &mut Connection, objects: &mut Objects, comp: &mut Compositor<TestCanvas>) {
     let mut buf = [0u8; MAX_MESSAGE];
     let mut fds = [0i32; conn::MAX_RECEIVE_FDS];
@@ -162,6 +178,23 @@ fn pump_client(client: &mut Connection, objects: &mut Objects, counters: &mut Co
         &mut handler,
     )
     .expect("dispatch");
+}
+
+/// Read and dispatch until `ready` holds, so a reply that arrives as more
+/// than one message is not mistaken for a missing one.
+fn pump_until(
+    client: &mut Connection,
+    objects: &mut Objects,
+    counters: &mut Counters,
+    ready: impl Fn(&Counters) -> bool,
+) {
+    for _ in 0..8 {
+        pump_client(client, objects, counters);
+        if ready(counters) {
+            return;
+        }
+    }
+    panic!("reply did not arrive");
 }
 
 fn handle_event(counters: &mut Counters, event: Event) {
@@ -335,7 +368,12 @@ fn main() {
         println!("wl draw bound {interface} {id}");
     }
     // Binding `wl_shm` is answered with a format.
-    pump_client(&mut client, &mut client_objects, &mut counters);
+    pump_until(
+        &mut client,
+        &mut client_objects,
+        &mut counters,
+        |counters| counters.formats >= 1,
+    );
     assert_eq!(counters.formats, 1, "one announced format");
 
     // 3. A surface: the window the pixels go on.
@@ -356,7 +394,8 @@ fn main() {
     // 4. A pool of pixels, a buffer cut out of it, and a commit: what the
     // client wrote is what the output holds.
     let (_, buffer) = make_pool(&mut client, &mut client_objects, shm, 0xff00_0000, "pool");
-    pump_server(&mut server, &mut server_objects, &mut comp);
+    // The pool and the buffer cut from it.
+    pump_server_n(&mut server, &mut server_objects, &mut comp, 2);
     client
         .request(surface, 1, |w| {
             w.object(buffer)?;
@@ -366,8 +405,14 @@ fn main() {
         .expect("attach");
     client.request(surface, 6, |_w| Some(())).expect("commit");
     client.flush().expect("flush commit");
-    pump_server(&mut server, &mut server_objects, &mut comp);
-    pump_client(&mut client, &mut client_objects, &mut counters);
+    // Attach and commit, then the release the commit earns.
+    pump_server_n(&mut server, &mut server_objects, &mut comp, 2);
+    pump_until(
+        &mut client,
+        &mut client_objects,
+        &mut counters,
+        |counters| counters.releases >= 1,
+    );
     println!("wl draw commits {}", comp.commits);
     println!(
         "wl draw pixel {} {}",
@@ -378,7 +423,7 @@ fn main() {
     // 5. A second pool and a second buffer: the frame has to follow the
     // client's newest pixels rather than the first mapping the compositor made.
     let (_, buffer2) = make_pool(&mut client, &mut client_objects, shm, 0x0040_4000, "pool");
-    pump_server(&mut server, &mut server_objects, &mut comp);
+    pump_server_n(&mut server, &mut server_objects, &mut comp, 2);
     client
         .request(surface, 1, |w| {
             w.object(buffer2)?;
@@ -388,8 +433,13 @@ fn main() {
         .expect("attach");
     client.request(surface, 6, |_w| Some(())).expect("commit");
     client.flush().expect("flush commit");
-    pump_server(&mut server, &mut server_objects, &mut comp);
-    pump_client(&mut client, &mut client_objects, &mut counters);
+    pump_server_n(&mut server, &mut server_objects, &mut comp, 2);
+    pump_until(
+        &mut client,
+        &mut client_objects,
+        &mut counters,
+        |counters| counters.releases >= 2,
+    );
     println!("wl draw commits {}", comp.commits);
     println!(
         "wl draw pixel {} {}",
