@@ -19,6 +19,7 @@
 // COUNT: flips=[0-9]+ == 1
 // COUNT: elapsed=[0-9]+ms == 1
 // COUNT: fb-paint: self-test all ok == 1
+// COUNT: wl comp described [0-9]+x[0-9]+ == 1
 // COUNT: wl comp frame [1-9][0-9]* pixel [0-9]+ [0-9]+ == 4
 // COUNT: wl comp client exit 0 == 1
 // COUNT: wl comp done == 1

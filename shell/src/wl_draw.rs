@@ -342,7 +342,9 @@ fn main() {
     // the compositor's table and this one have to agree on every one of them.
     let mut compositor = 0;
     let mut shm = 0;
-    for (index, (interface, version)) in libwl::comp::GLOBALS.iter().enumerate() {
+    // The two globals a frame needs: a client binds what it draws with, and
+    // this one does not ask for an output description.
+    for (index, (interface, version)) in libwl::comp::GLOBALS.iter().take(2).enumerate() {
         let id = client_objects.allocate().expect("id");
         client
             .request(registry, 0, |w| {
@@ -362,7 +364,7 @@ fn main() {
         pump_server(&mut server, &mut server_objects, &mut comp);
         if *interface == "wl_compositor" {
             compositor = id;
-        } else {
+        } else if *interface == "wl_shm" {
             shm = id;
         }
         println!("wl draw bound {interface} {id}");

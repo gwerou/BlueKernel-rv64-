@@ -8,7 +8,7 @@
 // ASSERT-FAIL: Unknown command
 // COUNT: Hello, shell! == 1
 // COUNT: wl draw connected == 1
-// COUNT: wl draw globals 2 == 1
+// COUNT: wl draw globals 3 == 1
 // COUNT: wl draw bound wl_compositor 3 == 1
 // COUNT: wl draw bound wl_shm 4 == 1
 // COUNT: wl draw format 1 == 1

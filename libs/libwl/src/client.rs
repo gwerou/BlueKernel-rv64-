@@ -61,7 +61,9 @@ impl Client {
             .request(conn::DISPLAY_ID, 1, |w| w.object(registry))?;
         client.conn.flush()?;
 
-        for (index, (interface, version)) in GLOBALS.iter().enumerate() {
+        // The two globals a frame needs. A client binds what it draws with;
+        // the display description is there for one that asks.
+        for (index, (interface, version)) in GLOBALS.iter().take(2).enumerate() {
             let id = client.objects.allocate()?;
             client.conn.request(registry, 0, |w| {
                 w.uint(index as u32 + 1)?;
@@ -76,7 +78,7 @@ impl Client {
             })?;
             if *interface == "wl_compositor" {
                 client.compositor = id;
-            } else {
+            } else if *interface == "wl_shm" {
                 client.shm = id;
             }
         }
