@@ -192,6 +192,17 @@ jobs:
           path: out/${{ matrix.board }}.${{ matrix.build_type }}.${{ matrix.syscall_mode }}/bin/kernel_image_initramfs
           if-no-files-found: warn
           retention-days: 3
+      - name: Upload unit-test ELF
+        # The unit-test image is the only binary that never leaves the runner,
+        # so a fault reported as a bare address there can never be resolved.
+        # Keep it for as long as the kernel image, symbolised.
+        if: ${{ always() && matrix.board == 'riscv64' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: unittest-elf-${{ matrix.build_type }}-${{ matrix.syscall_mode }}
+          path: out/${{ matrix.board }}.${{ matrix.build_type }}.${{ matrix.syscall_mode }}/bin/kernel_unittest
+          if-no-files-found: warn
+          retention-days: 3
   miri:
     name: MIRI check
     needs: resolve-dependencies
