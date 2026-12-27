@@ -283,6 +283,24 @@ fn main() {
                 // Name the request instead of panicking on `()`: a rejection
                 // here is the only trace of *which* message was refused.
                 println!("wl comp reject {object} {opcode} known={known}");
+                return;
+            }
+            // A commit is answered as it arrives, not once the batch is done:
+            // a client that sends both frames back to back puts them in one
+            // read, and a compositor that only looked afterwards would show
+            // the last frame twice and never prove it served the first.
+            while served < comp.commits {
+                served += 1;
+                flush_rect(fd, PLACE_X, PLACE_Y, SIDE, SIDE);
+                println!(
+                    "wl comp frame {} pixel {} {}",
+                    served,
+                    comp.canvas().get(PLACE_X as u32, PLACE_Y as u32),
+                    comp.canvas().get(
+                        PLACE_X as u32 + SIDE as u32 - 1,
+                        PLACE_Y as u32 + SIDE as u32 - 1
+                    )
+                );
             }
         };
         conn::dispatch(
@@ -294,21 +312,6 @@ fn main() {
             &mut handler,
         )
         .expect("dispatch");
-        while served < comp.commits {
-            served += 1;
-            // Read back through the scanout, then push the rectangle: the
-            // order is what a display would see.
-            flush_rect(fd, PLACE_X, PLACE_Y, SIDE, SIDE);
-            println!(
-                "wl comp frame {} pixel {} {}",
-                served,
-                comp.canvas().get(PLACE_X as u32, PLACE_Y as u32),
-                comp.canvas().get(
-                    PLACE_X as u32 + SIDE as u32 - 1,
-                    PLACE_Y as u32 + SIDE as u32 - 1
-                )
-            );
-        }
     }
 
     let mut status: core::ffi::c_int = 0;
