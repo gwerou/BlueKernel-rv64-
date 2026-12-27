@@ -19,8 +19,7 @@
 // COUNT: wl comp frame [1-9][0-9]* pixel [0-9]+ [0-9]+ == 4
 // COUNT: wl comp client exit 0 == 1
 // COUNT: wl comp done == 1
-// SEND-AFTER: Hello, shell! :: echo /bin/fb-paint --wayland --smoke > /tmp/wl-comp.client\r
-// SEND-AFTER: wl comp done :: /bin/wl-comp\r
+// SEND-AFTER: Hello, shell! :: echo /bin/fb-paint --wayland --smoke > /tmp/wl-comp.client; /bin/wl-comp\r
 //
 // The compositor learns which client to start from `/tmp/wl-comp.client`, one
 // line of words: the standard library on this target does not yet surface
