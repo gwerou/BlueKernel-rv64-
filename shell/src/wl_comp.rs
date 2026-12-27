@@ -371,8 +371,12 @@ fn main() {
 /// `__librs_start_main`. Reading the request from a path the caller can write
 /// keeps the compositor ignorant of what the command means while staying on
 /// interfaces this platform already serves.
-const CLIENT_FILE: &str = "/tmp/wl-comp.client";
+const CLIENT_FILE: &str = "/wl-comp.client";
 
+/// The file sits at the image root because that is the one place this platform
+/// has been shown to create files from a shell redirect (`/h` in the shell
+/// checks); a redirect into `/tmp` reports nothing and leaves nothing behind.
+///
 /// First word is the program, the rest are its arguments; no file means the
 /// test client.
 fn client_command() -> Vec<String> {
