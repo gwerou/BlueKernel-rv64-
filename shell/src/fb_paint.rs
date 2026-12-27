@@ -43,6 +43,11 @@ use core::{
     ffi::{c_char, c_int},
     panic::PanicInfo,
 };
+// `libwl` speaks through the C layer `librs` exports: `sendmsg` is what carries
+// a pool descriptor to the compositor. Naming the crate is what puts it in the
+// link — nothing here calls it directly.
+extern crate librs;
+
 use fbui::{
     rgb, text_width, Gfx, LineBuf, BG, BLUE, BORDER, CYAN, DIM, GREEN, HEADER, MUTED, ORANGE, PAD,
     PANEL, PANEL_ALT, PINK, PURPLE, RED, SECTION, SOFT, WHITE, YELLOW,
