@@ -331,9 +331,8 @@ if (_initramfs_enabled) {
   _wl_fb_elf_label = "//shell:wl_fb_user"
   _wl_fb_elf_path =
       get_label_info(_wl_fb_elf_label, "root_out_dir") + "/bin/wl_fb_user"
-  _wlclient = "//shell:wl_client_user"
-  _wlclient_path =
-      get_label_info(_wlclient, "root_out_dir") + "/bin/wl_client_user"
+  _wlc = "//shell:wlclient_user"
+  _wlc_path = get_label_info(_wlc, "root_out_dir") + "/bin/wlclient_user"
   _wl_comp_elf_label = "//shell:wl_comp_user"
   _wl_comp_elf_path =
       get_label_info(_wl_comp_elf_label, "root_out_dir") + "/bin/wl_comp_user"
@@ -359,7 +358,7 @@ if (_initramfs_enabled) {
       _evfd_elf_path,
       _wl_proto_elf_path,
       _wl_hello_elf_path,
-      _wlclient_path,
+      _wlc_path,
       _wl_comp_elf_path,
       _wl_draw_elf_path,
       _wl_fb_elf_path,
@@ -376,12 +375,12 @@ if (_initramfs_enabled) {
       _std_elf_label,
       _std_shm_elf_label,
       _std_sock_elf_label,
-      _wlclient,
       _wl_comp_elf_label,
       _wl_draw_elf_label,
       _wl_fb_elf_label,
       _wl_hello_elf_label,
       _wl_proto_elf_label,
+      _wlc,
     ]
     args = [
       "--output",
@@ -419,7 +418,7 @@ if (_initramfs_enabled) {
       "--file",
       "/bin/wl-fb=" + rebase_path(_wl_fb_elf_path),
       "--file",
-      "/bin/wl-client=" + rebase_path(_wlclient_path),
+      "/bin/wl-client=" + rebase_path(_wlc_path),
       "--file",
       "/bin/wl-comp=" + rebase_path(_wl_comp_elf_path),
     ]

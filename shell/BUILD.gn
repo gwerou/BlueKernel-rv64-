@@ -424,7 +424,7 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
   # and replaces the child image with this one, so "the client is a different
   # process" is a fact about the image rather than a comment: it has no
   # compositor, no `/dev/fb0`, and reaches the panel only through the socket.
-  build_rust("wl_client_user") {
+  build_rust("wlclient_user") {
     crate_type = "bin"
     sources = [ "src/wl_client.rs" ]
     deps = [

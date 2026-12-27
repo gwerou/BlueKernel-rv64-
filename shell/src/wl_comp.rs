@@ -51,6 +51,10 @@ const SIDE: i32 = 64;
 const PLACE_X: i32 = 5;
 const PLACE_Y: i32 = 3;
 
+/// How many commits the client is expected to send before it exits. The
+/// compositor stops waiting for more once it has answered that many.
+const FRAMES: usize = 2;
+
 /// The compositor needs the panel's address and the client needs the pool's,
 /// and they are no longer the same address space: this one maps `/dev/fb0`.
 const PAGE: usize = 4096;
