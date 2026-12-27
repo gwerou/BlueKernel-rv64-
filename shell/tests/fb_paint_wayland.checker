@@ -10,6 +10,7 @@
 // ASSERT-FAIL: fb-paint: .* failed
 // COUNT: Hello, shell! == 1
 // COUNT: wl comp geometry [0-9]+x[0-9]+ 32bpp [0-9]+ stride == 1
+// COUNT: wl comp client file /tmp/wl-comp.client [1-9][0-9]* bytes == 1
 // COUNT: wl comp listening /tmp/wayland-0 == 1
 // COUNT: wl comp accepted == 1
 // COUNT: wl comp client exec /bin/fb-paint == 1

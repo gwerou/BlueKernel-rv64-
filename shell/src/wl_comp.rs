@@ -376,7 +376,15 @@ const CLIENT_FILE: &str = "/tmp/wl-comp.client";
 /// First word is the program, the rest are its arguments; no file means the
 /// test client.
 fn client_command() -> Vec<String> {
-    let text = std::fs::read_to_string(CLIENT_FILE).unwrap_or_default();
+    use std::io::Read;
+    let mut text = String::new();
+    match std::fs::File::open(CLIENT_FILE) {
+        Ok(mut file) => match file.read_to_string(&mut text) {
+            Ok(len) => println!("wl comp client file {CLIENT_FILE} {len} bytes"),
+            Err(error) => println!("wl comp client file unreadable: {error}"),
+        },
+        Err(error) => println!("wl comp client file absent: {error}"),
+    }
     let mut command: Vec<String> = text.split_whitespace().map(str::to_string).collect();
     if command.is_empty() {
         command.push("/bin/wl-client".to_string());
