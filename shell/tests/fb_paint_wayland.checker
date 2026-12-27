@@ -1,0 +1,38 @@
+// TOTAL-TIMEOUT: 300
+// NEWLINE-TIMEOUT: 120
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
+// ASSERT-FAIL: user .* — killing process
+// ASSERT-FAIL: Unknown command
+// ASSERT-FAIL: wl comp reject
+// ASSERT-FAIL: wl comp client exec failed
+// ASSERT-FAIL: fb-paint: .* failed
+// COUNT: Hello, shell! == 1
+// COUNT: wl comp geometry [0-9]+x[0-9]+ 32bpp [0-9]+ stride == 1
+// COUNT: wl comp listening /tmp/wayland-0 == 1
+// COUNT: wl comp accepted == 1
+// COUNT: wl comp client exec /bin/fb-paint == 1
+// COUNT: fb-paint: wayland client, pool [0-9]+ bytes == 1
+// COUNT: fb-paint: rendered pages=4 frames=[0-9]+ flips=[0-9]+ elapsed=[0-9]+ms == 1
+// COUNT: fb-paint: self-test all ok == 1
+// COUNT: wl comp frame [1-9][0-9]* pixel [0-9]+ [0-9]+ == 4
+// COUNT: wl comp client exit 0 == 1
+// COUNT: wl comp done == 1
+// SEND-AFTER: Hello, shell! :: /bin/wl-comp /bin/fb-paint --wayland --smoke\r
+//
+// `/bin/fb-paint` drawing for a compositor instead of on the panel: the
+// painter is unchanged, the surface is a `wl_shm` pool, and each frame reaches
+// the display because the compositor copies it there.
+//
+// The pool is 1280x800x4 = 4096000 bytes, which is the panel it is being
+// tested against; the compositor has no output global to ask yet, so the
+// application takes its window size from the scanout geometry it reads.
+//
+// Four frames, four pages, and the readback is at the panel's top-left corner:
+// whatever pixels fb-paint painted there are the ones the compositor served.
+// The exact numbers belong to the dashboard's layout, so the check counts
+// frames rather than asserting a colour it would have to keep in step.
+//
+// Prose goes last on purpose: the directive parser stops at the first line it
+// does not recognise.

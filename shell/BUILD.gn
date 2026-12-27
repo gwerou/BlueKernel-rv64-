@@ -464,6 +464,7 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
       "//kernel/header:blueos_header",
       "//libs/fbui:fbui",
       "//libs/libc",
+      "//libs/libwl:libwl",
     ]
     configs += [ "//build/boards/${board}:app_config" ]
     linker_script = "link.x"
@@ -574,6 +575,14 @@ if (filter_include(board_features, [ "user_shell" ]) != [] &&
   run_qemu_check("run_wl_fb_check") {
     runner = ":shell_solo_gpu_runner"
     checker = "tests/wl_fb.checker"
+  }
+
+  # `/bin/fb-paint --wayland --smoke` under `/bin/wl-comp`: the interactive
+  # console drawing into a `wl_shm` pool, with the compositor putting each of
+  # its four frames on the panel.
+  run_qemu_check("run_fb_paint_wayland_check") {
+    runner = ":shell_solo_gpu_runner"
+    checker = "tests/fb_paint_wayland.checker"
   }
 
   # The same image with a virtio-gpu, driving `/bin/wl-comp`: a compositor and
