@@ -280,11 +280,17 @@ fn main() {
     let mut served = 0;
     let mut buf = [0u8; MAX_MESSAGE];
     let mut fds = [0i32; conn::MAX_RECEIVE_FDS];
+    // Bytes of a message the last read only half delivered. A stream has no
+    // message boundaries, so they wait here for the rest, and so does the
+    // descriptor that belongs to them.
+    let mut keep = 0usize;
+    let mut carry = [0i32; conn::MAX_RECEIVE_FDS];
+    let mut carry_count = 0usize;
     // Serve until the client is gone. How many frames a client commits is the
     // client's business; the ceiling only exists so a client that never stops
     // cannot hold the check open forever.
     while served < MAX_FRAMES {
-        let Some((len, fd_count)) = server.receive(&mut buf, &mut fds) else {
+        let Some((len, fd_count)) = server.receive(&mut buf[keep..], &mut fds) else {
             // The client is gone. Whatever it committed is already on the
             // panel, which is what a window manager has to cope with anyway.
             break;
@@ -292,6 +298,70 @@ fn main() {
         if len == 0 {
             break;
         }
+        let total = keep + len;
+        let whole = libwl::wire::complete(&buf[..total]);
+        if whole == 0 {
+            // Not one whole message yet: the rest is still on its way, and so
+            // is the descriptor that came with the front of it.
+            if fd_count > 0 {
+                carry[..fd_count].copy_from_slice(&fds[..fd_count]);
+                carry_count = fd_count;
+            }
+            keep = total;
+            if keep == buf.len() {
+                println!("wl comp stalled {keep}");
+                break;
+            }
+            continue;
+        }
+        let kept = keep;
+        keep = total - whole;
+        // A descriptor belongs to the message it starts. If this read began
+        // inside a message, the descriptor came with that message and waits
+        // with the rest of its bytes; a read that starts a message hands its
+        // own descriptors straight on.
+        let carried = carry_count;
+        if kept != 0 {
+            if fd_count > 0 {
+                carry[..fd_count].copy_from_slice(&fds[..fd_count]);
+                carry_count = fd_count;
+            }
+        } else {
+            // Every message in the buffer starts here, so whatever waited with
+            // the bytes belongs to the message at the front.
+            carry_count = 0;
+        }
+        let batch_fds: &[i32] = if kept != 0 {
+            &carry[..carry_count]
+        } else if fd_count > 0 {
+            &fds[..fd_count]
+        } else if carried > 0 {
+            &carry[..carried]
+        } else {
+            &[]
+        };
+        // One message per dispatch, and one message per read as far as the
+        // peers are concerned: the descriptors belong to the message they
+        // start, and handing one array to a batch would leave every later
+        // message in it with descriptors that are not its own.
+        let mut end = kept;
+        let mut size = 0usize;
+        if let Some(header) = libwl::wire::Header::parse(&buf[kept..whole]) {
+            let candidate = header.size as usize;
+            if candidate >= libwl::wire::HEADER_LEN && kept + candidate <= whole {
+                size = candidate;
+                end = kept + candidate;
+            }
+        }
+        if size == 0 {
+            keep = total;
+            if keep == buf.len() {
+                println!("wl comp stalled {keep}");
+                break;
+            }
+            continue;
+        }
+        let fds_n = batch_fds.len();
         let mut handler = |(conn, comp): &mut (&mut Connection, &mut Compositor<FbCanvas>),
                            objects: &mut Objects,
                            event: Event| {
@@ -301,7 +371,7 @@ fn main() {
             if comp.handle(conn, objects, event).is_err() {
                 // Name the request instead of panicking on `()`: a rejection
                 // here is the only trace of *which* message was refused.
-                println!("wl comp reject {object} {opcode} known={known}");
+                println!("wl comp reject {object} {opcode} known={known} fds={fds_n}");
                 return;
             }
             // A commit is answered as it arrives, not once the batch is done:
@@ -310,8 +380,8 @@ fn main() {
             // the last frame twice and never prove it served the first.
             while served < comp.commits {
                 served += 1;
-                // A window may cover the whole panel: the flush is the
-                // canvas, not the test client's corner of it.
+                // A window may cover the whole panel: the flush is the canvas,
+                // not the test client's corner of it.
                 flush_rect(fd, 0, 0, width as i32, height as i32);
                 println!(
                     "wl comp frame {} pixel {} {}",
@@ -328,13 +398,18 @@ fn main() {
             &mut (&mut server, &mut comp),
             &mut objects,
             Direction::Requests,
-            &buf[..len],
-            &fds[..fd_count],
+            &buf[kept..end],
+            batch_fds,
             &mut handler,
         )
         .expect("dispatch");
+        keep = total - end;
+        if keep > 0 {
+            buf.copy_within(end..total, 0);
+        }
     }
 
+    println!("wl comp eof served {}", served);
     let mut status: core::ffi::c_int = 0;
     unsafe { core::ptr::write_volatile(&mut status, 0) };
     let waited = unsafe {

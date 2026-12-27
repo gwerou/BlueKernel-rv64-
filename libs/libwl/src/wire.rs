@@ -235,6 +235,27 @@ impl<'a> Writer<'a> {
     }
 }
 
+/// Length of the leading run of whole messages in `bytes`.
+///
+/// A stream delivers bytes, not messages: one `recvmsg` may end in the middle
+/// of a message whenever the sender's write was cut short. A caller that
+/// dispatches must hand over only whole messages and keep the tail for the
+/// next read, and this is what tells it where to cut.
+pub fn complete(bytes: &[u8]) -> usize {
+    let mut pos = 0;
+    while pos + HEADER_LEN <= bytes.len() {
+        let Some(header) = Header::parse(&bytes[pos..]) else {
+            break;
+        };
+        let size = header.size as usize;
+        if size < HEADER_LEN || pos + size > bytes.len() {
+            break;
+        }
+        pos += size;
+    }
+    pos
+}
+
 /// Reads the arguments of one message, borrowing from its bytes.
 pub struct Reader<'a> {
     buf: &'a [u8],

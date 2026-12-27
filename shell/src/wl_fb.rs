@@ -165,11 +165,14 @@ fn pump_server(conn: &mut Connection, objects: &mut Objects, comp: &mut Composit
     .expect("dispatch");
 }
 
-fn pump_client(client: &mut Connection, objects: &mut Objects) {
+/// Read and dispatch what the compositor sent; returns how many releases it
+/// carried, so a caller can keep reading until the frame it waited for is back.
+fn pump_client(client: &mut Connection, objects: &mut Objects) -> usize {
     let mut buf = [0u8; MAX_MESSAGE];
     let mut fds = [0i32; conn::MAX_RECEIVE_FDS];
     let (len, fd_count) = client.receive(&mut buf, &mut fds).expect("receive");
-    let mut handler = |_context: &mut (), _objects: &mut Objects, event: Event| {
+    let mut releases = 0usize;
+    let mut handler = |releases: &mut usize, _objects: &mut Objects, event: Event| {
         let (Some(interface), true) = (event.interface, event.known) else {
             return;
         };
@@ -180,10 +183,11 @@ fn pump_client(client: &mut Connection, objects: &mut Objects) {
         }
         if let ("wl_buffer", 0) = (interface.name, event.opcode) {
             println!("wl fb release");
+            *releases += 1;
         }
     };
     conn::dispatch(
-        &mut (),
+        &mut releases,
         objects,
         Direction::Events,
         &buf[..len],
@@ -191,6 +195,7 @@ fn pump_client(client: &mut Connection, objects: &mut Objects) {
         &mut handler,
     )
     .expect("dispatch");
+    releases
 }
 
 fn main() {
@@ -291,7 +296,7 @@ fn main() {
         .expect("get_registry");
     client.flush().expect("flush");
     pump_server(&mut server, &mut server_objects, &mut comp);
-    pump_client(&mut client, &mut client_objects);
+    let _ = pump_client(&mut client, &mut client_objects);
 
     let mut compositor = 0;
     let mut shm = 0;
@@ -319,7 +324,7 @@ fn main() {
             shm = id;
         }
     }
-    pump_client(&mut client, &mut client_objects);
+    let _ = pump_client(&mut client, &mut client_objects);
 
     // 2. A surface, a pool, a buffer.
     let surface = client_objects.allocate().expect("id");
@@ -397,8 +402,19 @@ fn main() {
         .expect("attach");
     client.request(surface, 6, |_w| Some(())).expect("commit");
     client.flush().expect("flush commit");
+    // Attach and commit are two messages; the release follows the commit.
     pump_server(&mut server, &mut server_objects, &mut comp);
-    pump_client(&mut client, &mut client_objects);
+    pump_server(&mut server, &mut server_objects, &mut comp);
+    // The release is the compositor's answer to the commit: read until it is
+    // back, because a frame that was served is not the same as one the client
+    // knows it can reuse.
+    let mut releases = 0usize;
+    for _ in 0..4 {
+        releases += pump_client(&mut client, &mut client_objects);
+        if releases > 0 {
+            break;
+        }
+    }
     flush_rect(fd, PLACE_X, PLACE_Y, SIDE, SIDE);
 
     println!("wl fb commits {}", comp.commits);

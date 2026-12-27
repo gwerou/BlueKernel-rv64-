@@ -230,6 +230,26 @@ struct Counters {
 }
 
 /// Read one batch on the client's end and account for it.
+/// Pump until the client has seen what the step promised.
+///
+/// The server answers one request with several events, and a read hands back
+/// one message at a time, so a single pump per request would lag further behind
+/// with every step.
+fn pump_client_until(
+    client: &mut Connection,
+    objects: &mut Objects,
+    counters: &mut Counters,
+    ready: impl Fn(&Counters) -> bool,
+) {
+    for _ in 0..8 {
+        pump_client(client, objects, counters);
+        if ready(counters) {
+            return;
+        }
+    }
+    panic!("event did not arrive");
+}
+
 fn pump_client(client: &mut Connection, objects: &mut Objects, counters: &mut Counters) {
     let mut buf = [0u8; MAX_MESSAGE];
     let mut fds = [0i32; conn::MAX_RECEIVE_FDS];
@@ -337,7 +357,12 @@ fn main() {
         .expect("get_registry");
     client.flush().expect("flush");
     pump_server(&mut server, &mut server_objects);
-    pump_client(&mut client, &mut client_objects, &mut counters);
+    pump_client_until(
+        &mut client,
+        &mut client_objects,
+        &mut counters,
+        |counters| counters.globals >= 3,
+    );
 
     // 2. Bind the compositor and the allocator: the id is the client's, and
     // the compositor learns the interface from the name in the request.
@@ -378,7 +403,12 @@ fn main() {
         .expect("sync");
     client.flush().expect("flush sync");
     pump_server(&mut server, &mut server_objects);
-    pump_client(&mut client, &mut client_objects, &mut counters);
+    pump_client_until(
+        &mut client,
+        &mut client_objects,
+        &mut counters,
+        |counters| counters.done >= 1,
+    );
 
     // 4. A pool crosses as a descriptor and reads back as the same object.
     let pool_object = client_objects.allocate().expect("id");
@@ -428,7 +458,12 @@ fn main() {
         .expect("bad opcode");
     client.flush().expect("flush bad opcode");
     pump_server(&mut server, &mut server_objects);
-    pump_client(&mut client, &mut client_objects, &mut counters);
+    pump_client_until(
+        &mut client,
+        &mut client_objects,
+        &mut counters,
+        |counters| counters.errors >= 1,
+    );
 
     println!(
         "wl hello totals globals={} done={} deleted={} errors={}",
