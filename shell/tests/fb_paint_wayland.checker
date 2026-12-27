@@ -19,7 +19,13 @@
 // COUNT: wl comp frame [1-9][0-9]* pixel [0-9]+ [0-9]+ == 4
 // COUNT: wl comp client exit 0 == 1
 // COUNT: wl comp done == 1
-// SEND-AFTER: Hello, shell! :: /bin/wl-comp /bin/fb-paint --wayland --smoke\r
+// SEND-AFTER: Hello, shell! :: echo /bin/fb-paint --wayland --smoke > /tmp/wl-comp.client\r
+// SEND-AFTER: wl comp done :: /bin/wl-comp\r
+//
+// The compositor learns which client to start from `/tmp/wl-comp.client`, one
+// line of words: the standard library on this target does not yet surface
+// `argv` to a program started through `execve`, so a request the shell can
+// pass is a file the shell can write.
 //
 // `/bin/fb-paint` drawing for a compositor instead of on the panel: the
 // painter is unchanged, the surface is a `wl_shm` pool, and each frame reaches

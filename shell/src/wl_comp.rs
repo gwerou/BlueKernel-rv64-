@@ -223,17 +223,11 @@ fn main() {
     let listener = UnixListener::bind(PATH).expect("bind");
     println!("wl comp listening {PATH}");
 
-    // The program the child becomes: the first argument, defaulting to the
-    // test client. Everything after it is handed over verbatim, so a caller
-    // can start `/bin/fb-paint --wayland` without this server knowing what
-    // either of those means.
-    let mut command = std::env::args().skip(1);
-    let program = command
-        .next()
-        .unwrap_or_else(|| "/bin/wl-client".to_string());
-    let mut args: Vec<String> = Vec::new();
-    args.push(program.clone());
-    args.extend(command);
+    // The program the child becomes, and the arguments it is handed verbatim,
+    // so a caller can start `/bin/fb-paint --wayland` without this server
+    // knowing what either of those means.
+    let args: Vec<String> = client_command();
+    let program = args.first().cloned().unwrap_or_default();
     let arg_bytes: Vec<Vec<u8>> = args
         .iter()
         .map(|arg| {
@@ -365,4 +359,27 @@ fn main() {
     flush_rect(fd, PLACE_X, PLACE_Y, SIDE, SIDE);
     println!("wl comp restored");
     println!("wl comp done");
+}
+
+/// The command line the child is given: `/bin/fb-paint --wayland --smoke`, or
+/// whatever the caller asked for.
+///
+/// It comes from a file rather than `argv` because the shell hands a program
+/// its arguments through `execve`, and the standard library on this target
+/// does not yet surface them: `std::env::args()` is empty in a child started
+/// that way, which is the same gap that forces the comment in `librs`'s
+/// `__librs_start_main`. Reading the request from a path the caller can write
+/// keeps the compositor ignorant of what the command means while staying on
+/// interfaces this platform already serves.
+const CLIENT_FILE: &str = "/tmp/wl-comp.client";
+
+/// First word is the program, the rest are its arguments; no file means the
+/// test client.
+fn client_command() -> Vec<String> {
+    let text = std::fs::read_to_string(CLIENT_FILE).unwrap_or_default();
+    let mut command: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+    if command.is_empty() {
+        command.push("/bin/wl-client".to_string());
+    }
+    command
 }
