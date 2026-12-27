@@ -268,6 +268,9 @@ fn main() {
 
     let (stream, _) = listener.accept().expect("accept");
     println!("wl comp accepted");
+    // The display description a client can ask for through `wl_output`: the
+    // panel's own mode, announced here so the log shows what it serves.
+    println!("wl comp described {}x{}", width, height);
     let canvas = FbCanvas {
         base,
         width,

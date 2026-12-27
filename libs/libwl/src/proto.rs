@@ -203,6 +203,20 @@ const WL_SHM_POOL_REQUESTS: &[Message] = &[
     Message::new("resize", "i"),
 ];
 
+const WL_OUTPUT_REQUESTS: &[Message] = &[Message::new("release", "")];
+
+/// A display, as the client sees it: physical size, one current mode, and the
+/// `done` that ends the batch so a reader knows the description is complete.
+///
+/// `geometry` and `mode` are what an application needs before it can size a
+/// surface, which is why the compositor sends them with the bind.
+const WL_OUTPUT_EVENTS: &[Message] = &[
+    Message::new("geometry", "iiiiissi"),
+    Message::new("mode", "uiii"),
+    Message::new("done", ""),
+    Message::new("scale", "i"),
+];
+
 const WL_BUFFER_REQUESTS: &[Message] = &[Message::new("destroy", "")];
 
 const WL_BUFFER_EVENTS: &[Message] = &[Message::new("release", "")];
@@ -300,6 +314,12 @@ pub static WL_SHM_POOL: Interface = Interface {
     events: &[],
 };
 
+pub static WL_OUTPUT: Interface = Interface {
+    name: "wl_output",
+    requests: WL_OUTPUT_REQUESTS,
+    events: WL_OUTPUT_EVENTS,
+};
+
 pub static WL_BUFFER: Interface = Interface {
     name: "wl_buffer",
     requests: WL_BUFFER_REQUESTS,
@@ -334,6 +354,7 @@ pub static INTERFACES: &[&Interface] = &[
     &WL_SURFACE,
     &WL_SHM,
     &WL_SHM_POOL,
+    &WL_OUTPUT,
     &WL_BUFFER,
     &WL_SEAT,
     &WL_POINTER,

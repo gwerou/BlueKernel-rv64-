@@ -57,7 +57,7 @@ const INVALID_METHOD: u32 = 1;
 const INVALID_ARGUMENT: u32 = 2;
 
 /// The globals a session offers, with the versions this implementation speaks.
-pub const GLOBALS: [(&str, u32); 2] = [("wl_compositor", 4), ("wl_shm", 1)];
+pub const GLOBALS: [(&str, u32); 3] = [("wl_compositor", 4), ("wl_shm", 1), ("wl_output", 2)];
 
 /// Where a compositor's frames end up.
 pub trait Canvas {
@@ -113,6 +113,8 @@ pub struct Compositor<C: Canvas> {
     pub commits: usize,
     /// Buffers handed back, which a client waits for before reusing one.
     pub releases: usize,
+    /// The mode sent in answer to a `wl_output` bind, once it has been sent.
+    described: Option<(u32, u32)>,
 }
 
 impl<C: Canvas> Compositor<C> {
@@ -125,12 +127,21 @@ impl<C: Canvas> Compositor<C> {
             surfaces: [None; MAX_SURFACES],
             commits: 0,
             releases: 0,
+            described: None,
         }
     }
 
     /// The output, for a caller that wants to look at what was drawn.
     pub fn canvas(&self) -> &C {
         &self.canvas
+    }
+
+    /// The display mode sent to a client that bound `wl_output`, if one did.
+    ///
+    /// The description is written to the connection, so a caller reading its
+    /// own log can report what the client was told without asking the client.
+    pub fn described(&self) -> Option<(u32, u32)> {
+        self.described
     }
 
     /// Answer one request.
@@ -289,6 +300,35 @@ impl<C: Canvas> Compositor<C> {
         if known.name == "wl_shm" {
             conn.request(id, 0, |w| w.uint(FORMAT_XRGB8888)).ok_or(())?;
             conn.flush().ok_or(())?;
+        }
+        // An application cannot size a surface without knowing the display, so
+        // the description travels with the bind: one geometry, the current
+        // mode, and `done` to close the batch. Physical size is reported as the
+        // panel's millimetres at 96 dpi, which is what a desktop of this shape
+        // would claim; no client here resolves it.
+        if known.name == "wl_output" {
+            let (width, height) = (self.canvas.width() as i32, self.canvas.height() as i32);
+            conn.request(id, 0, |w| {
+                w.int(0)?;
+                w.int(0)?;
+                w.int(width * 254 / 960)?;
+                w.int(height * 254 / 960)?;
+                w.int(0)?;
+                w.string(Some("BlueKernel"))?;
+                w.string(Some("framebuffer"))?;
+                w.int(0)
+            })
+            .ok_or(())?;
+            conn.request(id, 1, |w| {
+                w.uint(1)?;
+                w.int(width)?;
+                w.int(height)?;
+                w.int(60_000)
+            })
+            .ok_or(())?;
+            conn.request(id, 2, |_w| Some(())).ok_or(())?;
+            conn.flush().ok_or(())?;
+            self.described = Some((width as u32, height as u32));
         }
         let _ = version;
         Ok(())
