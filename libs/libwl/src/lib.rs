@@ -35,6 +35,7 @@
 
 #![no_std]
 
+pub mod client;
 pub mod comp;
 pub mod conn;
 pub mod fd;
@@ -42,6 +43,7 @@ pub mod proto;
 pub mod shm;
 pub mod wire;
 
+pub use client::Client;
 pub use comp::{Canvas, Compositor};
 pub use conn::{Connection, Direction, Objects};
 pub use proto::{Interface, Message, Signature};
