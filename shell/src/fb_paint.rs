@@ -224,6 +224,43 @@ unsafe extern "C" fn strlen(s: *const c_char) -> usize {
     len
 }
 
+const PATH: &[u8] = b"/tmp/wayland-0";
+
+/// Two bytes of `AF_UNIX` header, then the path: the kernel reads the family
+/// from the front and matches `bind`'s spelling from there on.
+fn name_ptr() -> usize {
+    b"fb-paint\0".as_ptr() as usize
+}
+
+/// `socket(AF_UNIX, SOCK_STREAM, 0)` plus `connect(path)` through `ecall`.
+///
+/// This program deliberately links no C runtime, so the two calls that reach
+/// the compositor are written out here rather than borrowed from `libc`.
+fn wayland_connect(path: &[u8]) -> usize {
+    const AF_UNIX: usize = 1;
+    const SOCK_STREAM: usize = 1;
+    let fd = unsafe { raw_syscall(NR::Socket as usize, AF_UNIX, SOCK_STREAM, 0) } as isize;
+    if fd < 0 {
+        fail("socket(AF_UNIX)", fd);
+    }
+    let mut address = [0u8; 110];
+    address[0] = 1;
+    address[1] = 0;
+    address[2..2 + path.len()].copy_from_slice(path);
+    let ret = unsafe {
+        raw_syscall(
+            NR::Connect as usize,
+            fd as usize,
+            address.as_ptr() as usize,
+            2 + path.len(),
+        )
+    } as isize;
+    if ret != 0 {
+        fail("connect(/tmp/wayland-0)", ret);
+    }
+    fd as usize
+}
+
 unsafe fn raw_syscall(number: usize, a0: usize, a1: usize, a2: usize) -> usize {
     let ret;
     unsafe {
@@ -2997,10 +3034,14 @@ fn write_mode_line(info: &FbInfo, prefix: &str) {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fb_paint_main(argc: usize, argv: *const *const c_char) -> ! {
     let mut smoke = false;
+    let mut wayland = false;
     for index in 1..argc {
         let arg = unsafe { *argv.add(index) };
         if c_str_eq(arg, b"--smoke") {
             smoke = true;
+        }
+        if c_str_eq(arg, b"--wayland") {
+            wayland = true;
         }
     }
 
@@ -3061,8 +3102,58 @@ unsafe extern "C" fn fb_paint_main(argc: usize, argv: *const *const c_char) -> !
     }
     let base = base as *mut u32;
 
-    let line = pitch(&fix, width as usize);
-    let double_buffered = (var.yres_virtual as i32) >= height * 2;
+    let mut line = pitch(&fix, width as usize);
+    let mut base = base;
+    let mut double_buffered = (var.yres_virtual as i32) >= height * 2;
+
+    // `--wayland`: the same painter, a different surface. The window is the
+    // panel's size because this compositor has no output global to ask yet;
+    // what changes is that the pixels go into a `wl_shm` pool this program
+    // owns and the compositor maps, and the frame reaches the display because
+    // the compositor puts it there — nothing here touches the scanout.
+    let mut wayland_client: Option<(libwl::Client, u32, u32)> = None;
+    if wayland {
+        let wl_fd = wayland_connect(PATH);
+        let mut client = libwl::Client::new(wl_fd as i32).expect("wayland handshake");
+        let surface = client.create_surface().expect("wayland surface");
+        let pool_size = (width as usize) * (height as usize) * 4;
+        let pool_fd = unsafe { raw_syscall(NR::MemfdCreate as usize, name_ptr(), 0, 0) } as isize;
+        if pool_fd < 0 {
+            fail("memfd_create", pool_fd);
+        }
+        let ret =
+            unsafe { raw_syscall(NR::Ftruncate as usize, pool_fd as usize, pool_size, 0) } as isize;
+        if ret != 0 {
+            fail("ftruncate", ret);
+        }
+        let mapped = unsafe {
+            raw_syscall6(
+                NR::Mmap as usize,
+                0,
+                pool_size,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                pool_fd as usize,
+                0,
+            ) as isize
+        };
+        if mapped < 0 {
+            fail("mmap(wayland pool)", mapped);
+        }
+        let pool = client
+            .create_pool(pool_fd as i32, pool_size as u32)
+            .expect("wayland pool");
+        let buffer = client
+            .create_buffer(pool, 0, width, height, (width as i32) * 4)
+            .expect("wayland buffer");
+        base = mapped as *mut u32;
+        line = width as usize;
+        double_buffered = false;
+        wayland_client = Some((client, surface, buffer));
+        write_str("fb-paint: wayland client, pool ");
+        write_dec(pool_size);
+        write_str(" bytes\n");
+    }
     let mut id = [0u8; 16];
     let mut id_len = 0usize;
     for (index, &byte) in fix.id.iter().enumerate() {
@@ -3126,14 +3217,24 @@ unsafe extern "C" fn fb_paint_main(argc: usize, argv: *const *const c_char) -> !
                 flips + 1,
                 yoffset,
             );
-            var.yoffset = yoffset as u32;
-            let ret = ioctl(
-                fd,
-                FBIOPAN_DISPLAY,
-                &mut var as *mut fb_var_screeninfo as usize,
-            );
-            if ret != 0 {
-                fail("FBIOPAN_DISPLAY", ret);
+            match &mut wayland_client {
+                // A commit is how a frame reaches the display when the
+                // program does not own it: the compositor copies this pool
+                // onto the panel and answers with a release.
+                Some((client, surface, buffer)) => client
+                    .attach_commit(*surface, *buffer, 0, 0)
+                    .expect("wayland commit"),
+                None => {
+                    var.yoffset = yoffset as u32;
+                    let ret = ioctl(
+                        fd,
+                        FBIOPAN_DISPLAY,
+                        &mut var as *mut fb_var_screeninfo as usize,
+                    );
+                    if ret != 0 {
+                        fail("FBIOPAN_DISPLAY", ret);
+                    }
+                }
             }
             flips += 1;
             sleep_ms(8);

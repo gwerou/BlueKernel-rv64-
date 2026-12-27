@@ -51,9 +51,10 @@ const SIDE: i32 = 64;
 const PLACE_X: i32 = 5;
 const PLACE_Y: i32 = 3;
 
-/// How many commits the client is expected to send before it exits. The
-/// compositor stops waiting for more once it has answered that many.
-const FRAMES: usize = 2;
+/// A ceiling on frames served, so a client that never stops committing cannot
+/// hold the check open. The test client sends two; an application is free to
+/// send as many as it likes up to this.
+const MAX_FRAMES: usize = 64;
 
 /// The compositor needs the panel's address and the client needs the pool's,
 /// and they are no longer the same address space: this one maps `/dev/fb0`.
@@ -222,24 +223,45 @@ fn main() {
     let listener = UnixListener::bind(PATH).expect("bind");
     println!("wl comp listening {PATH}");
 
+    // The program the child becomes: the first argument, defaulting to the
+    // test client. Everything after it is handed over verbatim, so a caller
+    // can start `/bin/fb-paint --wayland` without this server knowing what
+    // either of those means.
+    let mut command = std::env::args().skip(1);
+    let program = command
+        .next()
+        .unwrap_or_else(|| "/bin/wl-client".to_string());
+    let mut args: Vec<String> = Vec::new();
+    args.push(program.clone());
+    args.extend(command);
+    let arg_bytes: Vec<Vec<u8>> = args
+        .iter()
+        .map(|arg| {
+            let mut bytes = arg.clone().into_bytes();
+            bytes.push(0);
+            bytes
+        })
+        .collect();
+    let mut argv_ptrs: Vec<*const u8> = arg_bytes.iter().map(|bytes| bytes.as_ptr()).collect();
+    argv_ptrs.push(core::ptr::null());
+    let envp: [*const u8; 1] = [core::ptr::null()];
+
     // SAFETY: the child gets a private copy of this address space; it only
     // touches its own mapping and the socket, and retires without unwinding.
     let pid = unsafe { raw_syscall3(Fork as usize, 0, 0, 0) } as isize;
     assert!(pid >= 0, "fork");
     if pid == 0 {
-        // Replace the child image outright: from here on the client is
-        // `/bin/wl-client`, which has no compositor, no `/dev/fb0` and no way
-        // to reach the panel except by asking. `execve` returns only on
-        // failure, and a failure is reported rather than retried.
-        let path = b"/bin/wl-client\0";
-        let argv = [path.as_ptr() as *const u8, core::ptr::null()];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        println!("wl comp client exec /bin/wl-client");
+        // Replace the child image outright: from here on the client is the
+        // program named on the command line, which has no compositor, no
+        // `/dev/fb0` and no way to reach the panel except by asking.
+        // `execve` returns only on failure, and a failure is reported rather
+        // than retried.
+        println!("wl comp client exec {}", program);
         let failed = unsafe {
             raw_syscall3(
                 Execve as usize,
-                path.as_ptr() as usize,
-                argv.as_ptr() as usize,
+                program.as_ptr() as usize,
+                argv_ptrs.as_ptr() as usize,
                 envp.as_ptr() as usize,
             )
         } as isize;
@@ -264,7 +286,10 @@ fn main() {
     let mut served = 0;
     let mut buf = [0u8; MAX_MESSAGE];
     let mut fds = [0i32; conn::MAX_RECEIVE_FDS];
-    while served < FRAMES {
+    // Serve until the client is gone. How many frames a client commits is the
+    // client's business; the ceiling only exists so a client that never stops
+    // cannot hold the check open forever.
+    while served < MAX_FRAMES {
         let Some((len, fd_count)) = server.receive(&mut buf, &mut fds) else {
             // The client is gone. Whatever it committed is already on the
             // panel, which is what a window manager has to cope with anyway.
@@ -291,7 +316,9 @@ fn main() {
             // the last frame twice and never prove it served the first.
             while served < comp.commits {
                 served += 1;
-                flush_rect(fd, PLACE_X, PLACE_Y, SIDE, SIDE);
+                // A window may cover the whole panel: the flush is the
+                // canvas, not the test client's corner of it.
+                flush_rect(fd, 0, 0, width as i32, height as i32);
                 println!(
                     "wl comp frame {} pixel {} {}",
                     served,
