@@ -45,8 +45,43 @@ use core::{
 };
 // `libwl` speaks through the C layer `librs` exports: `sendmsg` is what carries
 // a pool descriptor to the compositor. Naming the crate is what puts it in the
-// link — nothing here calls it directly.
+// link — nothing here calls it directly — and a crate that names it has to
+// answer for the memory it can ask for, hence the allocator below.
 extern crate librs;
+
+/// A bump allocator over one static arena, because linking the C layer brings
+/// a crate that can allocate and Rust requires the final program to say where
+/// memory comes from.
+///
+/// Nothing on this program's path allocates: the painter draws into a mapping
+/// and the protocol layer is allocation free. The arena exists so the link is
+/// well formed, and `dealloc` is a no-op because a bump allocator has nothing
+/// to take back.
+struct Bump;
+
+const HEAP_BYTES: usize = 64 * 1024;
+static mut HEAP: [u8; HEAP_BYTES] = [0; HEAP_BYTES];
+static HEAP_NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+unsafe impl core::alloc::GlobalAlloc for Bump {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;
+        let align = layout.align();
+        let mut offset = HEAP_NEXT.load(core::sync::atomic::Ordering::Relaxed);
+        offset = (offset + align - 1) & !(align - 1);
+        let end = offset.checked_add(layout.size())?;
+        if end > HEAP_BYTES {
+            return core::ptr::null_mut();
+        }
+        HEAP_NEXT.store(end, core::sync::atomic::Ordering::Relaxed);
+        unsafe { base.add(offset) }
+    }
+
+    unsafe fn dealloc(&self, _pointer: *mut u8, _layout: core::alloc::Layout) {}
+}
+
+#[global_allocator]
+static ALLOCATOR: Bump = Bump;
 
 use fbui::{
     rgb, text_width, Gfx, LineBuf, BG, BLUE, BORDER, CYAN, DIM, GREEN, HEADER, MUTED, ORANGE, PAD,
