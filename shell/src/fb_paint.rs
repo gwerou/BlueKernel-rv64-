@@ -69,7 +69,10 @@ unsafe impl core::alloc::GlobalAlloc for Bump {
         let align = layout.align();
         let mut offset = HEAP_NEXT.load(core::sync::atomic::Ordering::Relaxed);
         offset = (offset + align - 1) & !(align - 1);
-        let end = offset.checked_add(layout.size())?;
+        let end = match offset.checked_add(layout.size()) {
+            Some(end) => end,
+            None => return core::ptr::null_mut(),
+        };
         if end > HEAP_BYTES {
             return core::ptr::null_mut();
         }
