@@ -464,6 +464,8 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
       "//kernel/header:blueos_header",
       "//libs/fbui:fbui",
       "//libs/libc",
+      "//libs/librs:crt1",
+      "//libs/librs:librs_swi",
       "//libs/libwl:libwl",
     ]
     configs += [ "//build/boards/${board}:app_config" ]
