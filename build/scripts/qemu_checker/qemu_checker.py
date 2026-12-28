@@ -204,8 +204,9 @@ class Checker(object):
             ok = seen >= expected if at_least else seen == expected
             if not ok:
                 LOGGER.error('Count mismatch: %r expected %s %d lines, saw %d',
-                             pattern.pattern, 'at least' if at_least
-                             else 'exactly', expected, seen)
+                             pattern.pattern,
+                             'at least' if at_least else 'exactly', expected,
+                             seen)
                 satisfied = False
         return satisfied
 
