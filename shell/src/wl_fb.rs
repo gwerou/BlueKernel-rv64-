@@ -145,6 +145,27 @@ fn fill(mapping: *mut u8, base: u32) {
     }
 }
 
+/// The number an event argument carries, or 0 when the slot is not one.
+///
+/// `geometry` and `mode` spell their sizes as `int`, not `uint`, so a helper
+/// that only accepted `Uint` read them as zero: the bind did arrive, the
+/// numbers did not.
+fn number(value: Option<Value<'_>>) -> i32 {
+    match value {
+        Some(Value::Int(v)) => v,
+        Some(Value::Uint(v)) => v as i32,
+        _ => 0,
+    }
+}
+
+/// The text an event argument carries, if that slot is a string.
+fn text<'a>(value: Option<Value<'a>>) -> Option<&'a str> {
+    match value {
+        Some(Value::Str(s)) => s,
+        _ => None,
+    }
+}
+
 fn pump_server(conn: &mut Connection, objects: &mut Objects, comp: &mut Compositor<FbCanvas>) {
     let mut buf = [0u8; MAX_MESSAGE];
     let mut fds = [0i32; conn::MAX_RECEIVE_FDS];
@@ -165,14 +186,18 @@ fn pump_server(conn: &mut Connection, objects: &mut Objects, comp: &mut Composit
     .expect("dispatch");
 }
 
-/// Read and dispatch what the compositor sent; returns how many releases it
-/// carried, so a caller can keep reading until the frame it waited for is back.
-fn pump_client(client: &mut Connection, objects: &mut Objects) -> usize {
+/// Read and dispatch what the compositor sent.
+///
+/// Returns how many releases it carried and whether the output description was
+/// closed by `done`, so a caller can keep reading until the thing it waits for
+/// is back. One read is one message here: the socket hands over what has
+/// arrived, and a batch of three events does not always arrive at once.
+fn pump_client(client: &mut Connection, objects: &mut Objects) -> (usize, bool) {
     let mut buf = [0u8; MAX_MESSAGE];
     let mut fds = [0i32; conn::MAX_RECEIVE_FDS];
     let (len, fd_count) = client.receive(&mut buf, &mut fds).expect("receive");
-    let mut releases = 0usize;
-    let mut handler = |releases: &mut usize, _objects: &mut Objects, event: Event| {
+    let mut state = (0usize, false);
+    let mut handler = |state: &mut (usize, bool), _objects: &mut Objects, event: Event| {
         let (Some(interface), true) = (event.interface, event.known) else {
             return;
         };
@@ -183,11 +208,33 @@ fn pump_client(client: &mut Connection, objects: &mut Objects) -> usize {
         }
         if let ("wl_buffer", 0) = (interface.name, event.opcode) {
             println!("wl fb release");
-            *releases += 1;
+            state.0 += 1;
+        }
+        // The output description, read by the client that asked for it: what
+        // the panel is called, how large it is in millimetres, and the mode the
+        // compositor is driving it at. `done` closes the group — a client that
+        // sizes itself from these waits for it, because the three arrive as one
+        // batch but the protocol makes no promise about their order.
+        if let ("wl_output", 0) = (interface.name, event.opcode) {
+            let make = text(event.values.get(5)).unwrap_or("-");
+            let model = text(event.values.get(6)).unwrap_or("-");
+            let mm_w = number(event.values.get(2));
+            let mm_h = number(event.values.get(3));
+            println!("wl fb output geometry {make} {model} {mm_w}x{mm_h}mm");
+        }
+        if let ("wl_output", 1) = (interface.name, event.opcode) {
+            let width = number(event.values.get(1));
+            let height = number(event.values.get(2));
+            let refresh = number(event.values.get(3));
+            println!("wl fb output mode {width}x{height}@{refresh}");
+        }
+        if let ("wl_output", 2) = (interface.name, event.opcode) {
+            println!("wl fb output done");
+            state.1 = true;
         }
     };
     conn::dispatch(
-        &mut releases,
+        &mut state,
         objects,
         Direction::Events,
         &buf[..len],
@@ -195,7 +242,7 @@ fn pump_client(client: &mut Connection, objects: &mut Objects) -> usize {
         &mut handler,
     )
     .expect("dispatch");
-    releases
+    state
 }
 
 fn main() {
@@ -300,8 +347,12 @@ fn main() {
 
     let mut compositor = 0;
     let mut shm = 0;
-    // The two globals a frame needs; this client does not ask for an output
-    // description, so it does not bind one.
+    // The two globals a frame needs. The output is bound later, once the frame
+    // exists: a global can be bound whenever a client needs it, and asking for
+    // the display description only after the pool and buffer are on the wire
+    // keeps every id in this program the same as before the description did
+    // anything — the object it adds is the last one allocated, not one wedged
+    // between the pool and the buffer.
     for (index, (interface, version)) in libwl::comp::GLOBALS.iter().take(2).enumerate() {
         let id = client_objects.allocate().expect("id");
         client
@@ -326,6 +377,8 @@ fn main() {
             shm = id;
         }
     }
+    // One read for the whole description: geometry, mode and done were flushed
+    // with the bind.
     let _ = pump_client(&mut client, &mut client_objects);
 
     // 2. A surface, a pool, a buffer.
@@ -407,29 +460,34 @@ fn main() {
     // Attach and commit are two messages; the release follows the commit.
     pump_server(&mut server, &mut server_objects, &mut comp);
     pump_server(&mut server, &mut server_objects, &mut comp);
+    // Sample the panel the instant the commit is served, before anything else
+    // is printed: the kernel mirrors the console onto this same scanout, and
+    // its repaint is queued — a line printed between the blit and the sample
+    // lands inside the rectangle on whichever core drains that queue first,
+    // which is why a debug build sampled glyphs where a release build sampled
+    // the frame. Nothing between the blit above and these two reads prints.
+    let top_left = comp.canvas().get(PLACE_X as u32, PLACE_Y as u32);
+    let bottom_right = comp.canvas().get(
+        PLACE_X as u32 + SIDE as u32 - 1,
+        PLACE_Y as u32 + SIDE as u32 - 1,
+    );
     // The release is the compositor's answer to the commit: read until it is
     // back, because a frame that was served is not the same as one the client
     // knows it can reuse.
     let mut releases = 0usize;
     for _ in 0..4 {
-        releases += pump_client(&mut client, &mut client_objects);
+        releases += pump_client(&mut client, &mut client_objects).0;
         if releases > 0 {
             break;
         }
     }
+
     flush_rect(fd, PLACE_X, PLACE_Y, SIDE, SIDE);
 
+    // These are the pixels the display would show: they were read back through
+    // the scanout mapping, not from the client's pool.
     println!("wl fb commits {}", comp.commits);
-    // Read back through the scanout mapping rather than from the client's
-    // pool: these are the pixels the display would show.
-    println!(
-        "wl fb pixel {} {}",
-        comp.canvas().get(PLACE_X as u32, PLACE_Y as u32),
-        comp.canvas().get(
-            PLACE_X as u32 + SIDE as u32 - 1,
-            PLACE_Y as u32 + SIDE as u32 - 1
-        )
-    );
+    println!("wl fb pixel {top_left} {bottom_right}");
     println!("wl fb flush ok");
 
     // 4. Put the console's pixels back, so the next command's output is not
@@ -443,5 +501,42 @@ fn main() {
     }
     flush_rect(fd, PLACE_X, PLACE_Y, SIDE, SIDE);
     println!("wl fb restored");
+
+    // 5. Ask the compositor what the display it drew on actually is. Binding a
+    // global is a client's choice of when, and this is the last moment rather
+    // than the first: every line this prints is also drawn onto the panel by
+    // the kernel console, so asking before the frame was read back would paint
+    // over the rectangle the read samples. The object is also the last one
+    // allocated, which leaves the surface, pool and buffer ids untouched.
+    let output_name = libwl::comp::GLOBALS
+        .iter()
+        .position(|(interface, _)| *interface == "wl_output")
+        .expect("output global") as u32
+        + 1;
+    let output = client_objects.allocate().expect("id");
+    client
+        .request(registry, 0, |w| {
+            w.uint(output_name)?;
+            w.string(Some("wl_output"))?;
+            w.uint(2)?;
+            w.object(output)
+        })
+        .expect("bind output");
+    client.flush().expect("flush output");
+    client_objects
+        .insert(conn::Object {
+            id: output,
+            interface: &proto::WL_OUTPUT,
+        })
+        .expect("client object");
+    pump_server(&mut server, &mut server_objects, &mut comp);
+    // Read until `done`: the description is three events, and one read is one
+    // message, so a single pump would print whichever event came first.
+    for _ in 0..4 {
+        if pump_client(&mut client, &mut client_objects).1 {
+            break;
+        }
+    }
+
     println!("wl fb done");
 }

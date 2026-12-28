@@ -9,6 +9,9 @@
 // COUNT: Hello, shell! == 1
 // COUNT: wl fb geometry [0-9]+x[0-9]+ 32bpp [0-9]+ stride [0-9]+ bytes == 1
 // COUNT: wl fb connected == 1
+// COUNT: wl fb output geometry BlueKernel framebuffer [1-9][0-9]*x[1-9][0-9]*mm == 1
+// COUNT: wl fb output mode [1-9][0-9]*x[1-9][0-9]*@[1-9][0-9]* == 1
+// COUNT: wl fb output done == 1
 // COUNT: wl fb format 1 == 1
 // COUNT: wl fb release == 1
 // COUNT: wl fb commits 1 == 1
