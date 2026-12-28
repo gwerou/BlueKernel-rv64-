@@ -22,22 +22,28 @@
 //! wallpaper where it was, a maximised one is re-placed at the output's top
 //! left and framed around the whole output, and a closed one is gone.
 //!
-//! The clicks are driven here rather than by a pointer, because `virtio-input`
-//! is a separate piece of work: what this proves is that the geometry the
-//! buttons are drawn at is the geometry a pointer would hit, and that each
-//! action leaves the panel in the state it claims. Every step is read back from
-//! the scanout mapping, so a desktop that drew nowhere cannot print a passing
-//! line.
+//! Along the bottom edge it draws a dock: one round icon per application, a
+//! terminal and the paint program. Clicking an icon forks and `execve`s that
+//! program, which is what makes this a desktop rather than a picture of one.
+//!
+//! The scripted clicks run before the live loop, so what a check reads back is
+//! deterministic: the same geometry the buttons and icons are drawn at is the
+//! geometry a pointer hits, and each action leaves the panel in the state it
+//! claims. Every step is read back from the scanout mapping, so a desktop that
+//! drew nowhere cannot print a passing line. After that the desktop stays up
+//! and answers the real pointer on `/dev/input*`.
 
+use core::arch::asm;
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 
+use blueos_header::syscalls::NR;
 use librs::syscall::{Sys, Syscall};
 use libwl::comp::{Canvas, Compositor};
 use libwl::conn::{self, Connection, Direction, Event, Objects};
 use libwl::proto;
-use libwl::shell::{self, Action, Shell, State, Window};
+use libwl::shell::{self, Action, App, Shell, State, Window};
 use libwl::wire::{Value, MAX_MESSAGE};
 
 // Nothing here names `librs`: the C layer `std` calls lives there, so the crate
@@ -65,6 +71,230 @@ unsafe extern "C" {
     fn memfd_create(name: *const u8, flags: i32) -> i32;
     fn ftruncate(fd: i32, length: i64) -> i32;
     fn mmap(addr: *mut u8, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+}
+
+/// One evdev record, as the kernel's input bridge emits it.
+const EVENT_SIZE: usize = 24;
+/// Every input node the kernel may have registered.
+const MAX_INPUTS: usize = 8;
+const EV_KEY: u16 = 0x01;
+const EV_REL: u16 = 0x02;
+const EV_ABS: u16 = 0x03;
+const REL_X: u16 = 0x00;
+const REL_Y: u16 = 0x01;
+const ABS_X: u16 = 0x00;
+const ABS_Y: u16 = 0x01;
+const BTN_LEFT: u16 = 0x110;
+const BTN_TOUCH: u16 = 0x14a;
+/// What `CLOCK_MONOTONIC` is numbered in this kernel's ABI.
+const CLOCK_MONOTONIC: usize = 1;
+
+/// `ecall`, three arguments: every syscall this program makes fits in that.
+unsafe fn raw_syscall(number: usize, a0: usize, a1: usize, a2: usize) -> usize {
+    let ret;
+    unsafe {
+        asm!(
+            "ecall",
+            inlateout("a0") a0 => ret,
+            in("a1") a1,
+            in("a2") a2,
+            in("a7") number,
+            options(nostack, preserves_flags)
+        );
+    }
+    ret
+}
+
+unsafe fn raw_syscall6(
+    number: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) -> usize {
+    let ret;
+    unsafe {
+        asm!(
+            "ecall",
+            inlateout("a0") a0 => ret,
+            in("a1") a1,
+            in("a2") a2,
+            in("a3") a3,
+            in("a4") a4,
+            in("a5") a5,
+            in("a7") number,
+            options(nostack, preserves_flags)
+        );
+    }
+    ret
+}
+
+/// The `timespec` the kernel's `clock_nanosleep` reads.
+#[repr(C)]
+struct Timespec {
+    seconds: i64,
+    nanos: i64,
+}
+
+/// Wait `ms` milliseconds, so the live loop costs a slice rather than a core.
+fn sleep_ms(ms: i64) {
+    let mut request = Timespec {
+        seconds: ms / 1000,
+        nanos: (ms % 1000) * 1_000_000,
+    };
+    let _ = unsafe {
+        raw_syscall6(
+            NR::ClockNanoSleep as usize,
+            CLOCK_MONOTONIC,
+            0,
+            &mut request as *mut Timespec as usize,
+            0,
+            0,
+            0,
+        )
+    };
+}
+
+/// The pointer, read as the bytes the kernel's evdev bridge produces.
+///
+/// Both relative and absolute motion are accepted, because a virtio mouse is
+/// one and a tablet is the other; a click is reported at the position the
+/// pointer had when the button went down, which is where the press happened.
+struct Pointer {
+    fds: [i32; MAX_INPUTS],
+    nodes: usize,
+    width: i32,
+    height: i32,
+    x: i32,
+    y: i32,
+    pressed: bool,
+    clicks: u32,
+}
+
+impl Pointer {
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            fds: [-1; MAX_INPUTS],
+            nodes: 0,
+            width: width as i32,
+            height: height as i32,
+            x: width as i32 / 2,
+            y: height as i32 / 2,
+            pressed: false,
+            clicks: 0,
+        }
+    }
+
+    /// Open every `/dev/inputN`; the mouse is whichever one sends motion.
+    fn open(&mut self) {
+        for index in 0..MAX_INPUTS {
+            let mut path = [0u8; 16];
+            let prefix = b"/dev/input";
+            path[..prefix.len()].copy_from_slice(prefix);
+            path[prefix.len()] = b'0' + index as u8;
+            path[prefix.len() + 1] = 0;
+            let flags = (libc::O_RDONLY | libc::O_NONBLOCK) as usize;
+            let fd = unsafe {
+                raw_syscall(NR::Open as usize, path.as_ptr() as usize, flags, 0) as isize
+            };
+            if fd >= 0 {
+                self.fds[index] = fd as i32;
+                self.nodes += 1;
+            }
+        }
+    }
+
+    fn clamp(&mut self) {
+        let max_x = (self.width - 1).max(0);
+        let max_y = (self.height - 1).max(0);
+        self.x = self.x.clamp(0, max_x);
+        self.y = self.y.clamp(0, max_y);
+    }
+
+    /// Read every queued event, returning a click position when one arrived.
+    fn drain(&mut self) -> Option<(i32, i32)> {
+        let mut records = [0u8; EVENT_SIZE * 32];
+        let mut click = None;
+        for index in 0..MAX_INPUTS {
+            let fd = self.fds[index];
+            if fd < 0 {
+                continue;
+            }
+            loop {
+                let count = unsafe {
+                    raw_syscall(
+                        NR::Read as usize,
+                        fd as usize,
+                        records.as_mut_ptr() as usize,
+                        records.len(),
+                    )
+                } as isize;
+                if count <= 0 {
+                    break;
+                }
+                for event in 0..(count as usize / EVENT_SIZE) {
+                    let at = event * EVENT_SIZE;
+                    let kind = u16::from_ne_bytes([records[at + 16], records[at + 17]]);
+                    let code = u16::from_ne_bytes([records[at + 18], records[at + 19]]);
+                    let value = i32::from_ne_bytes([
+                        records[at + 20],
+                        records[at + 21],
+                        records[at + 22],
+                        records[at + 23],
+                    ]);
+                    if kind == EV_REL && code == REL_X {
+                        self.x += value;
+                        self.clamp();
+                    } else if kind == EV_REL && code == REL_Y {
+                        self.y += value;
+                        self.clamp();
+                    } else if kind == EV_ABS && code == ABS_X {
+                        self.x = value * (self.width - 1).max(0) / 32767;
+                        self.clamp();
+                    } else if kind == EV_ABS && code == ABS_Y {
+                        self.y = value * (self.height - 1).max(0) / 32767;
+                        self.clamp();
+                    } else if kind == EV_KEY && (code == BTN_LEFT || code == BTN_TOUCH) {
+                        if value > 0 && !self.pressed {
+                            self.pressed = true;
+                            self.clicks += 1;
+                            click = Some((self.x, self.y));
+                        } else if value == 0 {
+                            self.pressed = false;
+                        }
+                    }
+                }
+            }
+        }
+        click
+    }
+}
+
+/// Start `app`: fork, then replace the child's image with the program.
+///
+/// The child never returns: `execve` replaces it, and a failure exits rather
+/// than leaving a second copy of the desktop running.
+fn spawn(app: App) -> i32 {
+    let path = app.path();
+    let mut image = [0u8; 32];
+    image[..path.len()].copy_from_slice(path.as_bytes());
+    image[path.len()] = 0;
+    let pid = unsafe { raw_syscall(NR::Fork as usize, 0, 0, 0) } as isize;
+    if pid == 0 {
+        let argv = [image.as_ptr() as usize, 0usize];
+        unsafe {
+            raw_syscall(
+                NR::Execve as usize,
+                image.as_ptr() as usize,
+                argv.as_ptr() as usize,
+                0,
+            )
+        };
+        unsafe { raw_syscall(NR::ExitThread as usize, 127, 0, 0) };
+    }
+    pid as i32
 }
 
 /// `ioctl` through the C layer's syscall wrapper, the same path `librs` uses.
@@ -221,6 +451,29 @@ fn fill(mapping: *mut u8) {
             unsafe { core::ptr::write_volatile(mapping.add(at) as *mut u32, pixel) };
         }
     }
+}
+
+/// Repaint the whole screen from the state the desktop is in: wallpaper, each
+/// window's pixels re-placed from the buffer the compositor kept, then the
+/// frames and the dock. Without the re-place a window would vanish, because the
+/// wallpaper covers the pixels it had already been given.
+fn repaint(comp: &mut Compositor<FbCanvas>, windows: &Shell, width: u32, height: u32) {
+    shell::fill(comp.canvas_mut(), 0, 0, width, height, shell::WALLPAPER);
+    for window in windows.windows() {
+        if window.state == State::Minimised {
+            continue;
+        }
+        match window.state {
+            State::Maximised => {
+                comp.place(window.surface, 0, shell::TITLE_H as i32);
+            }
+            _ => {
+                comp.place(window.surface, window.x, window.y);
+            }
+        }
+    }
+    windows.decorate(comp.canvas_mut());
+    windows.dock(comp.canvas_mut());
 }
 
 fn main() {
@@ -499,6 +752,58 @@ fn main() {
         windows.count()
     );
 
+    // 8. The dock: a strip along the bottom edge, one round icon per app.
+    windows.dock(comp.canvas_mut());
+    let dock_top = height - shell::DOCK_H;
+    let (terminal_x, terminal_y) = App::Terminal.icon(height);
+    let (paint_x, paint_y) = App::Paint.icon(height);
+    println!("wl desktop dock {width}x{} at 0,{dock_top}", shell::DOCK_H);
+    println!("wl desktop dock terminal {terminal_x},{terminal_y}");
+    println!("wl desktop dock paint {paint_x},{paint_y}");
+
+    let mut pointer = Pointer::new(width, height);
+    pointer.open();
+    println!("wl desktop pointer {} nodes", pointer.nodes);
+
+    // 9. A click on an icon starts that program: the dock's whole purpose.
+    assert_eq!(
+        windows.dock_hit(height, paint_x, paint_y),
+        Some(App::Paint),
+        "dock paint hit"
+    );
+    println!("wl desktop click {paint_x},{paint_y} dock paint");
+    let pid = spawn(App::Paint);
+    println!("wl desktop launched paint {pid}");
+
     flush_rect(fb, 0, 0, width as i32, height as i32);
     println!("wl desktop done");
+
+    // 10. Live: the desktop stays up and answers the pointer on /dev/input*.
+    loop {
+        if let Some((x, y)) = pointer.drain() {
+            let mut redraw = false;
+            if let Some((surface, action)) = windows.hit(width, x, y) {
+                match action {
+                    Action::Minimise => {
+                        windows.set_state(surface, State::Minimised);
+                    }
+                    Action::Maximise => {
+                        windows.set_state(surface, State::Maximised);
+                    }
+                    Action::Close => {
+                        windows.remove(surface);
+                    }
+                }
+                redraw = true;
+            } else if let Some(app) = windows.dock_hit(height, x, y) {
+                let pid = spawn(app);
+                println!("wl desktop launch {} {pid}", app.name());
+            }
+            if redraw {
+                repaint(&mut comp, &windows, width, height);
+            }
+            flush_rect(fb, 0, 0, width as i32, height as i32);
+        }
+        sleep_ms(16);
+    }
 }

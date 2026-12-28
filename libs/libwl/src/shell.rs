@@ -39,6 +39,18 @@ pub const BUTTON_STEP: i32 = 18;
 /// How many windows the desktop keeps at once.
 pub const MAX_WINDOWS: usize = 4;
 
+/// Height of the dock along the bottom edge.
+pub const DOCK_H: u32 = 46;
+
+/// Radius of one round app icon in the dock.
+pub const ICON_R: u32 = 15;
+
+/// Distance between the centres of two neighbouring icons.
+pub const ICON_STEP: i32 = 44;
+
+/// Space between the dock's left edge and the first icon's centre.
+pub const DOCK_PAD: i32 = 28;
+
 /// The colour behind every window.
 pub const WALLPAPER: u32 = 0x0018_1c24;
 /// The border around a window.
@@ -51,6 +63,14 @@ pub const MINIMISE: u32 = 0x00d8_a83c;
 pub const MAXIMISE: u32 = 0x004c_a96a;
 /// Close: red.
 pub const CLOSE: u32 = 0x00d0_5044;
+/// The dock's own strip.
+pub const DOCK: u32 = 0x0020_2834;
+/// The top edge of the dock, a shade lighter than its fill.
+pub const DOCK_EDGE: u32 = 0x0038_4656;
+/// An app icon's face.
+pub const ICON_FACE: u32 = 0x0078_8ca4;
+/// The mark drawn on an app icon.
+pub const ICON_MARK: u32 = 0x00f0_f6fc;
 
 /// What a window is doing right now.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -84,6 +104,56 @@ impl Action {
     /// All three, in the order they are drawn from left to right.
     pub fn all() -> [Action; 3] {
         [Action::Minimise, Action::Maximise, Action::Close]
+    }
+}
+
+/// An application the dock can start.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum App {
+    /// A shell, which is the whole point of a terminal icon.
+    Terminal,
+    /// The framebuffer paint and input test.
+    Paint,
+}
+
+impl App {
+    /// What this app is called in a log line.
+    pub fn name(self) -> &'static str {
+        match self {
+            App::Terminal => "terminal",
+            App::Paint => "paint",
+        }
+    }
+
+    /// The program the icon starts, as an absolute path in the guest.
+    pub fn path(self) -> &'static str {
+        match self {
+            App::Terminal => "/init",
+            App::Paint => "/bin/fb-paint",
+        }
+    }
+
+    /// Both, in the order they are drawn from left to right.
+    pub fn all() -> [App; 2] {
+        [App::Terminal, App::Paint]
+    }
+
+    /// Where this app's icon sits in the dock.
+    pub fn icon(self, output_height: u32) -> (i32, i32) {
+        let index = match self {
+            App::Terminal => 0,
+            App::Paint => 1,
+        };
+        let centre_y = output_height as i32 - DOCK_H as i32 / 2;
+        (DOCK_PAD + index * ICON_STEP, centre_y)
+    }
+
+    /// Whether a pointer at `x`,`y` is over this app's icon.
+    pub fn contains(self, output_height: u32, x: i32, y: i32) -> bool {
+        let (cx, cy) = self.icon(output_height);
+        let dx = x - cx;
+        let dy = y - cy;
+        dx * dx + dy * dy <= (ICON_R as i32) * (ICON_R as i32)
     }
 }
 
@@ -216,6 +286,49 @@ impl Shell {
         None
     }
 
+    /// The app whose dock icon the pointer at `x`,`y` is over, if any.
+    ///
+    /// The dock is below the windows, so a click that lands on an icon is a
+    /// launch rather than a window action.
+    pub fn dock_hit(&self, output_height: u32, x: i32, y: i32) -> Option<App> {
+        App::all()
+            .iter()
+            .copied()
+            .find(|app| app.contains(output_height, x, y))
+    }
+
+    /// Paint the dock: the strip along the bottom edge and one icon per app.
+    pub fn dock<C: Canvas>(&self, canvas: &mut C) {
+        let width = canvas.width();
+        let height = canvas.height();
+        // An output shorter than the dock has no room for one; drawing it would
+        // cover the whole screen, so it is simply left off.
+        if height < DOCK_H {
+            return;
+        }
+        let top = height - DOCK_H;
+        fill(canvas, 0, top as i32, width, DOCK_H, DOCK);
+        fill(canvas, 0, top as i32, width, 1, DOCK_EDGE);
+        for app in App::all() {
+            let (cx, cy) = app.icon(height);
+            disc(canvas, cx, cy, ICON_R as i32, ICON_FACE);
+            match app {
+                App::Terminal => {
+                    // A prompt: a chevron and the bar a cursor sits on.
+                    line(canvas, cx - 5, cy - 7, cx, cy, ICON_MARK);
+                    line(canvas, cx, cy, cx - 5, cy + 7, ICON_MARK);
+                    fill(canvas, cx - 2, cy + 8, 9, 2, ICON_MARK);
+                }
+                App::Paint => {
+                    // Three brushes, one per primary.
+                    fill(canvas, cx - 8, cy - 7, 4, 15, 0x00d0_5044);
+                    fill(canvas, cx - 2, cy - 7, 4, 15, 0x004c_a96a);
+                    fill(canvas, cx + 4, cy - 7, 4, 15, 0x0048_8ad0);
+                }
+            }
+        }
+    }
+
     /// Paint the wallpaper, over everything: the layer a client's frame sits on.
     pub fn wallpaper<C: Canvas>(&self, canvas: &mut C) {
         let width = canvas.width();
@@ -250,6 +363,7 @@ impl Shell {
     pub fn paint<C: Canvas>(&self, canvas: &mut C) {
         self.wallpaper(canvas);
         self.decorate(canvas);
+        self.dock(canvas);
     }
 }
 
@@ -289,18 +403,33 @@ pub fn disc<C: Canvas>(canvas: &mut C, cx: i32, cy: i32, radius: i32, pixel: u32
     }
 }
 
+/// Draw a one-pixel line from `x0`,`y0` to `x1`,`y1`, clipped to the canvas.
+pub fn line<C: Canvas>(canvas: &mut C, x0: i32, y0: i32, x1: i32, y1: i32, pixel: u32) {
+    let (dx, dy) = ((x1 - x0).abs(), (y1 - y0).abs());
+    let steps = dx.max(dy);
+    if steps == 0 {
+        fill(canvas, x0, y0, 1, 1, pixel);
+        return;
+    }
+    for step in 0..=steps {
+        let x = x0 + (x1 - x0) * step / steps;
+        let y = y0 + (y1 - y0) * step / steps;
+        fill(canvas, x, y, 1, 1, pixel);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// A canvas that remembers what was written to it.
-    struct Board {
+    struct Board<const N: usize> {
         width: u32,
         height: u32,
-        pixels: [u32; 256],
+        pixels: [u32; N],
     }
 
-    impl Canvas for Board {
+    impl<const N: usize> Canvas for Board<N> {
         fn width(&self) -> u32 {
             self.width
         }
@@ -317,11 +446,20 @@ mod tests {
         }
     }
 
-    fn board() -> Board {
+    fn board() -> Board<256> {
         Board {
             width: 16,
             height: 16,
             pixels: [0; 256],
+        }
+    }
+
+    /// A board tall enough to hold the dock: 128 by 64.
+    fn tall_board() -> Board<8192> {
+        Board {
+            width: 128,
+            height: 64,
+            pixels: [0; 8192],
         }
     }
 
@@ -391,6 +529,61 @@ mod tests {
         fill(&mut canvas, 2, 4, 10, 8, 0x00ff_ffff);
         shell.paint(&mut canvas);
         assert_eq!(canvas.get(3, 5), 0x00ff_ffff);
+    }
+
+    #[test]
+    fn the_dock_spans_the_bottom_edge() {
+        let mut shell = Shell::new();
+        let mut canvas = tall_board();
+        shell.paint(&mut canvas);
+        let top = 64 - DOCK_H;
+        assert_eq!(canvas.get(0, top), DOCK_EDGE);
+        assert_eq!(canvas.get(0, top + 4), DOCK);
+        assert_eq!(canvas.get(127, 63), DOCK);
+        // Above the dock the wallpaper still shows.
+        assert_eq!(canvas.get(0, top - 1), WALLPAPER);
+    }
+
+    #[test]
+    fn the_icons_are_laid_out_left_to_right() {
+        let (terminal_x, terminal_y) = App::Terminal.icon(64);
+        let (paint_x, paint_y) = App::Paint.icon(64);
+        assert_eq!(terminal_x, DOCK_PAD);
+        assert_eq!(paint_x, DOCK_PAD + ICON_STEP);
+        assert_eq!(terminal_y, paint_y);
+        assert_eq!(terminal_y, 64 - DOCK_H as i32 / 2);
+    }
+
+    #[test]
+    fn a_click_on_an_icon_finds_that_app() {
+        let shell = Shell::new();
+        for app in App::all() {
+            let (cx, cy) = app.icon(64);
+            assert_eq!(shell.dock_hit(64, cx, cy), Some(app));
+        }
+    }
+
+    #[test]
+    fn a_click_between_icons_or_above_the_dock_is_nothing() {
+        let shell = Shell::new();
+        let (cx, cy) = App::Terminal.icon(64);
+        assert_eq!(shell.dock_hit(64, cx + ICON_STEP / 2, cy), None);
+        assert_eq!(shell.dock_hit(64, cx, cy - DOCK_H as i32), None);
+        // The dock is round icons on a strip: the corner of the strip's cell is
+        // not part of an icon.
+        assert_eq!(
+            shell.dock_hit(64, cx + ICON_R as i32, cy + ICON_R as i32),
+            None
+        );
+    }
+
+    #[test]
+    fn the_dock_is_painted_over_the_wallpaper() {
+        let mut shell = Shell::new();
+        let mut canvas = tall_board();
+        shell.paint(&mut canvas);
+        let (cx, cy) = App::Paint.icon(64);
+        assert_ne!(canvas.get(cx as u32, cy as u32), WALLPAPER);
     }
 
     #[test]
