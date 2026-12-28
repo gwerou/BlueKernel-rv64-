@@ -188,19 +188,33 @@ fn pump_server(conn: &mut Connection, objects: &mut Objects, comp: &mut Composit
 
 /// Read and dispatch what the compositor sent.
 ///
-/// Returns how many releases it carried and whether the output description was
-/// closed by `done`, so a caller can keep reading until the thing it waits for
-/// is back. One read is one message here: the socket hands over what has
-/// arrived, and a batch of three events does not always arrive at once.
-fn pump_client(client: &mut Connection, objects: &mut Objects) -> (usize, bool) {
+/// Returns how many releases it carried, whether the output description was
+/// closed by `done`, and how many protocol errors it saw, so a caller can keep
+/// reading until the thing it waits for is back.
+fn pump_client(client: &mut Connection, objects: &mut Objects) -> (usize, bool, usize) {
     let mut buf = [0u8; MAX_MESSAGE];
     let mut fds = [0i32; conn::MAX_RECEIVE_FDS];
     let (len, fd_count) = client.receive(&mut buf, &mut fds).expect("receive");
-    let mut state = (0usize, false);
-    let mut handler = |state: &mut (usize, bool), _objects: &mut Objects, event: Event| {
+    let mut state = (0usize, false, 0usize);
+    let mut handler = |state: &mut (usize, bool, usize), _objects: &mut Objects, event: Event| {
         let (Some(interface), true) = (event.interface, event.known) else {
             return;
         };
+        // A protocol error names the object at fault and why. Without this the
+        // connection just stops answering — a `create_pool` that the compositor
+        // refused, for instance, leaves a client waiting for a frame nobody
+        // drew, with nothing in the log to say why.
+        if let ("wl_display", 0) = (interface.name, event.opcode) {
+            let object = match event.values.get(0) {
+                Some(Value::Object(id)) | Some(Value::NewId(id)) => id,
+                Some(Value::Int(v)) => v as u32,
+                _ => 0,
+            };
+            let code = number(event.values.get(1));
+            let message = text(event.values.get(2)).unwrap_or("-");
+            println!("wl fb protocol error {object} {code} {message}");
+            state.2 += 1;
+        }
         if let ("wl_shm", 0) = (interface.name, event.opcode) {
             if let Some(Value::Uint(format)) = event.values.get(0) {
                 println!("wl fb format {format}");

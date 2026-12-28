@@ -6,6 +6,7 @@
 // ASSERT-FAIL: user .* — killing process
 // ASSERT-FAIL: execve: loader pipeline failed
 // ASSERT-FAIL: Unknown command
+// ASSERT-FAIL: wl fb protocol error
 // COUNT: Hello, shell! == 1
 // COUNT: wl fb geometry [0-9]+x[0-9]+ 32bpp [0-9]+ stride [0-9]+ bytes == 1
 // COUNT: wl fb connected == 1
