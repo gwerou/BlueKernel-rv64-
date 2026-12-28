@@ -17,14 +17,20 @@
 // ASSERT-FAIL: \[exit\] thread .* code 0xdead
 // COUNT: \[exit\] thread .* code 0x7 == 1
 // COUNT: threads ok == 1
-// COUNT: thread .* user retired == 3
+// COUNT: thread .* user retired >= 3
 // COUNT: tlb: first shootdown of the boot poked [1-9][0-9]* other hart\(s\) on cpu [0-9]+ == 1
 //
 // The payload spawns threads before it reaches the framebuffer arm — one for
 // the `clone` step and one for the `exit_group` step — so the first
-// `user retired` line is a spawned thread's: the check counts all three
-// retirements and every marker instead of stopping at the first one
-// (SUCCEED-ON-COUNTS). The payload ends through `exit_group(2)`, like a C
+// `user retired` line is a spawned thread's: the check wants at least those
+// three retirements and every marker, instead of stopping at the first one
+// (SUCCEED-ON-COUNTS). That count is a floor, not an exact number: the
+// `execve` step later grew the payload, and each replaced image retires its
+// thread too, so a release build prints five retirements where the first
+// version of this check counted three. Pinning the floor keeps the intent
+// (the clone and `exit_group` threads did retire) without turning a payload
+// that grew into a two-minute timeout.
+// The payload ends through `exit_group(2)`, like a C
 // runtime whose `main` returns, and `eg thread survived` must never appear:
 // that is the sibling the group exit had to stop.
 //

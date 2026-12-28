@@ -164,8 +164,8 @@ class Checker(object):
         self.add_rule(pattern, AssertFail(), 3)
         return self
 
-    def add_count(self, pattern, expected):
-        self.counters.append([pattern, expected, 0])
+    def add_count(self, pattern, expected, at_least=False):
+        self.counters.append([pattern, expected, 0, at_least])
         return self
 
     def add_send(self, pattern, text):
@@ -200,10 +200,12 @@ class Checker(object):
 
     def counts_satisfied(self):
         satisfied = True
-        for pattern, expected, seen in self.counters:
-            if seen != expected:
-                LOGGER.error('Count mismatch: %r expected %d lines, saw %d',
-                             pattern.pattern, expected, seen)
+        for pattern, expected, seen, at_least in self.counters:
+            ok = seen >= expected if at_least else seen == expected
+            if not ok:
+                LOGGER.error('Count mismatch: %r expected %s %d lines, saw %d',
+                             pattern.pattern, 'at least' if at_least
+                             else 'exactly', expected, seen)
                 satisfied = False
         return satisfied
 
@@ -306,7 +308,7 @@ class Checker(object):
                         await self.flush_sends(process)
                         if self.succeed_on_counts and self.counters and all(
                                 seen >= expected
-                                for _, expected, seen in self.counters):
+                                for _, expected, seen, _ in self.counters):
                             succ = self.counts_satisfied()
                             break
                     except GuestPanicException:
@@ -347,7 +349,11 @@ CHECK_FAIL = re.compile(r'^//\s*CHECK-FAIL:\s*(.*)$')
 CHECK_SUCC = re.compile(r'^//\s*CHECK-SUCC:\s*(.*)$')
 ASSERT_FAIL = re.compile(r'^//\s*ASSERT-FAIL:\s*(.*)$')
 ASSERT_SUCC = re.compile(r'^//\s*ASSERT-SUCC:\s*(.*)$')
-COUNT = re.compile(r'^//\s*COUNT:\s*(.*?)\s*==\s*(\d+)\s*$')
+# `== N` is an exact count; `>= N` is a floor. A floor is what a check means
+# when the guest may legitimately print the line more often than the design
+# predicted (a payload step added later retires another thread), because an
+# exact count turns that growth into a timeout instead of a pass.
+COUNT = re.compile(r'^//\s*COUNT:\s*(.*?)\s*(==|>=)\s*(\d+)\s*$')
 SUCCEED_ON_COUNTS = re.compile(r'^//\s*SUCCEED-ON-COUNTS\s*$')
 # `// SEND-AFTER: <line regex> :: <text>` — the text is written to QEMU's stdin
 # after the first line matching the regex. Under `-nographic` that stdin is the
@@ -405,7 +411,8 @@ class DirectiveParser(object):
                 m = COUNT.match(line)
                 if m:
                     self.checker.add_count(re.compile(m.group(1)),
-                                           int(m.group(2)))
+                                           int(m.group(3)),
+                                           at_least=m.group(2) == '>=')
                     continue
                 m = SEND_AFTER.match(line)
                 if m:

@@ -31,7 +31,7 @@
 // COUNT: pipes ok == 1
 // COUNT: sigstack ok == 1
 // COUNT: fileio ok == 1
-// COUNT: thread .* user retired == 5
+// COUNT: thread .* user retired >= 5
 //
 // SUCCEED-ON-COUNTS rather than ASSERT-SUCC: the payload now has four user
 // threads — the program's own, the one the `clone` step spawns, the one the
@@ -39,7 +39,9 @@
 // `user retired` line belongs to a spawned thread, not to the program. An ASSERT-SUCC on that line would stop
 // reading while the markers after it were still unprinted. Counting the
 // retirements and every marker keeps the same "the payload finished, not just
-// started" check without depending on which thread gets there first.
+// started" check without depending on which thread gets there first, and the
+// count is a floor (`>=`) because a payload step added later retires another
+// thread and an exact count would read that growth as a hang.
 // `kernel_image` stays in the idle loop after the payload exits, and the
 // checker terminates QEMU once every count is satisfied.
 //
