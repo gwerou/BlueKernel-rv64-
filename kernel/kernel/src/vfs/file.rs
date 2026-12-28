@@ -248,8 +248,12 @@ pub trait FileOps: Send + Sync + Any {
         None
     }
     /// Receive data plus any `SCM_RIGHTS` descriptors that came with it.
-    fn recv_with_control(&self, buf: &mut [u8]) -> Option<ControlRecv> {
-        let _ = buf;
+    ///
+    /// `dontwait` is the `MSG_DONTWAIT` of the call that asked: one receive
+    /// that reports an empty queue instead of parking on it. It is a per-call
+    /// idea, so it cannot live in the descriptor's own `O_NONBLOCK` flag.
+    fn recv_with_control(&self, buf: &mut [u8], dontwait: bool) -> Option<ControlRecv> {
+        let _ = (buf, dontwait);
         None
     }
     /// Whether this descriptor is an `AF_UNIX` socket that can be named.

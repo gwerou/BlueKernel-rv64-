@@ -440,7 +440,7 @@ impl FileOps for UnixEnd {
         })())
     }
 
-    fn recv_with_control(&self, buf: &mut [u8]) -> Option<ControlRecv> {
+    fn recv_with_control(&self, buf: &mut [u8], dontwait: bool) -> Option<ControlRecv> {
         Some((|| loop {
             // Descriptors belong to one message and one message only. The
             // queue entry says where its message starts and how long it is, so
@@ -482,7 +482,7 @@ impl FileOps for UnixEnd {
                     return Ok((0, FdPackage::new()));
                 }
                 drop(state);
-                if self.is_nonblock() {
+                if self.is_nonblock() || dontwait {
                     return Err(code::EAGAIN);
                 }
                 scheduler::yield_me();
@@ -919,9 +919,9 @@ impl FileOps for UnixSocketFile {
         }
     }
 
-    fn recv_with_control(&self, buf: &mut [u8]) -> Option<ControlRecv> {
+    fn recv_with_control(&self, buf: &mut [u8], dontwait: bool) -> Option<ControlRecv> {
         match self.connected() {
-            Some(end) => end.recv_with_control(buf),
+            Some(end) => end.recv_with_control(buf, dontwait),
             None => Some(Err(code::ENOTCONN)),
         }
     }
