@@ -17,12 +17,21 @@
 // COUNT: wl desktop restore 1 body back 1 == 1
 // COUNT: wl desktop maximise 1 frame 1280x800 body 1 == 1
 // COUNT: wl desktop close 1 gone 1 windows 0 == 1
+// COUNT: wl desktop pointer [0-9]+ nodes == 1
+// COUNT: wl desktop dock [0-9]+x[0-9]+ at 0,[0-9]+ == 1
+// COUNT: wl desktop dock terminal [0-9]+,[0-9]+ == 1
+// COUNT: wl desktop dock paint [0-9]+,[0-9]+ == 1
+// COUNT: wl desktop click [0-9]+,[0-9]+ dock paint == 1
+// COUNT: wl desktop launched paint [0-9]+ == 1
 // COUNT: wl desktop done == 1
 // SEND-AFTER: Hello, shell! :: /bin/wl-desktop\r
 //
 // The desktop owns the socket and the scanout at once: it paints a wallpaper,
-// frames the client's surface with a title bar, and puts one round button each
-// for minimise, maximise and close at the centre of that bar. Each action is
-// driven by a click at the position the drawing used, and the panel is read
-// back afterwards, so a desktop that drew the buttons somewhere a click does
-// not land — or that acted on one and left the pixels alone — fails here.
+// frames the client's surface with a title bar, puts one round button each for
+// minimise, maximise and close at the centre of that bar, and lays a dock of
+// round app icons along the bottom edge. Each action is driven by a click at
+// the position the drawing used, and the panel is read back afterwards, so a
+// desktop that drew the buttons somewhere a click does not land — or that acted
+// on one and left the pixels alone — fails here. The last click lands on the
+// paint icon and must really fork and `execve` the program: the count is on the
+// pid the desktop reports, not on the icon being drawn.
