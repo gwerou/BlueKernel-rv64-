@@ -40,6 +40,7 @@ pub mod comp;
 pub mod conn;
 pub mod fd;
 pub mod proto;
+pub mod shell;
 pub mod shm;
 pub mod wire;
 

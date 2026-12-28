@@ -420,6 +420,32 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     ]
   }
 
+  # `/bin/wl-desktop`: a desktop rather than a frame. The compositor paints a
+  # wallpaper, frames the client's surface with a title bar, and puts one round
+  # button each for minimise, maximise and close at the centre of that bar. The
+  # check drives those buttons and reads the panel back after each one.
+  build_rust("wl_desktop_user") {
+    crate_type = "bin"
+    sources = [ "src/wl_desktop.rs" ]
+    deps = [
+      "//libs/libc",
+      "//libs/librs:crt1",
+      "//libs/librs:librs_swi",
+      "//libs/libwl:libwl",
+    ]
+    configs += [ "//build/boards/${board}:app_config" ]
+    linker_script = "link.x"
+    rustflags = [
+      "-Cpanic=abort",
+      "-Crelocation-model=static",
+      "-Clink-arg=-Wl,-static",
+      "-Clink-arg=-Wl,--no-pie",
+      "-Clink-arg=-nostartfiles",
+      "-Clink-arg=-Wl,-u,_start",
+      "-Clink-arg=-Wl,-e,_start",
+    ]
+  }
+
   # `/bin/wl-client`: the same window as its own program. `/bin/wl-comp` forks
   # and replaces the child image with this one, so "the client is a different
   # process" is a fact about the image rather than a comment: it has no
@@ -585,6 +611,14 @@ if (filter_include(board_features, [ "user_shell" ]) != [] &&
   run_qemu_check("run_fb_paint_wayland_check") {
     runner = ":shell_solo_gpu_runner"
     checker = "tests/fb_paint_wayland.checker"
+  }
+
+  # The same image with a virtio-gpu, driving `/bin/wl-desktop`: a wallpaper, a
+  # framed window with three round buttons, and the three actions they stand
+  # for, each read back from the scanout.
+  run_qemu_check("run_wl_desktop_check") {
+    runner = ":shell_solo_gpu_runner"
+    checker = "tests/wl_desktop.checker"
   }
 
   # The same image with a virtio-gpu, driving `/bin/wl-comp`: a compositor and

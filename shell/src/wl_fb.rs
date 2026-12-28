@@ -186,8 +186,6 @@ fn pump_server(conn: &mut Connection, objects: &mut Objects, comp: &mut Composit
     .expect("dispatch");
 }
 
-/// Read and dispatch what the compositor sent.
-///
 /// One `poll(2)` on `fd` with no wait: the readiness it reported, or 0.
 ///
 /// The value is `revents` as the kernel filled it in, so `POLLIN` reads back as
@@ -207,6 +205,8 @@ fn poll_once(fd: i32) -> i16 {
     }
 }
 
+/// Read and dispatch what the compositor sent.
+///
 /// Returns how many releases it carried, whether the output description was
 /// closed by `done`, and how many protocol errors it saw, so a caller can keep
 /// reading until the thing it waits for is back.
