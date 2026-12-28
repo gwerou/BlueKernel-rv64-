@@ -330,6 +330,23 @@ fn main() {
     let (server_stream, _) = listener.accept().expect("accept");
     println!("wl fb connected");
 
+    // `MSG_DONTWAIT` is a per-call `O_NONBLOCK`, and this is its empty case:
+    // the client has not written a single byte yet, so a receive that reports
+    // an empty queue must come back at once instead of parking until the
+    // compositor speaks. A blocking receive here would never return.
+    let mut scratch = [0u8; 32];
+    let mut carried = [0i32; 8];
+    let nowait = libwl::fd::receive_flags(
+        client_stream.as_raw_fd(),
+        &mut scratch,
+        &mut carried,
+        libwl::fd::DONTWAIT,
+    );
+    match nowait {
+        None => println!("wl fb nowait eagain"),
+        Some((n, _)) => println!("wl fb nowait unexpected {n}"),
+    }
+
     // An empty canvas: the compositor's own pixels come from the client, and
     // the framebuffer already holds what the console left there.
     let canvas = FbCanvas {

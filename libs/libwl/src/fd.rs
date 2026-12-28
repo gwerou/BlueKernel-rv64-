@@ -86,6 +86,24 @@ pub fn receive(
     buf: &mut [u8],
     fds: &mut [i32; MAX_RECEIVE_FDS],
 ) -> Option<(usize, usize)> {
+    receive_flags(fd, buf, fds, 0)
+}
+
+/// `MSG_DONTWAIT`: one receive that reports an empty queue instead of waiting.
+///
+/// A per-call `O_NONBLOCK`, for a reader that multiplexes several descriptors
+/// and cannot afford to park on any one of them. [`receive_flags`] is
+/// [`receive`] with that bit spelled out; the in-tree `libc` does not export
+/// the name for this target, so the Linux value is here.
+pub const DONTWAIT: i32 = 0x40;
+
+/// [`receive`] with the call's flags passed through.
+pub fn receive_flags(
+    fd: i32,
+    buf: &mut [u8],
+    fds: &mut [i32; MAX_RECEIVE_FDS],
+    flags: i32,
+) -> Option<(usize, usize)> {
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr() as *mut core::ffi::c_void,
         iov_len: buf.len(),
@@ -96,7 +114,7 @@ pub fn receive(
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr() as *mut core::ffi::c_void;
     msg.msg_controllen = control.len() as _;
-    let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
+    let n = unsafe { libc::recvmsg(fd, &mut msg, flags) };
     if n < 0 {
         return None;
     }

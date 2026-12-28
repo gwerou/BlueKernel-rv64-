@@ -997,7 +997,8 @@ pub fn recvmsg_local(fd: c_int, message: *mut libc::msghdr, flags: c_int) -> Opt
         .map(|iov| iov.iov_len)
         .fold(0usize, |sum, len| sum.saturating_add(len));
     let mut buf = vec![0u8; core::cmp::min(room, MSG_MAX_IO)];
-    let (n, fds) = match ops.recv_with_control(&mut buf) {
+    let dontwait = flags & MSG_DONTWAIT != 0;
+    let (n, fds) = match ops.recv_with_control(&mut buf, dontwait) {
         Some(Ok(pair)) => pair,
         Some(Err(e)) => return Some(e.to_errno() as isize),
         None => return None,
