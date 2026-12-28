@@ -136,6 +136,41 @@ impl<C: Canvas> Compositor<C> {
         &self.canvas
     }
 
+    /// The output, for a caller that draws on it itself — a desktop painting
+    /// a wallpaper under a window, or a frame around one.
+    pub fn canvas_mut(&mut self) -> &mut C {
+        &mut self.canvas
+    }
+
+    /// Move a surface and put its last frame down again at the new spot.
+    ///
+    /// A window that is maximised changes size for the desktop, but the client
+    /// keeps drawing the same buffer: what moves is where the compositor places
+    /// it, so a reposition has to re-blit from the buffer already stored. Says
+    /// whether the surface exists and had something to place.
+    pub fn place(&mut self, surface: u32, x: i32, y: i32) -> bool {
+        let mut placed = None;
+        for slot in self.surfaces.iter_mut() {
+            if let Some(window) = slot {
+                if window.id == surface {
+                    window.x = x;
+                    window.y = y;
+                    placed = Some(*window);
+                }
+            }
+        }
+        let Some(surface) = placed else {
+            return false;
+        };
+        let Some(buffer) = surface.buffer else {
+            return false;
+        };
+        // The wallpaper underneath belongs to the caller: this only puts the
+        // client's own pixels back where the desktop asked for them.
+        self.blit(surface, buffer);
+        true
+    }
+
     /// The display mode sent to a client that bound `wl_output`, if one did.
     ///
     /// The description is written to the connection, so a caller reading its

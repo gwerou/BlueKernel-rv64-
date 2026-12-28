@@ -336,6 +336,8 @@ if (_initramfs_enabled) {
   _wl_comp_elf_label = "//shell:wl_comp_user"
   _wl_comp_elf_path =
       get_label_info(_wl_comp_elf_label, "root_out_dir") + "/bin/wl_comp_user"
+  _wld = "//shell:wl_desktop_user"
+  _wld_path = get_label_info(_wld, "root_out_dir") + "/bin/wl_desktop_user"
   _wl_draw_elf_label = "//shell:wl_draw_user"
   _wl_draw_elf_path =
       get_label_info(_wl_draw_elf_label, "root_out_dir") + "/bin/wl_draw_user"
@@ -362,6 +364,7 @@ if (_initramfs_enabled) {
       _wl_comp_elf_path,
       _wl_draw_elf_path,
       _wl_fb_elf_path,
+      _wld_path,
     ]
     deps = [
       _abi_elf_label,
@@ -381,6 +384,7 @@ if (_initramfs_enabled) {
       _wl_hello_elf_label,
       _wl_proto_elf_label,
       _wlc,
+      _wld,
     ]
     args = [
       "--output",
@@ -421,6 +425,8 @@ if (_initramfs_enabled) {
       "/bin/wl-client=" + rebase_path(_wlc_path),
       "--file",
       "/bin/wl-comp=" + rebase_path(_wl_comp_elf_path),
+      "--file",
+      "/bin/wl-desktop=" + rebase_path(_wld_path),
     ]
   }
 
