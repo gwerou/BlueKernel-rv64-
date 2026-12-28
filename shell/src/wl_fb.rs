@@ -30,10 +30,12 @@
 //! that was missing was a `Canvas` over the real display rather than over
 //! memory, and this is it.
 
+use core::arch::asm;
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 
+use blueos_header::syscalls::NR;
 use librs::syscall::{Sys, Syscall};
 use libwl::comp::{Canvas, Compositor};
 use libwl::conn::{self, Connection, Direction, Event, Objects};
@@ -143,6 +145,61 @@ fn fill(mapping: *mut u8, base: u32) {
             unsafe { core::ptr::write_volatile(mapping.add(at) as *mut u32, pixel) };
         }
     }
+}
+
+/// What `CLOCK_MONOTONIC` is numbered in this kernel's ABI.
+const KERNEL_CLOCK_MONOTONIC: usize = 1;
+
+/// The `timespec` the kernel's `clock_nanosleep` reads.
+#[repr(C)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+unsafe fn raw_syscall6(
+    number: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) -> usize {
+    let ret;
+    unsafe {
+        asm!(
+            "ecall",
+            inlateout("a0") a0 => ret,
+            in("a1") a1,
+            in("a2") a2,
+            in("a3") a3,
+            in("a4") a4,
+            in("a5") a5,
+            in("a7") number,
+            options(nostack, preserves_flags)
+        );
+    }
+    ret
+}
+
+/// Wait `ms` milliseconds.
+fn sleep_ms(ms: usize) {
+    let request = Timespec {
+        tv_sec: (ms / 1000) as i64,
+        tv_nsec: ((ms % 1000) * 1_000_000) as i64,
+    };
+    let _ = unsafe {
+        raw_syscall6(
+            NR::ClockNanoSleep as usize,
+            KERNEL_CLOCK_MONOTONIC,
+            0,
+            &request as *const Timespec as usize,
+            0,
+            0,
+            0,
+        )
+    };
 }
 
 /// The number an event argument carries, or 0 when the slot is not one.
@@ -506,6 +563,14 @@ fn main() {
     pump_server(&mut server, &mut server_objects, &mut comp);
 
     // 3. Attach at an offset, commit, and look at the panel.
+    // A quiet moment before the frame goes up. The kernel mirrors the console
+    // onto this same scanout, so a repaint still queued from the lines above
+    // drains *after* our blit and paints its background over the two pixels
+    // sampled below — the sample then reads one uniform colour instead of the
+    // client's frame. Waiting here lets those repaints land first, which is the
+    // difference between a check that reads the frame and one that reads the
+    // console.
+    sleep_ms(50);
     client
         .request(surface, 1, |w| {
             w.object(buffer)?;
