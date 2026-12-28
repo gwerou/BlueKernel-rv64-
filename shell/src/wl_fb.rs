@@ -188,6 +188,25 @@ fn pump_server(conn: &mut Connection, objects: &mut Objects, comp: &mut Composit
 
 /// Read and dispatch what the compositor sent.
 ///
+/// One `poll(2)` on `fd` with no wait: the readiness it reported, or 0.
+///
+/// The value is `revents` as the kernel filled it in, so `POLLIN` reads back as
+/// `1` — the client prints the number rather than decoding it, which keeps the
+/// check a comparison against what the kernel said instead of against a guess.
+fn poll_once(fd: i32) -> i16 {
+    let mut watched = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut watched, 1, 0) };
+    if ready <= 0 {
+        0
+    } else {
+        watched.revents
+    }
+}
+
 /// Returns how many releases it carried, whether the output description was
 /// closed by `done`, and how many protocol errors it saw, so a caller can keep
 /// reading until the thing it waits for is back.
@@ -347,6 +366,14 @@ fn main() {
         Some((n, _)) => println!("wl fb nowait unexpected {n}"),
     }
 
+    // The same empty socket through `poll(2)`: readiness is a promise about the
+    // next read, so a false `POLLIN` here sends a poll-driven client straight
+    // into a `recvmsg` that parks — worse than never polling at all.
+    match poll_once(client_stream.as_raw_fd()) {
+        0 => println!("wl fb poll idle"),
+        revents => println!("wl fb poll idle unexpected {revents}"),
+    }
+
     // An empty canvas: the compositor's own pixels come from the client, and
     // the framebuffer already holds what the console left there.
     let canvas = FbCanvas {
@@ -502,6 +529,10 @@ fn main() {
         PLACE_X as u32 + SIDE as u32 - 1,
         PLACE_Y as u32 + SIDE as u32 - 1,
     );
+    // The other half: the compositor answered the commit already, so the socket
+    // holds the release and `poll` has to say so before the read asks.
+    println!("wl fb poll ready {}", poll_once(client_stream.as_raw_fd()));
+
     // The release is the compositor's answer to the commit: read until it is
     // back, because a frame that was served is not the same as one the client
     // knows it can reuse.
