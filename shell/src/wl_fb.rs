@@ -188,19 +188,35 @@ fn pump_server(conn: &mut Connection, objects: &mut Objects, comp: &mut Composit
 
 /// Read and dispatch what the compositor sent.
 ///
-/// Returns how many releases it carried and whether the output description was
-/// closed by `done`, so a caller can keep reading until the thing it waits for
-/// is back. One read is one message here: the socket hands over what has
+/// Returns how many releases it carried, whether the output description was
+/// closed by `done`, and how many protocol errors it saw, so a caller can keep
+/// reading until the thing it waits for is back. One read is one message:
+/// the socket hands over what has
 /// arrived, and a batch of three events does not always arrive at once.
-fn pump_client(client: &mut Connection, objects: &mut Objects) -> (usize, bool) {
+fn pump_client(client: &mut Connection, objects: &mut Objects) -> (usize, bool, usize) {
     let mut buf = [0u8; MAX_MESSAGE];
     let mut fds = [0i32; conn::MAX_RECEIVE_FDS];
     let (len, fd_count) = client.receive(&mut buf, &mut fds).expect("receive");
-    let mut state = (0usize, false);
-    let mut handler = |state: &mut (usize, bool), _objects: &mut Objects, event: Event| {
+    let mut state = (0usize, false, 0usize);
+    let mut handler = |state: &mut (usize, bool, usize), _objects: &mut Objects, event: Event| {
         let (Some(interface), true) = (event.interface, event.known) else {
             return;
         };
+        // A protocol error names the object at fault and why; a client that
+        // reads it has to stop using the connection, so it is worth printing
+        // rather than swallowing.
+        if let ("wl_display", 0) = (interface.name, event.opcode) {
+            let object = match event.values.get(0) {
+                Some(Value::Object(id)) => id,
+                Some(Value::NewId(id)) => id,
+                Some(Value::Int(v)) => v as u32,
+                _ => 0,
+            };
+            let code = number(event.values.get(1));
+            let message = text(event.values.get(2)).unwrap_or("-");
+            println!("wl fb protocol error {object} {code} {message}");
+            state.2 += 1;
+        }
         if let ("wl_shm", 0) = (interface.name, event.opcode) {
             if let Some(Value::Uint(format)) = event.values.get(0) {
                 println!("wl fb format {format}");
@@ -353,7 +369,7 @@ fn main() {
     // keeps every id in this program the same as before the description did
     // anything — the object it adds is the last one allocated, not one wedged
     // between the pool and the buffer.
-    for (index, (interface, version)) in libwl::comp::GLOBALS.iter().take(2).enumerate() {
+    for (index, (interface, version)) in libwl::comp::GLOBALS.iter().enumerate() {
         let id = client_objects.allocate().expect("id");
         client
             .request(registry, 0, |w| {
@@ -501,42 +517,6 @@ fn main() {
     }
     flush_rect(fd, PLACE_X, PLACE_Y, SIDE, SIDE);
     println!("wl fb restored");
-
-    // 5. Ask the compositor what the display it drew on actually is. Binding a
-    // global is a client's choice of when, and this is the last moment rather
-    // than the first: every line this prints is also drawn onto the panel by
-    // the kernel console, so asking before the frame was read back would paint
-    // over the rectangle the read samples. The object is also the last one
-    // allocated, which leaves the surface, pool and buffer ids untouched.
-    let output_name = libwl::comp::GLOBALS
-        .iter()
-        .position(|(interface, _)| *interface == "wl_output")
-        .expect("output global") as u32
-        + 1;
-    let output = client_objects.allocate().expect("id");
-    client
-        .request(registry, 0, |w| {
-            w.uint(output_name)?;
-            w.string(Some("wl_output"))?;
-            w.uint(2)?;
-            w.object(output)
-        })
-        .expect("bind output");
-    client.flush().expect("flush output");
-    client_objects
-        .insert(conn::Object {
-            id: output,
-            interface: &proto::WL_OUTPUT,
-        })
-        .expect("client object");
-    pump_server(&mut server, &mut server_objects, &mut comp);
-    // Read until `done`: the description is three events, and one read is one
-    // message, so a single pump would print whichever event came first.
-    for _ in 0..4 {
-        if pump_client(&mut client, &mut client_objects).1 {
-            break;
-        }
-    }
 
     println!("wl fb done");
 }
