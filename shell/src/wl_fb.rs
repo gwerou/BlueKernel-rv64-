@@ -496,6 +496,13 @@ fn main() {
         }
     }
 
+    // Both halves of the release, side by side: what the compositor handed
+    // back and what the client heard. A buffer is reusable only when the pair
+    // agrees, and a compositor whose answer never left is silent otherwise —
+    // the request behind it is best effort by design, because a client that
+    // already closed its end must not take the compositor down.
+    println!("wl fb served {} got {}", comp.releases, releases);
+
     flush_rect(fd, PLACE_X, PLACE_Y, SIDE, SIDE);
 
     // These are the pixels the display would show: they were read back through
