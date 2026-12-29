@@ -42,6 +42,8 @@ use libwl::conn::{self, Connection, Direction, Event, Framer, Objects};
 use libwl::shell::{self, Action, App, State};
 use libwl::wire::Value;
 
+use fbui::{glyph, text_width};
+
 // Nothing here names `librs`: the C layer `std` calls lives there, so the crate
 // has to be in the link even though no item of it is referenced.
 extern crate librs;
@@ -71,6 +73,33 @@ const BTN_LEFT: u16 = 0x110;
 const BTN_TOUCH: u16 = 0x14a;
 /// What `CLOCK_MONOTONIC` is numbered in this kernel's ABI.
 const CLOCK_MONOTONIC: usize = 1;
+
+/// The strip along the bottom edge. It is taller than the compositor demo's
+/// dock because it carries a label under each icon and one button per open
+/// window next to them: two rows of meaning, not one row of circles.
+const DOCK_H: u32 = 64;
+
+/// One window button on that strip: the rectangle a click restores, minimises
+/// or raises a window from.
+const TASK_W: u32 = 148;
+const TASK_H: u32 = 34;
+const TASK_GAP: u32 = 8;
+/// Where the first button starts: past the icon column and its label.
+const TASK_X: i32 = 152;
+
+/// The task strip's palette.
+const TASK: u32 = 0x0027_3346;
+const TASK_EDGE: u32 = 0x0036_4656;
+const TASK_FOCUS: u32 = 0x004a_90d8;
+const TASK_LABEL: u32 = 0x00c8_d6ee;
+const TASK_LABEL_IDLE: u32 = 0x007a_8a9e;
+/// The halo a pointer puts round the icon it is over.
+const ICON_HOT: u32 = 0x00a8_c0dc;
+/// The pointer itself: a small arrow, drawn over whatever is under it.
+const CURSOR_W: i32 = 13;
+const CURSOR_H: i32 = 19;
+const CURSOR_FILL: u32 = 0x00f4_f8fc;
+const CURSOR_EDGE: u32 = 0x0018_1c24;
 
 /// Whether this image is the self-test build: the same desktop, opening both
 /// dock applications without a pointer so a check can read what a person sees.
@@ -152,6 +181,12 @@ fn sleep_ms(ms: i64) {
     };
 }
 
+/// What the pointer did since the last read.
+struct Activity {
+    moved: bool,
+    click: Option<(i32, i32)>,
+}
+
 /// The pointer, read as the bytes the kernel's evdev bridge produces.
 struct Pointer {
     fds: [i32; MAX_INPUTS],
@@ -200,10 +235,12 @@ impl Pointer {
         self.y = self.y.clamp(0, (self.height - 1).max(0));
     }
 
-    /// Read every queued event, returning a click position when one arrived.
-    fn drain(&mut self) -> Option<(i32, i32)> {
+    /// Read every queued event. The position is kept on the pointer itself, so
+    /// a caller can draw a cursor where it now is whether or not it clicked.
+    fn drain(&mut self) -> Activity {
         let mut records = [0u8; EVENT_SIZE * 32];
         let mut click = None;
+        let mut moved = false;
         for index in 0..MAX_INPUTS {
             let fd = self.fds[index];
             if fd < 0 {
@@ -234,15 +271,19 @@ impl Pointer {
                     if kind == EV_REL && code == REL_X {
                         self.x += value;
                         self.clamp();
+                        moved = true;
                     } else if kind == EV_REL && code == REL_Y {
                         self.y += value;
                         self.clamp();
+                        moved = true;
                     } else if kind == EV_ABS && code == ABS_X {
                         self.x = value * (self.width - 1).max(0) / 32767;
                         self.clamp();
+                        moved = true;
                     } else if kind == EV_ABS && code == ABS_Y {
                         self.y = value * (self.height - 1).max(0) / 32767;
                         self.clamp();
+                        moved = true;
                     } else if kind == EV_KEY && (code == BTN_LEFT || code == BTN_TOUCH) {
                         if value > 0 && !self.pressed {
                             self.pressed = true;
@@ -254,7 +295,7 @@ impl Pointer {
                 }
             }
         }
-        click
+        Activity { moved, click }
     }
 }
 
@@ -342,6 +383,10 @@ impl Canvas for FbCanvas {
 /// One window on the desktop: where it sits, how big its frame is, and the
 /// pixels its program drew, copied out so the window outlives that program.
 struct Win {
+    /// When this window was opened: its button keeps this place on the strip
+    /// whatever order the windows are stacked in.
+    id: u32,
+    app: App,
     x: i32,
     y: i32,
     width: u32,
@@ -363,6 +408,110 @@ impl Win {
             _ => (self.x, self.y, self.width, self.height),
         }
     }
+}
+
+/// One pixel, ignored when it falls outside the panel. Drawing through this
+/// rather than through `FbCanvas::put` means a label or a cursor that reaches
+/// the edge of the screen stops there instead of wrapping into the next row.
+fn dot(canvas: &mut FbCanvas, x: i32, y: i32, colour: u32) {
+    if x < 0 || y < 0 || x as u32 >= canvas.width() || y as u32 >= canvas.height() {
+        return;
+    }
+    canvas.put(x as u32, y as u32, colour);
+}
+
+/// Draw `text` in the shared 5x7 face: one pixel per font pixel, left edge at
+/// `x`, top at `y`, six pixels per character.
+fn text(canvas: &mut FbCanvas, x: i32, y: i32, colour: u32, value: &str) {
+    let mut cursor = x;
+    for &byte in value.as_bytes() {
+        for (column, bits) in glyph(byte).iter().enumerate() {
+            for row in 0..7 {
+                if bits & (1 << row) != 0 {
+                    dot(canvas, cursor + column as i32, y + row, colour);
+                }
+            }
+        }
+        cursor += 6;
+    }
+}
+
+/// Centred text, for the label under an icon and the name on a task button.
+fn text_centred(canvas: &mut FbCanvas, centre_x: i32, y: i32, colour: u32, value: &str) {
+    text(
+        canvas,
+        centre_x - text_width(value, 1) / 2,
+        y,
+        colour,
+        value,
+    );
+}
+
+/// The word an icon carries: short enough to fit between two icons.
+fn short_name(app: App) -> &'static str {
+    match app {
+        App::Terminal => "TERM",
+        App::Paint => "PAINT",
+    }
+}
+
+/// Where an icon sits: on the icon row of the strip, high enough to leave a
+/// label under it.
+fn icon_centre(app: App, height: u32) -> (i32, i32) {
+    let index = match app {
+        App::Terminal => 0,
+        App::Paint => 1,
+    };
+    (
+        shell::DOCK_PAD + index * shell::ICON_STEP,
+        height as i32 - DOCK_H as i32 + 24,
+    )
+}
+
+/// Whether a pointer at `x`,`y` is over this icon.
+fn icon_hit(app: App, height: u32, x: i32, y: i32) -> bool {
+    let (cx, cy) = icon_centre(app, height);
+    let (dx, dy) = (x - cx, y - cy);
+    dx * dx + dy * dy <= (shell::ICON_R as i32) * (shell::ICON_R as i32)
+}
+
+/// One window button on the strip, counted in the order the windows opened.
+fn task_rect(slot: usize, height: u32) -> (i32, i32, u32, u32) {
+    (
+        TASK_X + slot as i32 * (TASK_W + TASK_GAP) as i32,
+        height as i32 - DOCK_H as i32 + (DOCK_H as i32 - TASK_H as i32) / 2,
+        TASK_W,
+        TASK_H,
+    )
+}
+
+/// The windows in the order their buttons sit: by the order they opened, not
+/// by the order they are stacked, so a button never changes window when one is
+/// raised.
+fn task_order(windows: &[Win]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..windows.len()).collect();
+    order.sort_by_key(|index| windows[*index].id);
+    order
+}
+
+/// The window whose button is under `x`,`y`, if any.
+fn task_at(windows: &[Win], height: u32, x: i32, y: i32) -> Option<usize> {
+    for (slot, index) in task_order(windows).into_iter().enumerate() {
+        let (tx, ty, tw, th) = task_rect(slot, height);
+        if x >= tx && x < tx + tw as i32 && y >= ty && y < ty + th as i32 {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// What the pointer is over, as far as the strip is concerned: the halo an
+/// icon or a window button wears while the cursor is on it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hot {
+    None,
+    Icon(App),
+    Task(usize),
 }
 
 /// The bar's rectangle: the body's width, one bar above its top edge.
@@ -442,14 +591,20 @@ fn decorate(canvas: &mut FbCanvas, win: &Win, out_width: u32, out_height: u32) {
     }
 }
 
-/// Draw the dock: a strip along the bottom edge, one round icon per app.
-fn draw_dock(canvas: &mut FbCanvas, height: u32) {
-    let top = height - shell::DOCK_H;
+/// Draw the strip: a wallpaper of its own, one round icon per app with its
+/// name under it, and one button per open window to its right. A button shows
+/// whether its window is minimised, and the focused window's button is the one
+/// with the bright edge.
+fn draw_dock(canvas: &mut FbCanvas, windows: &[Win], height: u32, hot: Hot) {
+    let top = height - DOCK_H;
     let width = canvas.width();
-    shell::fill(canvas, 0, top as i32, width, shell::DOCK_H, shell::DOCK);
+    shell::fill(canvas, 0, top as i32, width, DOCK_H, shell::DOCK);
     shell::fill(canvas, 0, top as i32, width, 1, shell::DOCK_EDGE);
     for app in App::all() {
-        let (cx, cy) = app.icon(height);
+        let (cx, cy) = icon_centre(app, height);
+        if hot == Hot::Icon(app) {
+            shell::disc(canvas, cx, cy, shell::ICON_R as i32 + 3, ICON_HOT);
+        }
         shell::disc(canvas, cx, cy, shell::ICON_R as i32, shell::ICON_FACE);
         // A mark inside the face, so the two icons do not read as two dots.
         let mark = (shell::ICON_R / 2) as i32;
@@ -461,11 +616,56 @@ fn draw_dock(canvas: &mut FbCanvas, height: u32) {
             2,
             shell::ICON_MARK,
         );
+        text_centred(canvas, cx, cy + 20, shell::ICON_MARK, short_name(app));
+    }
+    if windows.is_empty() {
+        text(
+            canvas,
+            TASK_X,
+            height as i32 - DOCK_H as i32 + 28,
+            TASK_LABEL_IDLE,
+            "NO WINDOWS OPEN",
+        );
+        return;
+    }
+    let top_window = windows
+        .iter()
+        .rposition(|win| win.state != State::Minimised);
+    for (slot, index) in task_order(windows).into_iter().enumerate() {
+        let win = &windows[index];
+        let (x, y, w, h) = task_rect(slot, height);
+        shell::fill(canvas, x, y, w, h, TASK);
+        let edge = if top_window == Some(index) {
+            TASK_FOCUS
+        } else if hot == Hot::Task(index) {
+            ICON_HOT
+        } else {
+            TASK_EDGE
+        };
+        shell::fill(canvas, x, y, w, 1, edge);
+        shell::fill(canvas, x, y + h as i32 - 1, w, 1, edge);
+        shell::fill(canvas, x, y, 1, h, edge);
+        shell::fill(canvas, x + w as i32 - 1, y, 1, h, edge);
+        // A window that is minimised says so in its own colour rather than
+        // disappearing from the strip: the button is where it comes back from.
+        let colour = if win.state == State::Minimised {
+            TASK_LABEL_IDLE
+        } else {
+            TASK_LABEL
+        };
+        text_centred(canvas, x + w as i32 / 2, y + 8, colour, win.app.name());
+        let state = match win.state {
+            State::Minimised => "MIN",
+            State::Maximised => "MAX",
+            State::Normal => "OPEN",
+        };
+        text_centred(canvas, x + w as i32 / 2, y + 20, colour, state);
     }
 }
 
-/// Repaint the whole panel from the windows' own pixels.
-fn draw_desktop(canvas: &mut FbCanvas, windows: &[Win], width: u32, height: u32) {
+/// The panel, from the windows' own pixels. `hot` is the strip's press target
+/// under the pointer, so a hover shows without a repaint of the windows.
+fn draw_desktop(canvas: &mut FbCanvas, windows: &[Win], width: u32, height: u32, hot: Hot) {
     shell::fill(canvas, 0, 0, width, height, shell::WALLPAPER);
     for win in windows {
         if win.state == State::Minimised {
@@ -475,12 +675,13 @@ fn draw_desktop(canvas: &mut FbCanvas, windows: &[Win], width: u32, height: u32)
         blit(canvas, win, width, height);
         decorate(canvas, win, width, height);
     }
-    draw_dock(canvas, height);
+    draw_dock(canvas, windows, height, hot);
 }
 
 /// What a click on the panel landed on.
 enum Hit {
     Dock(App),
+    Task(usize),
     Button(usize, Action),
     Body(usize),
 }
@@ -488,6 +689,19 @@ enum Hit {
 /// Hit-test from the top of the stack down, so the window a person sees is the
 /// window a click reaches.
 fn hit(windows: &[Win], width: u32, height: u32, x: i32, y: i32) -> Option<Hit> {
+    // The strip is painted last, over whatever window reaches it, so it is also
+    // reached first: an icon starts a program, a window button brings back,
+    // minimises or raises the window it names.
+    if y >= height.saturating_sub(DOCK_H) as i32 {
+        if let Some(index) = task_at(windows, height, x, y) {
+            return Some(Hit::Task(index));
+        }
+        for app in App::all() {
+            if icon_hit(app, height, x, y) {
+                return Some(Hit::Dock(app));
+            }
+        }
+    }
     for index in (0..windows.len()).rev() {
         let win = &windows[index];
         if win.state == State::Minimised {
@@ -508,12 +722,154 @@ fn hit(windows: &[Win], width: u32, height: u32, x: i32, y: i32) -> Option<Hit> 
             return Some(Hit::Body(index));
         }
     }
-    for app in App::all() {
-        if app.contains(height, x, y) {
-            return Some(Hit::Dock(app));
+    None
+}
+
+/// The strip's press target under a pointer at `x`,`y`, for a hover halo.
+fn hot(windows: &[Win], height: u32, x: i32, y: i32) -> Hot {
+    match hit(windows, 0, height, x, y) {
+        Some(Hit::Task(index)) => Hot::Task(index),
+        Some(Hit::Dock(app)) => Hot::Icon(app),
+        _ => Hot::None,
+    }
+}
+
+/// The pointer as the panel draws it: a small arrow that keeps a copy of the
+/// pixels under it, so moving it puts those pixels back rather than repainting
+/// a million of them.
+struct Cursor {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    under: [u32; (CURSOR_W * CURSOR_H) as usize],
+    shown: bool,
+}
+
+impl Cursor {
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            x: -1,
+            y: -1,
+            width: width as i32,
+            height: height as i32,
+            under: [0; (CURSOR_W * CURSOR_H) as usize],
+            shown: false,
         }
     }
-    None
+
+    /// The part of a rectangle that is on the panel.
+    fn clipped(&self, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+        let left = x.max(0);
+        let top = y.max(0);
+        let right = (x + width).min(self.width);
+        let bottom = (y + height).min(self.height);
+        (left, top, (right - left).max(0), (bottom - top).max(0))
+    }
+
+    /// Put back what the arrow covered, without flushing the rectangle: the
+    /// caller decides whether the restore is visible yet.
+    fn lift(&mut self, canvas: &mut FbCanvas) {
+        if !self.shown {
+            return;
+        }
+        for row in 0..CURSOR_H {
+            for column in 0..CURSOR_W {
+                let (x, y) = (self.x + column, self.y + row);
+                if x < 0 || y < 0 || x as u32 >= canvas.width() || y as u32 >= canvas.height() {
+                    continue;
+                }
+                let pixel = self.under[(row * CURSOR_W + column) as usize];
+                canvas.put(x as u32, y as u32, pixel);
+            }
+        }
+        self.shown = false;
+    }
+
+    /// Restore the pixels at the old place, flush them, then draw the arrow at
+    /// `x`,`y` over a fresh copy of what is there now.
+    fn follow(&mut self, canvas: &mut FbCanvas, fd: i32, x: i32, y: i32) {
+        if self.shown && self.x == x && self.y == y {
+            return;
+        }
+        if self.shown {
+            let (lx, ly, lw, lh) = self.clipped(self.x, self.y, CURSOR_W, CURSOR_H);
+            self.lift(canvas);
+            if lw > 0 && lh > 0 {
+                flush_rect(fd, lx, ly, lw, lh);
+            }
+        }
+        self.x = x;
+        self.y = y;
+        for row in 0..CURSOR_H {
+            for column in 0..CURSOR_W {
+                let (px, py) = (x + column, y + row);
+                let at = (row * CURSOR_W + column) as usize;
+                if px < 0 || py < 0 || px as u32 >= canvas.width() || py as u32 >= canvas.height() {
+                    self.under[at] = shell::WALLPAPER;
+                } else {
+                    self.under[at] = canvas.get(px as u32, py as u32);
+                }
+            }
+        }
+        arrow(canvas, x, y);
+        self.shown = true;
+        let (cx, cy, cw, ch) = self.clipped(x, y, CURSOR_W, CURSOR_H);
+        if cw > 0 && ch > 0 {
+            flush_rect(fd, cx, cy, cw, ch);
+        }
+    }
+}
+
+/// The arrow itself: the same shape the boot console draws, one pixel per
+/// pixel, with an outline so it reads on a dark wallpaper and on a window.
+fn arrow(canvas: &mut FbCanvas, x: i32, y: i32) {
+    const ARROW: [(u16, u8); 19] = [
+        (0b1000_0000_0000, 1),
+        (0b1100_0000_0000, 2),
+        (0b1110_0000_0000, 3),
+        (0b1111_0000_0000, 4),
+        (0b1111_1000_0000, 5),
+        (0b1111_1100_0000, 6),
+        (0b1111_1110_0000, 7),
+        (0b1111_1111_0000, 8),
+        (0b1111_1111_1000, 9),
+        (0b1111_1111_1100, 10),
+        (0b1111_1111_1110, 11),
+        (0b1111_1111_0000, 8),
+        (0b1111_0111_0000, 7),
+        (0b1110_0011_1000, 7),
+        (0b1100_0011_1000, 7),
+        (0b1000_0001_1100, 6),
+        (0b0000_0001_1100, 6),
+        (0b0000_0000_1100, 4),
+        (0b0000_0000_0100, 3),
+    ];
+    for &(dx, dy) in &[
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (1, 1),
+        (-1, 1),
+        (1, -1),
+    ] {
+        for (row, &(bits, width)) in ARROW.iter().enumerate() {
+            for column in 0..width as i32 {
+                if bits & (1 << (11 - column)) != 0 {
+                    dot(canvas, x + dx + column, y + dy + row as i32, CURSOR_EDGE);
+                }
+            }
+        }
+    }
+    for (row, &(bits, width)) in ARROW.iter().enumerate() {
+        for column in 0..width as i32 {
+            if bits & (1 << (11 - column)) != 0 {
+                dot(canvas, x + column, y + row as i32, CURSOR_FILL);
+            }
+        }
+    }
 }
 
 /// Serve one client until it commits a frame, and report its surface and size.
@@ -648,7 +1004,10 @@ fn open(
     }
     let face = snapshot(comp.canvas(), x, y, client_width, client_height);
     comp.forget_clients();
+    let id = windows.iter().map(|win| win.id).max().unwrap_or(0) + 1;
     windows.push(Win {
+        id,
+        app,
         x,
         y,
         width: client_width,
@@ -725,28 +1084,28 @@ fn main() {
     let listener = UnixListener::bind(PATH).expect("bind");
 
     let mut windows: Vec<Win> = Vec::new();
-    draw_desktop(comp.canvas_mut(), &windows, width, height);
+    draw_desktop(comp.canvas_mut(), &windows, width, height, Hot::None);
     flush_rect(fb, 0, 0, width as i32, height as i32);
     println!("desk wallpaper {}", shell::WALLPAPER);
-    println!(
-        "desk dock {width}x{} at 0,{}",
-        shell::DOCK_H,
-        height - shell::DOCK_H
-    );
+    println!("desk dock {width}x{DOCK_H} at 0,{}", height - DOCK_H);
     for app in App::all() {
-        let (x, y) = app.icon(height);
+        let (x, y) = icon_centre(app, height);
         println!("desk icon {} {x},{y}", app.name());
     }
+    let mut cursor = Cursor::new(width, height);
+    cursor.follow(comp.canvas_mut(), fb, width as i32 / 2, height as i32 / 2);
 
-    // `--self-test` clicks the two icons itself: the same icons a person hits,
-    // the same programs, and the same windows, only without a pointer.
+    // The self-test build clicks the two icons itself: the same icons a person
+    // hits, the same programs, and the same windows, only without a pointer.
     if SELF_TEST {
         for app in App::all() {
-            let (x, y) = app.icon(height);
+            let (x, y) = icon_centre(app, height);
             println!("desk click {x},{y} dock {}", app.name());
             if open(app, &listener, &mut comp, &mut windows, width, height) {
-                draw_desktop(comp.canvas_mut(), &windows, width, height);
+                cursor.lift(comp.canvas_mut());
+                draw_desktop(comp.canvas_mut(), &windows, width, height, Hot::None);
                 flush_rect(fb, 0, 0, width as i32, height as i32);
+                cursor.follow(comp.canvas_mut(), fb, width as i32 / 2, height as i32 / 2);
                 let win = &windows[windows.len() - 1];
                 let (bx, by, bw, bh) = bar(win, width, height);
                 let body = comp
@@ -760,19 +1119,57 @@ fn main() {
                 );
             }
         }
-        // One button press, at the close button of the newest window, so the
+        for index in 0..windows.len() {
+            let (tx, ty, tw, th) = task_rect(index, height);
+            println!("desk task {index} at {tx},{ty} {tw}x{th}");
+        }
+        // Three presses on the first window's button, in the order a person
+        // meets them: the window that is not in front comes forward, a second
+        // press on the front one sends it away, and a third brings it back.
+        if windows.len() >= 2 {
+            let (tx, ty, tw, th) = task_rect(0, height);
+            let (px, py) = (tx + tw as i32 / 2, ty + th as i32 / 2);
+            for _ in 0..3 {
+                println!("desk click {px},{py} task");
+                let what = press(
+                    hit(&windows, width, height, px, py),
+                    &listener,
+                    &mut comp,
+                    &mut windows,
+                    width,
+                    height,
+                );
+                cursor.lift(comp.canvas_mut());
+                draw_desktop(comp.canvas_mut(), &windows, width, height, Hot::None);
+                flush_rect(fb, 0, 0, width as i32, height as i32);
+                cursor.follow(comp.canvas_mut(), fb, px, py);
+                let front = windows
+                    .iter()
+                    .rposition(|win| win.state != State::Minimised);
+                let shown = windows
+                    .iter()
+                    .filter(|win| win.state != State::Minimised)
+                    .count();
+                println!(
+                    "desk task 0 {what} front {} shown {shown}",
+                    front.map(|index| index as i32).unwrap_or(-1)
+                );
+            }
+        }
+        // One button press, at the close button of the front window, so the
         // check sees a click do what a person expects rather than only drawing.
         if let Some(win) = windows.last() {
             let (cx, cy) = button(win, width, height, Action::Close);
             println!("desk click {cx},{cy} close");
-            // A pixel of the newest window's own body, and what that window
-            // holds there: the client's frame, not the wallpaper behind it.
+            // A pixel of that window's own body, and what the window holds
+            // there: the client's frame, not the wallpaper behind it.
             let (wx, wy) = (win.x + 12, win.y + 12);
             let own = win.face[(wy - win.y) as usize * win.width as usize + (wx - win.x) as usize];
             let held = comp.canvas().get(wx as u32, wy as u32) == own;
             println!("desk close held {}", held as u8);
             windows.pop();
-            draw_desktop(comp.canvas_mut(), &windows, width, height);
+            cursor.lift(comp.canvas_mut());
+            draw_desktop(comp.canvas_mut(), &windows, width, height, Hot::None);
             flush_rect(fb, 0, 0, width as i32, height as i32);
             // Whoever owns that pixel now: anything but the closed window's own
             // frame means the window really left the screen.
@@ -794,38 +1191,102 @@ fn main() {
 
     // The desktop never exits: this is the screen, not a test that ran on it.
     let mut redraws = 0u32;
+    let mut current = Hot::None;
     loop {
-        let Some((x, y)) = pointer.drain() else {
+        let activity = pointer.drain();
+        if !activity.moved && activity.click.is_none() {
             sleep_ms(16);
             continue;
-        };
-        match hit(&windows, width, height, x, y) {
-            Some(Hit::Dock(app)) => {
-                println!("desk click {x},{y} dock {}", app.name());
-                open(app, &listener, &mut comp, &mut windows, width, height);
-            }
-            Some(Hit::Button(index, action)) => {
-                println!("desk click {x},{y} {}", action_name(action));
-                match action {
-                    Action::Minimise => windows[index].state = State::Minimised,
-                    Action::Maximise => windows[index].state = State::Maximised,
-                    Action::Close => {
-                        windows.remove(index);
-                    }
-                }
-            }
-            Some(Hit::Body(index)) => {
-                // A click anywhere in a window raises it, the way a desktop
-                // does: the window that has focus is the one on top.
+        }
+        let (x, y) = (pointer.x, pointer.y);
+        // A hover repaints only when it crosses a target: the strip is where
+        // that shows, and repainting it for every motion would be the lag the
+        // panel cannot afford.
+        let hovered = hot(&windows, height, x, y);
+        let mut painted = false;
+        if hovered != current {
+            current = hovered;
+            cursor.lift(comp.canvas_mut());
+            draw_desktop(comp.canvas_mut(), &windows, width, height, current);
+            flush_rect(fb, 0, 0, width as i32, height as i32);
+            painted = true;
+        }
+        if let Some((x, y)) = activity.click {
+            println!(
+                "desk click {x},{y} {}",
+                press(
+                    hit(&windows, width, height, x, y),
+                    &listener,
+                    &mut comp,
+                    &mut windows,
+                    width,
+                    height,
+                )
+            );
+            cursor.lift(comp.canvas_mut());
+            draw_desktop(comp.canvas_mut(), &windows, width, height, current);
+            flush_rect(fb, 0, 0, width as i32, height as i32);
+            painted = true;
+            redraws += 1;
+        }
+        cursor.follow(comp.canvas_mut(), fb, pointer.x, pointer.y);
+        if painted {
+            println!("desk redraw {redraws} windows {}", windows.len());
+        }
+    }
+}
+
+/// What a click did, shared by the live loop and the self-test so both go
+/// through the same decisions: `Dock` starts a program, `Task` brings a window
+/// back, sends the front one away, or raises one, `Button` acts on its window,
+/// and `Body` raises.
+fn press(
+    landed: Option<Hit>,
+    listener: &UnixListener,
+    comp: &mut Compositor<FbCanvas>,
+    windows: &mut Vec<Win>,
+    width: u32,
+    height: u32,
+) -> &'static str {
+    match landed {
+        Some(Hit::Dock(app)) => {
+            open(app, listener, comp, windows, width, height);
+            "dock"
+        }
+        Some(Hit::Task(index)) => {
+            let front = windows.len() - 1;
+            if windows[index].state == State::Minimised {
+                windows[index].state = State::Normal;
                 let win = windows.remove(index);
                 windows.push(win);
+                "task restore"
+            } else if index == front {
+                windows[index].state = State::Minimised;
+                "task minimise"
+            } else {
+                let win = windows.remove(index);
+                windows.push(win);
+                "task raise"
             }
-            None => {}
         }
-        draw_desktop(comp.canvas_mut(), &windows, width, height);
-        flush_rect(fb, 0, 0, width as i32, height as i32);
-        redraws += 1;
-        println!("desk redraw {redraws} windows {}", windows.len());
+        Some(Hit::Button(index, action)) => {
+            match action {
+                Action::Minimise => windows[index].state = State::Minimised,
+                Action::Maximise => windows[index].state = State::Maximised,
+                Action::Close => {
+                    windows.remove(index);
+                }
+            }
+            action_name(action)
+        }
+        Some(Hit::Body(index)) => {
+            // A click anywhere in a window raises it, the way a desktop does:
+            // the window that has focus is the one on top.
+            let win = windows.remove(index);
+            windows.push(win);
+            "raise"
+        }
+        None => "nothing",
     }
 }
 
