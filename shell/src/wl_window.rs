@@ -89,11 +89,16 @@ fn fill(mapping: *mut u8) {
     }
 }
 
-/// Read one batch of events, recording the globals the registry offers.
-fn pump(conn: &mut Connection, objects: &mut Objects, globals: &mut Globals) -> usize {
-    let mut buf = [0u8; MAX_MESSAGE];
+/// Read what has arrived and dispatch every whole message it holds, recording
+/// the globals the registry offers.
+fn pump(
+    conn: &Connection,
+    framer: &mut conn::Framer,
+    objects: &mut Objects,
+    globals: &mut Globals,
+) -> usize {
     let mut fds = [0i32; conn::MAX_RECEIVE_FDS];
-    let (len, fd_count) = conn.receive(&mut buf, &mut fds).expect("receive");
+    let (read, fd_count) = framer.fill(conn, &mut fds).expect("receive");
     let mut handler = |globals: &mut Globals, _objects: &mut Objects, event: Event| {
         let (Some(interface), 0) = (event.interface, event.opcode) else {
             return;
@@ -116,16 +121,20 @@ fn pump(conn: &mut Connection, objects: &mut Objects, globals: &mut Globals) -> 
             globals.shm = Some(name);
         }
     };
-    conn::dispatch(
-        globals,
-        objects,
-        Direction::Events,
-        &buf[..len],
-        &fds[..fd_count],
-        &mut handler,
-    )
-    .expect("dispatch");
-    len
+    while let Some(size) = framer.message().map(<[u8]>::len) {
+        let message = framer.message().expect("message");
+        conn::dispatch(
+            globals,
+            objects,
+            Direction::Events,
+            message,
+            &fds[..fd_count],
+            &mut handler,
+        )
+        .expect("dispatch");
+        framer.advance(size);
+    }
+    read
 }
 
 fn main() {
@@ -152,7 +161,17 @@ fn main() {
         .request(conn::DISPLAY_ID, 1, |w| w.object(registry))
         .expect("get_registry");
     client.flush().expect("flush registry");
-    let read = pump(&mut client, &mut objects, &mut globals);
+    // One read may hold only part of the answer, so wait for both globals
+    // rather than assuming a single read brought them.
+    let mut framer = conn::Framer::new();
+    let mut read = 0;
+    while (globals.compositor.is_none() || globals.shm.is_none()) && read < 16 {
+        let got = pump(&mut client, &mut framer, &mut objects, &mut globals);
+        if got == 0 {
+            break;
+        }
+        read += got;
+    }
     println!("wl window registry read {read}");
 
     let (Some(compositor_global), Some(shm_global)) = (globals.compositor, globals.shm) else {
@@ -186,7 +205,6 @@ fn main() {
         }
     }
     client.flush().expect("flush binds");
-    let _ = pump(&mut client, &mut objects, &mut globals);
 
     // 3. A surface, a pool, a buffer, and one commit.
     let surface = objects.allocate().expect("id");

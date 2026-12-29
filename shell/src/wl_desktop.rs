@@ -803,53 +803,59 @@ fn main() {
     let (peer_stream, _) = listener.accept().expect("accept client");
     let mut peer = Connection::new(peer_stream.as_raw_fd());
     let mut peer_objects = Objects::new();
+    let mut framer = conn::Framer::new();
     let mut surface_of_client = 0u32;
     let mut committed = false;
-    for _ in 0..32 {
-        let mut buf = [0u8; MAX_MESSAGE];
+    'serve: for _ in 0..32 {
         let mut fds = [0i32; conn::MAX_RECEIVE_FDS];
-        let (len, fd_count) = peer.receive(&mut buf, &mut fds).expect("receive client");
-        println!("wl desktop peer read {len} {fd_count}");
-        if len == 0 {
+        let (read, fd_count) = framer.fill(&peer, &mut fds).expect("receive client");
+        println!("wl desktop peer read {read} {fd_count}");
+        if read == 0 {
             break;
         }
-        let mut state = Peer {
-            conn: &mut peer,
-            comp: &mut comp,
-            surface: surface_of_client,
-            committed,
-        };
-        let mut handler = |state: &mut Peer, objects: &mut Objects, event: Event| {
-            if let Some(interface) = event.interface {
-                // The two moments that matter to a host: a surface came into
-                // being, and a frame arrived on it.
-                if interface.name == "wl_compositor" && event.opcode == 0 {
-                    if let Some(Value::NewId(id)) = event.values.get(0) {
-                        state.surface = id;
+        // The client writes several requests, and a read may hold half of one:
+        // every whole message is served, and the tail waits for its rest.
+        while let Some(size) = framer.message().map(<[u8]>::len) {
+            let mut state = Peer {
+                conn: &mut peer,
+                comp: &mut comp,
+                surface: surface_of_client,
+                committed,
+            };
+            let mut handler = |state: &mut Peer, objects: &mut Objects, event: Event| {
+                if let Some(interface) = event.interface {
+                    // The two moments that matter to a host: a surface came
+                    // into being, and a frame arrived on it.
+                    if interface.name == "wl_compositor" && event.opcode == 0 {
+                        if let Some(Value::NewId(id)) = event.values.get(0) {
+                            state.surface = id;
+                        }
+                    }
+                    if interface.name == "wl_surface" && event.opcode == 6 {
+                        state.committed = true;
                     }
                 }
-                if interface.name == "wl_surface" && event.opcode == 6 {
-                    state.committed = true;
-                }
+                state
+                    .comp
+                    .handle(state.conn, objects, event)
+                    .expect("client request");
+            };
+            let message = framer.message().expect("message");
+            conn::dispatch(
+                &mut state,
+                &mut peer_objects,
+                Direction::Requests,
+                message,
+                &fds[..fd_count],
+                &mut handler,
+            )
+            .expect("dispatch client");
+            framer.advance(size);
+            surface_of_client = state.surface;
+            committed = state.committed;
+            if committed {
+                break 'serve;
             }
-            state
-                .comp
-                .handle(state.conn, objects, event)
-                .expect("client request");
-        };
-        conn::dispatch(
-            &mut state,
-            &mut peer_objects,
-            Direction::Requests,
-            &buf[..len],
-            &fds[..fd_count],
-            &mut handler,
-        )
-        .expect("dispatch client");
-        surface_of_client = state.surface;
-        committed = state.committed;
-        if committed {
-            break;
         }
     }
     assert!(committed, "client commit");
