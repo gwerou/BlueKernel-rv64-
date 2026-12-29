@@ -809,6 +809,7 @@ fn main() {
         let mut buf = [0u8; MAX_MESSAGE];
         let mut fds = [0i32; conn::MAX_RECEIVE_FDS];
         let (len, fd_count) = peer.receive(&mut buf, &mut fds).expect("receive client");
+        println!("wl desktop peer read {len} {fd_count}");
         if len == 0 {
             break;
         }

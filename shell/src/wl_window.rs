@@ -152,7 +152,8 @@ fn main() {
         .request(conn::DISPLAY_ID, 1, |w| w.object(registry))
         .expect("get_registry");
     client.flush().expect("flush registry");
-    let _ = pump(&mut client, &mut objects, &mut globals);
+    let read = pump(&mut client, &mut objects, &mut globals);
+    println!("wl window registry read {read}");
 
     let (Some(compositor_global), Some(shm_global)) = (globals.compositor, globals.shm) else {
         println!("wl window no globals");
