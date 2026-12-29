@@ -7,7 +7,7 @@
 // ASSERT-FAIL: execve: loader pipeline failed
 // ASSERT-FAIL: ^processor\t+: 2
 // COUNT: \[board\] dtb: 2 hart\(s\) == 1
-// COUNT: \[board\] dram: 0x80000000\.\.0x90000000 \(256 MiB\) == 1
+// COUNT: \[board\] dram: 0x80000000\.\.0x98000000 \(384 MiB\) == 1
 // COUNT: Hello, shell! == 1
 // COUNT: ^processor\t+: 0 == 1
 // COUNT: ^processor\t+: 1 == 1
@@ -16,7 +16,7 @@
 // COUNT: ^small-ok == 1
 //
 // The single-file image on a machine that is not the default one: `-smp 2
-// -m 256M` instead of the four-hart 512 MiB test machine. Every generality
+// -m 384M` instead of the four-hart 512 MiB test machine. Every generality
 // claim the kernel makes is about reading the device tree rather than assuming,
 // and only a runner that disagrees with the default can catch the assumption
 // creeping back in.
