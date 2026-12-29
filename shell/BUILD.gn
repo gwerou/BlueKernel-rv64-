@@ -419,6 +419,81 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     ]
   }
 
+
+  # `/bin/wl-term`: the terminal app's window, drawn by the app itself.
+  build_rust("wl_term_user") {
+    crate_type = "bin"
+    sources = [ "src/wl_term.rs" ]
+    deps = [
+      "//libs/libc",
+      "//libs/librs:crt1",
+      "//libs/librs:librs_swi",
+      "//libs/libwl:libwl",
+    ]
+    configs += [ "//build/boards/${board}:app_config" ]
+    linker_script = "link.x"
+    rustflags = [
+      "-Cpanic=abort",
+      "-Crelocation-model=static",
+      "-Clink-arg=-Wl,-static",
+      "-Clink-arg=-Wl,--no-pie",
+      "-Clink-arg=-nostartfiles",
+      "-Clink-arg=-Wl,-u,_start",
+      "-Clink-arg=-Wl,-e,_start",
+    ]
+  }
+
+  # `/bin/wl-desk`: the desktop the panel boots into. It owns the whole screen,
+  # paints a wallpaper and a dock, and hosts each program it starts in a window
+  # of the program's own pixels.
+  build_rust("wl_desk_user") {
+    crate_type = "bin"
+    sources = [ "src/wl_desk.rs" ]
+    deps = [
+      "//libs/libc",
+      "//libs/librs:crt1",
+      "//libs/librs:librs_swi",
+      "//libs/libwl:libwl",
+    ]
+    configs += [ "//build/boards/${board}:app_config" ]
+    linker_script = "link.x"
+    rustflags = [
+      "-Cpanic=abort",
+      "-Crelocation-model=static",
+      "-Clink-arg=-Wl,-static",
+      "-Clink-arg=-Wl,--no-pie",
+      "-Clink-arg=-nostartfiles",
+      "-Clink-arg=-Wl,-u,_start",
+      "-Clink-arg=-Wl,-e,_start",
+    ]
+  }
+
+  # The same desktop, built to open both applications itself: a check can read
+  # the geometry and the pixels a person would otherwise have to click for.
+  build_rust("wl_desk_selftest_user") {
+    crate_type = "bin"
+    sources = [ "src/wl_desk.rs" ]
+    deps = [
+      "//libs/libc",
+      "//libs/librs:crt1",
+      "//libs/librs:librs_swi",
+      "//libs/libwl:libwl",
+    ]
+    configs += [ "//build/boards/${board}:app_config" ]
+    linker_script = "link.x"
+    rustflags = [
+      "-Cpanic=abort",
+      "-Crelocation-model=static",
+      "--cfg",
+      "desk_self_test",
+      "-Clink-arg=-Wl,-static",
+      "-Clink-arg=-Wl,--no-pie",
+      "-Clink-arg=-nostartfiles",
+      "-Clink-arg=-Wl,-u,_start",
+      "-Clink-arg=-Wl,-e,_start",
+    ]
+  }
+
   # `/bin/wl-comp`: a compositor in its own process, serving a client in
   # another. The parent owns `/dev/fb0`, the child allocates its pool after the
   # fork, and two commits land on the panel — the shape `/bin/fb-paint` needs
@@ -646,6 +721,14 @@ if (filter_include(board_features, [ "user_shell" ]) != [] &&
   run_qemu_check("run_wl_desktop_check") {
     runner = ":shell_solo_gpu_runner"
     checker = "tests/wl_desktop.checker"
+  }
+
+  # The same image with a virtio-gpu, driving `/bin/wl-desk`: the desktop opens
+  # both dock applications itself, hosts each window from the program's own
+  # pixels, and closes one with a click on its close button.
+  run_qemu_check("run_wl_desk_check") {
+    runner = ":shell_solo_gpu_runner"
+    checker = "tests/wl_desk.checker"
   }
 
   # The same image with a virtio-gpu, driving `/bin/wl-comp`: a compositor and

@@ -128,7 +128,7 @@ impl App {
     /// The program the icon starts, as an absolute path in the guest.
     pub fn path(self) -> &'static str {
         match self {
-            App::Terminal => "/init",
+            App::Terminal => "/bin/wl-term",
             App::Paint => "/bin/wl-window",
         }
     }
