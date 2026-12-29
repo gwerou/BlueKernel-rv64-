@@ -442,6 +442,32 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     ]
   }
 
+  # `/bin/wl-sysmon`: the task manager. It reads the kernel's own tables and
+  # draws them, so a window on the desktop shows real numbers rather than a
+  # pattern.
+  build_rust("wl_sysmon_user") {
+    crate_type = "bin"
+    sources = [ "src/wl_sysmon.rs" ]
+    deps = [
+      "//libs/fbui:fbui",
+      "//libs/libc",
+      "//libs/librs:crt1",
+      "//libs/librs:librs_swi",
+      "//libs/libwl:libwl",
+    ]
+    configs += [ "//build/boards/${board}:app_config" ]
+    linker_script = "link.x"
+    rustflags = [
+      "-Cpanic=abort",
+      "-Crelocation-model=static",
+      "-Clink-arg=-Wl,-static",
+      "-Clink-arg=-Wl,--no-pie",
+      "-Clink-arg=-nostartfiles",
+      "-Clink-arg=-Wl,-u,_start",
+      "-Clink-arg=-Wl,-e,_start",
+    ]
+  }
+
   # `/bin/wl-desk`: the desktop the panel boots into. It owns the whole screen,
   # paints a wallpaper and a dock, and hosts each program it starts in a window
   # of the program's own pixels.
