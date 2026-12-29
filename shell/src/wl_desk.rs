@@ -33,7 +33,7 @@
 use core::arch::asm;
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 
 use blueos_header::syscalls::NR;
 use librs::syscall::{Sys, Syscall};
@@ -46,9 +46,10 @@ use libwl::wire::Value;
 // has to be in the link even though no item of it is referenced.
 extern crate librs;
 
-/// The socket this desktop serves. A separate path from the compositor demo,
-/// so both can exist in one image without one stealing the other's clients.
-const PATH: &str = "/tmp/wayland-desk";
+/// The socket this desktop serves: the path every client program in the image
+/// already connects to (`/bin/wl-term`, `/bin/wl-window`), so a dock click
+/// reaches a client that is waiting on the same path.
+const PATH: &str = "/tmp/wayland-desktop";
 
 const PAGE: usize = 4096;
 const PROT_READ: i32 = 1;
@@ -413,9 +414,10 @@ fn blit(canvas: &mut FbCanvas, win: &Win, out_width: u32, out_height: u32) {
     }
 }
 
-/// Draw the frame a window wears: an outline, a title bar, and one round
-/// button per action, centred in that bar.
-fn decorate(canvas: &mut FbCanvas, win: &Win, out_width: u32, out_height: u32) {
+/// Draw the outer rectangle a window wears. This goes down first, because the
+/// client's own pixels are drawn into the body afterwards and must sit on top
+/// of it rather than under it.
+fn frame(canvas: &mut FbCanvas, win: &Win, out_width: u32, out_height: u32) {
     let (bx, by, bw, bh) = bar(win, out_width, out_height);
     let (x, y, width, height) = win.body(out_width, out_height);
     shell::fill(
@@ -426,6 +428,12 @@ fn decorate(canvas: &mut FbCanvas, win: &Win, out_width: u32, out_height: u32) {
         height + bh + 4,
         shell::FRAME,
     );
+}
+
+/// Draw the title bar and one round button per action, centred in that bar:
+/// the chrome that belongs on top of the client's pixels.
+fn decorate(canvas: &mut FbCanvas, win: &Win, out_width: u32, out_height: u32) {
+    let (bx, by, bw, bh) = bar(win, out_width, out_height);
     shell::fill(canvas, bx, by, bw, bh, shell::TITLE);
     let radius = shell::BUTTON_R as i32;
     for action in Action::all() {
@@ -463,6 +471,7 @@ fn draw_desktop(canvas: &mut FbCanvas, windows: &[Win], width: u32, height: u32)
         if win.state == State::Minimised {
             continue;
         }
+        frame(canvas, win, width, height);
         blit(canvas, win, width, height);
         decorate(canvas, win, width, height);
     }
@@ -508,8 +517,7 @@ fn hit(windows: &[Win], width: u32, height: u32, x: i32, y: i32) -> Option<Hit> 
 }
 
 /// Serve one client until it commits a frame, and report its surface and size.
-fn serve(listener: &UnixListener, comp: &mut Compositor<FbCanvas>) -> Option<(u32, u32, u32)> {
-    let (stream, _) = listener.accept().ok()?;
+fn serve(stream: UnixStream, comp: &mut Compositor<FbCanvas>) -> Option<(u32, u32, u32)> {
     let mut peer = Connection::new(stream.as_raw_fd());
     let mut objects = Objects::new();
     let mut framer = Framer::new();
@@ -577,6 +585,34 @@ struct Served<'a> {
     committed: bool,
 }
 
+/// The connection a just-spawned client opens, or nothing if it never arrives.
+///
+/// The desktop is the screen, so it cannot sit forever in `accept` for a
+/// program that failed to start: the listener is non-blocking and this waits
+/// about fifteen seconds, which is far longer than a client needs to reach its
+/// first `connect` and short enough that a broken program is reported instead
+/// of freezing the desktop.
+fn wait_for_client(listener: &UnixListener) -> Option<UnixStream> {
+    let fd = listener.as_raw_fd();
+    // SAFETY: `fd` is the listener's own descriptor and `F_SETFL` only reads
+    // the flag word it is given.
+    unsafe {
+        raw_syscall(
+            NR::Fcntl as usize,
+            fd as usize,
+            libc::F_SETFL as usize,
+            libc::O_NONBLOCK as usize,
+        );
+    }
+    for _ in 0..3000 {
+        if let Ok((stream, _)) = listener.accept() {
+            return Some(stream);
+        }
+        sleep_ms(5);
+    }
+    None
+}
+
 /// Where the next window goes: down and to the right, so a second window does
 /// not land exactly on the first.
 fn cascade(count: usize, width: u32, height: u32) -> (i32, i32) {
@@ -597,7 +633,11 @@ fn open(
 ) -> bool {
     let pid = spawn(app.path());
     println!("desk spawn {} {pid}", app.name());
-    let Some((surface, client_width, client_height)) = serve(listener, comp) else {
+    let Some(stream) = wait_for_client(listener) else {
+        println!("desk spawn {} no client", app.name());
+        return false;
+    };
+    let Some((surface, client_width, client_height)) = serve(stream, comp) else {
         println!("desk spawn {} lost", app.name());
         return false;
     };
@@ -725,13 +765,19 @@ fn main() {
         if let Some(win) = windows.last() {
             let (cx, cy) = button(win, width, height, Action::Close);
             println!("desk click {cx},{cy} close");
-            // The corner of the body the window is leaving behind: wallpaper
-            // there is a closed window, its own pixels are one that stayed.
-            let probe = (win.x + 8, win.y + 8);
+            // A pixel of the newest window's own body, and what that window
+            // holds there: the client's frame, not the wallpaper behind it.
+            let (wx, wy) = (win.x + 12, win.y + 12);
+            let own = win.face[(wy - win.y) as usize * win.width as usize + (wx - win.x) as usize];
+            let held = comp.canvas().get(wx as u32, wy as u32) == own;
+            println!("desk close held {}", held as u8);
             windows.pop();
             draw_desktop(comp.canvas_mut(), &windows, width, height);
             flush_rect(fb, 0, 0, width as i32, height as i32);
-            let gone = comp.canvas().get(probe.0 as u32, probe.1 as u32) == shell::WALLPAPER;
+            // Whoever owns that pixel now: anything but the closed window's own
+            // frame means the window really left the screen.
+            let after = comp.canvas().get(wx as u32, wy as u32);
+            let gone = after != own;
             println!(
                 "desk closed {} windows {} gone {}",
                 windows.len() + 1,
