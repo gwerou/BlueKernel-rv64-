@@ -96,6 +96,20 @@ fn start_fb_console() {
     }
     // SAFETY: `panel` is a descriptor this function just opened and owns.
     unsafe { libc::close(panel) };
+    // A panel with a desktop in the command line boots into the desktop; every
+    // other boot keeps the framebuffer console, which is what the checks drive
+    // and what a board without a compositor wants.
+    let desktop = std::fs::read_to_string("/proc/cmdline")
+        .map(|line| line.contains("desktop"))
+        .unwrap_or(false);
+    if desktop {
+        println!("wl-desk: desktop starting");
+        let argv = [String::from("wl-desk")];
+        if let Err(error) = external::spawn("/bin/wl-desk", &argv) {
+            println!("wl-desk: {}", error);
+        }
+        return;
+    }
     println!("fb-paint: framebuffer console starting, ESC exits");
     let argv = [String::from("fb-paint")];
     if let Err(error) = external::spawn(CONSOLE, &argv) {

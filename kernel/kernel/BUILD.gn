@@ -340,6 +340,13 @@ if (_initramfs_enabled) {
   _wld_path = get_label_info(_wld, "root_out_dir") + "/bin/wl_desktop_user"
   _wlw = "//shell:wl_window_user"
   _wlw_path = get_label_info(_wlw, "root_out_dir") + "/bin/wl_window_user"
+  _wlt = "//shell:wl_term_user"
+  _wlt_path = get_label_info(_wlt, "root_out_dir") + "/bin/wl_term_user"
+  _wk = "//shell:wl_desk_user"
+  _wk_path = get_label_info(_wk, "root_out_dir") + "/bin/wl_desk_user"
+  _wks = "//shell:wl_desk_selftest_user"
+  _wks_path =
+      get_label_info(_wks, "root_out_dir") + "/bin/wl_desk_selftest_user"
   _wl_draw_elf_label = "//shell:wl_draw_user"
   _wl_draw_elf_path =
       get_label_info(_wl_draw_elf_label, "root_out_dir") + "/bin/wl_draw_user"
@@ -368,6 +375,9 @@ if (_initramfs_enabled) {
       _wl_fb_elf_path,
       _wld_path,
       _wlw_path,
+      _wlt_path,
+      _wk_path,
+      _wks_path,
     ]
     deps = [
       _abi_elf_label,
@@ -389,6 +399,9 @@ if (_initramfs_enabled) {
       _wlc,
       _wld,
       _wlw,
+      _wlt,
+      _wk,
+      _wks,
     ]
     args = [
       "--output",
@@ -433,6 +446,12 @@ if (_initramfs_enabled) {
       "/bin/wl-desktop=" + rebase_path(_wld_path),
       "--file",
       "/bin/wl-window=" + rebase_path(_wlw_path),
+      "--file",
+      "/bin/wl-term=" + rebase_path(_wlt_path),
+      "--file",
+      "/bin/wl-desk=" + rebase_path(_wk_path),
+      "--file",
+      "/bin/wl-desk-selftest=" + rebase_path(_wks_path),
     ]
   }
 

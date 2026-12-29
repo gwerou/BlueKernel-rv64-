@@ -1,0 +1,38 @@
+
+// TOTAL-TIMEOUT: 240
+// NEWLINE-TIMEOUT: 120
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
+// ASSERT-FAIL: user .* — killing process
+// ASSERT-FAIL: execve: loader pipeline failed
+// ASSERT-FAIL: Unknown command
+// COUNT: Hello, shell! == 1
+// COUNT: desk panel [0-9]+x[0-9]+ [0-9]+ stride == 1
+// COUNT: desk wallpaper [0-9]+ == 1
+// COUNT: desk dock [0-9]+x[0-9]+ at 0,[0-9]+ == 1
+// COUNT: desk icon terminal [0-9]+,[0-9]+ == 1
+// COUNT: desk icon paint [0-9]+,[0-9]+ == 1
+// COUNT: desk click [0-9]+,[0-9]+ dock terminal == 1
+// COUNT: desk click [0-9]+,[0-9]+ dock paint == 1
+// COUNT: desk spawn terminal [0-9]+ == 1
+// COUNT: desk spawn paint [0-9]+ == 1
+// COUNT: desk win 1 at [0-9]+,[0-9]+ 420x260 == 1
+// COUNT: desk win 2 at [0-9]+,[0-9]+ 320x200 == 1
+// COUNT: desk win 1 body 1 == 1
+// COUNT: desk win 2 body 1 == 1
+// COUNT: desk click [0-9]+,[0-9]+ close == 1
+// COUNT: desk closed 2 windows 1 gone 1 == 1
+// COUNT: desk done == 1
+// COUNT: desk pointer [0-9]+ nodes == 1
+// SEND-AFTER: Hello, shell! :: /bin/wl-desk-selftest\r
+//
+// The desktop the panel boots into, opened by the check through its self-test
+// build so no pointer is needed: both dock applications really fork and
+// `execve`, each one binds this desktop's socket and commits a frame, and the
+// desktop shows that frame in a window of the client's own size, in the middle
+// of the screen, with a title bar and three round buttons centred in it. The
+// last click lands on the close button of the newest window, so the count on
+// the wallpaper showing through is a window that really went away. The live
+// loop stays up afterwards, which is what makes this a desktop rather than a
+// program that ran once on the panel.
