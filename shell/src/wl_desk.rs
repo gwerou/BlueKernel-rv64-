@@ -1225,6 +1225,11 @@ fn main() {
             let front = windows.len() - 1;
             let restored = toggle_maximised(&mut windows, front);
             println!("desk double click {gx},{gy} max {}", restored as u8);
+            // The window moved and changed size, so the panel is redrawn before
+            // the close button is pressed on it.
+            cursor.lift(comp.canvas_mut());
+            draw_desktop(comp.canvas_mut(), &windows, width, height, Hot::None);
+            flush_rect(fb, 0, 0, width as i32, height as i32);
         }
 
         // One button press, at the close button of the front window, so the
