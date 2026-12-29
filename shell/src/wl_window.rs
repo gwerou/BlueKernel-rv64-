@@ -165,14 +165,16 @@ fn main() {
     // rather than assuming a single read brought them.
     let mut framer = conn::Framer::new();
     let mut read = 0;
-    while (globals.compositor.is_none() || globals.shm.is_none()) && read < 16 {
+    let mut reads = 0;
+    while (globals.compositor.is_none() || globals.shm.is_none()) && reads < 16 {
         let got = pump(&mut client, &mut framer, &mut objects, &mut globals);
         if got == 0 {
             break;
         }
         read += got;
+        reads += 1;
     }
-    println!("wl window registry read {read}");
+    println!("wl window registry read {read} in {reads}");
 
     let (Some(compositor_global), Some(shm_global)) = (globals.compositor, globals.shm) else {
         println!("wl window no globals");
