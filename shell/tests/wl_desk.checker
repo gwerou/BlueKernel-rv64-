@@ -44,6 +44,12 @@
 // COUNT: desk drag [0-9]+ moved 1 == 1
 // COUNT: desk double click [0-9]+,[0-9]+ max 1 == 1
 // COUNT: desk double click [0-9]+,[0-9]+ max 0 == 1
+// COUNT: desk click [0-9]+,[0-9]+ power == 1
+// COUNT: desk power menu 1 == 1
+// COUNT: desk click [0-9]+,[0-9]+ power row == 1
+// COUNT: desk power off == 1
+// COUNT: desk power row 0 == 1
+// COUNT: desk power check -22 == 1
 // COUNT: desk done == 1
 // COUNT: desk pointer [0-9]+ nodes == 1
 // SEND-AFTER: Hello, shell! :: /bin/wl-desk-st\r
@@ -55,6 +61,10 @@
 // of the screen, with a title bar and three round buttons centred in it. A
 // drag by the title bar moves a window and a double click on that bar
 // maximises it and puts it back, which is what a window on a desktop is for.
+// The strip's power button opens a menu whose first row asks the kernel for a
+// power off; the check never lets that request land, and proves the syscall
+// itself with a word the kernel does not know, which must come back `EINVAL`
+// (-22) instead of ending the machine.
 // The third icon starts the task manager, whose window is a snapshot of the
 // kernel's own tables: memory, uptime and one row per thread.
 // The last click lands on the close button of the newest window, so the count on

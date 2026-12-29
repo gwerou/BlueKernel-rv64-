@@ -26,6 +26,7 @@ pub mod ls;
 pub mod mkdir;
 pub mod mount;
 pub mod mv;
+pub mod power;
 pub mod printf;
 pub mod ps;
 pub mod pwd;
@@ -70,6 +71,10 @@ pub static COMMANDS: Map<&'static str, CommandInfo> = phf_map! {
         handler: free::command,
         description: "Display the amount of free and used memory in the system, usage: free",
     },
+    "halt" => CommandInfo {
+        handler: power::halt,
+        description: "Stop scheduling and leave the machine powered, usage: halt",
+    },
     "help" => CommandInfo {
         handler: help::command,
         description: "Use help [command] view help for a specific command",
@@ -97,6 +102,14 @@ pub static COMMANDS: Map<&'static str, CommandInfo> = phf_map! {
     "mv" => CommandInfo {
         handler: mv::command,
         description: "Move or rename a file, usage: mv <source> <destination>",
+    },
+    "poweroff" => CommandInfo {
+        handler: power::power_off,
+        description: "Cut power (or exit the emulator), usage: poweroff",
+    },
+    "reboot" => CommandInfo {
+        handler: power::restart,
+        description: "Restart the machine, usage: reboot",
     },
     "rm" => CommandInfo {
         handler: rm::command,

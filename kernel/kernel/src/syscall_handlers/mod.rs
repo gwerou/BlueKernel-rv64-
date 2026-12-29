@@ -1760,6 +1760,9 @@ syscall_table! {
     // A counter a descriptor stands for: the wakeup an event loop waiting in
     // `poll(2)` needs from outside the descriptors it is watching.
     (EventFd, eventfd),
+    // End the system: the last thing a person asks a desktop for, and the one
+    // request whose answer is not a return value.
+    (Reboot, reboot),
     (Symlink, symlink),
     (Readlink, readlink),
 }
@@ -1827,6 +1830,9 @@ syscall_table! {
     // on riscv64, so this is the only way a C library's `fork` reaches the
     // kernel.
     (Clone, sys_clone),
+    // Ending the system (`reboot(2)`, number 142). Same command words, same
+    // refusal, so a program stops the machine the way it was written to.
+    (Reboot, sys_power),
     // And this is what reaps that process: a zombie stays in the table until
     // its status has been read exactly once.
     (Wait4, sys_wait4),
@@ -1882,6 +1888,8 @@ pub fn dispatch_syscall(_ctx: &Context) -> usize {
 
 // Begin syscall modules.
 pub mod echo;
+// Ending the system has the same shape under both tables: one command word in,
+// and either an errno or no return at all.
 #[cfg(enable_syscall)]
 pub(crate) mod fb_ioctl;
 pub mod getrandom;
@@ -1893,6 +1901,7 @@ pub mod mmap;
 pub(crate) mod posix_limits;
 pub(crate) mod posix_signals;
 pub mod posix_timers;
+pub mod reboot;
 #[cfg(all(user_mode, target_arch = "riscv64"))]
 pub(crate) mod user_stage;
 // End syscall modules.

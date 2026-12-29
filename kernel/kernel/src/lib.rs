@@ -75,6 +75,7 @@ pub mod logger;
 pub mod mm;
 #[cfg(enable_net)]
 pub mod net;
+pub mod power;
 #[cfg(enable_process)]
 pub mod process;
 pub mod scheduler;

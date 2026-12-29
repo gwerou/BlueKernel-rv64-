@@ -78,6 +78,16 @@ const CLOCK_MONOTONIC: usize = 1;
 /// dock because it carries a label under each icon and one button per open
 /// window next to them: two rows of meaning, not one row of circles.
 const DOCK_H: u32 = 64;
+/// The power button: the disc at the right end of the strip, and the menu it
+/// opens. A session has to have a way out that is not pulling the plug.
+const POWER_R: i32 = 15;
+const MENU_W: i32 = 176;
+const MENU_H: i32 = 84;
+const MENU_ROW: i32 = 36;
+const MENU_BG: u32 = 0x002a_3344;
+const MENU_HOT: u32 = 0x003b_4a60;
+const MENU_EDGE: u32 = 0x0048_5a6c;
+const MENU_LABEL: u32 = 0x00d8_e2f0;
 
 /// One window button on that strip: the rectangle a click restores, minimises
 /// or raises a window from.
@@ -556,6 +566,8 @@ enum Hot {
     None,
     Icon(App),
     Task(usize),
+    Power,
+    Row(PowerAction),
 }
 
 /// The bar's rectangle: the body's width, one bar above its top edge.
@@ -639,11 +651,40 @@ fn decorate(canvas: &mut FbCanvas, win: &Win, out_width: u32, out_height: u32) {
 /// name under it, and one button per open window to its right. A button shows
 /// whether its window is minimised, and the focused window's button is the one
 /// with the bright edge.
-fn draw_dock(canvas: &mut FbCanvas, windows: &[Win], height: u32, hot: Hot) {
+fn draw_dock(canvas: &mut FbCanvas, windows: &[Win], height: u32, hot: Hot, menu: bool) {
     let top = height - DOCK_H;
     let width = canvas.width();
     shell::fill(canvas, 0, top as i32, width, DOCK_H, shell::DOCK);
     shell::fill(canvas, 0, top as i32, width, 1, shell::DOCK_EDGE);
+    // The way out: a disc at the right end of the strip, and the menu it opens.
+    let (pcx, pcy) = power_centre(width, height);
+    if hot == Hot::Power {
+        shell::disc(canvas, pcx, pcy, POWER_R + 3, ICON_HOT);
+    }
+    shell::disc(canvas, pcx, pcy, POWER_R, shell::ICON_FACE);
+    text_centred(canvas, pcx, pcy - 4, shell::ICON_MARK, "P");
+    if menu {
+        let (mx, my, mw, mh) = menu_rect(width, height);
+        shell::fill(canvas, mx, my, mw as u32, mh as u32, MENU_BG);
+        shell::outline(canvas, mx, my, mw as u32, mh as u32, MENU_EDGE);
+        for (index, action) in PowerAction::all().into_iter().enumerate() {
+            let (rx, ry, rw, rh) = menu_row(index, width, height);
+            if hot == Hot::Row(action) {
+                shell::fill(
+                    canvas,
+                    rx + 1,
+                    ry,
+                    (rw - 2) as u32,
+                    (rh - 1) as u32,
+                    MENU_HOT,
+                );
+            }
+            text(canvas, rx + 14, ry + rh / 2 - 3, MENU_LABEL, action.label());
+            if index == 0 {
+                shell::fill(canvas, rx + 8, ry + rh - 1, (rw - 16) as u32, 1, MENU_EDGE);
+            }
+        }
+    }
     for app in App::all() {
         let (cx, cy) = icon_centre(app, height);
         if hot == Hot::Icon(app) {
@@ -709,7 +750,14 @@ fn draw_dock(canvas: &mut FbCanvas, windows: &[Win], height: u32, hot: Hot) {
 
 /// The panel, from the windows' own pixels. `hot` is the strip's press target
 /// under the pointer, so a hover shows without a repaint of the windows.
-fn draw_desktop(canvas: &mut FbCanvas, windows: &[Win], width: u32, height: u32, hot: Hot) {
+fn draw_desktop(
+    canvas: &mut FbCanvas,
+    windows: &[Win],
+    width: u32,
+    height: u32,
+    hot: Hot,
+    menu: bool,
+) {
     shell::fill(canvas, 0, 0, width, height, shell::WALLPAPER);
     for win in windows {
         if win.state == State::Minimised {
@@ -719,7 +767,89 @@ fn draw_desktop(canvas: &mut FbCanvas, windows: &[Win], width: u32, height: u32,
         blit(canvas, win, width, height);
         decorate(canvas, win, width, height);
     }
-    draw_dock(canvas, windows, height, hot);
+    draw_dock(canvas, windows, height, hot, menu);
+}
+
+/// What the power menu offers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PowerAction {
+    Off,
+    Restart,
+}
+
+impl PowerAction {
+    /// The word a log line carries.
+    fn name(self) -> &'static str {
+        match self {
+            PowerAction::Off => "off",
+            PowerAction::Restart => "restart",
+        }
+    }
+
+    /// The words the menu shows.
+    fn label(self) -> &'static str {
+        match self {
+            PowerAction::Off => "POWER OFF",
+            PowerAction::Restart => "RESTART",
+        }
+    }
+
+    /// The Linux `reboot(2)` command word.
+    fn word(self) -> u32 {
+        match self {
+            // `LINUX_REBOOT_CMD_POWER_OFF`
+            PowerAction::Off => 0x4321_fedc,
+            // `LINUX_REBOOT_CMD_RESTART`
+            PowerAction::Restart => 0x0123_4567,
+        }
+    }
+
+    fn all() -> [PowerAction; 2] {
+        [PowerAction::Off, PowerAction::Restart]
+    }
+}
+
+/// The power button's centre: the right end of the strip, on the icon row.
+fn power_centre(width: u32, height: u32) -> (i32, i32) {
+    (width as i32 - 30, height as i32 - DOCK_H as i32 + 24)
+}
+
+/// Whether a pointer at `x`,`y` is over the power button.
+fn power_hit(width: u32, height: u32, x: i32, y: i32) -> bool {
+    let (cx, cy) = power_centre(width, height);
+    let (dx, dy) = (x - cx, y - cy);
+    dx * dx + dy * dy <= POWER_R * POWER_R
+}
+
+/// The menu's box: right-aligned above the strip, so it never covers the
+/// button that opened it.
+fn menu_rect(width: u32, height: u32) -> (i32, i32, i32, i32) {
+    (
+        width as i32 - MENU_W - 12,
+        height as i32 - DOCK_H as i32 - MENU_H - 6,
+        MENU_W,
+        MENU_H,
+    )
+}
+
+/// The rectangle of one row of the menu.
+fn menu_row(index: usize, width: u32, height: u32) -> (i32, i32, i32, i32) {
+    let (mx, my, mw, _) = menu_rect(width, height);
+    (mx, my + 6 + index as i32 * MENU_ROW, mw, MENU_ROW)
+}
+
+/// Which row a pointer at `x`,`y` is over, if the menu is open.
+fn menu_hit(open: bool, width: u32, height: u32, x: i32, y: i32) -> Option<PowerAction> {
+    if !open {
+        return None;
+    }
+    PowerAction::all()
+        .into_iter()
+        .enumerate()
+        .find_map(|(index, action)| {
+            let (rx, ry, rw, rh) = menu_row(index, width, height);
+            (x >= rx && x < rx + rw && y >= ry && y < ry + rh).then_some(action)
+        })
 }
 
 /// What a click on the panel landed on.
@@ -728,6 +858,8 @@ enum Hit {
     Task(usize),
     Button(usize, Action),
     Body(usize),
+    Power,
+    Row(PowerAction),
 }
 
 /// Hit-test from the top of the stack down, so the window a person sees is the
@@ -770,8 +902,14 @@ fn hit(windows: &[Win], width: u32, height: u32, x: i32, y: i32) -> Option<Hit> 
 }
 
 /// The strip's press target under a pointer at `x`,`y`, for a hover halo.
-fn hot(windows: &[Win], height: u32, x: i32, y: i32) -> Hot {
-    match hit(windows, 0, height, x, y) {
+fn hot(windows: &[Win], width: u32, height: u32, x: i32, y: i32, menu: bool) -> Hot {
+    if let Some(action) = menu_hit(menu, width, height, x, y) {
+        return Hot::Row(action);
+    }
+    if power_hit(width, height, x, y) {
+        return Hot::Power;
+    }
+    match hit(windows, width, height, x, y) {
         Some(Hit::Task(index)) => Hot::Task(index),
         Some(Hit::Dock(app)) => Hot::Icon(app),
         _ => Hot::None,
@@ -1132,7 +1270,9 @@ fn main() {
     let listener = UnixListener::bind(PATH).expect("bind");
 
     let mut windows: Vec<Win> = Vec::new();
-    draw_desktop(comp.canvas_mut(), &windows, width, height, Hot::None);
+    // Whether the power menu is showing: the strip's way out.
+    let mut menu = false;
+    draw_desktop(comp.canvas_mut(), &windows, width, height, Hot::None, menu);
     flush_rect(fb, 0, 0, width as i32, height as i32);
     println!("desk wallpaper {}", shell::WALLPAPER);
     println!("desk dock {width}x{DOCK_H} at 0,{}", height - DOCK_H);
@@ -1151,7 +1291,7 @@ fn main() {
             println!("desk click {x},{y} dock {}", app.name());
             if open(app, &listener, &mut comp, &mut windows, width, height) {
                 cursor.lift(comp.canvas_mut());
-                draw_desktop(comp.canvas_mut(), &windows, width, height, Hot::None);
+                draw_desktop(comp.canvas_mut(), &windows, width, height, Hot::None, menu);
                 flush_rect(fb, 0, 0, width as i32, height as i32);
                 cursor.follow(comp.canvas_mut(), fb, width as i32 / 2, height as i32 / 2);
                 let win = &windows[windows.len() - 1];
@@ -1180,15 +1320,16 @@ fn main() {
             for _ in 0..3 {
                 println!("desk click {px},{py} task");
                 let what = press(
-                    hit(&windows, width, height, px, py),
+                    click(&windows, width, height, px, py, menu),
                     &listener,
                     &mut comp,
                     &mut windows,
                     width,
                     height,
+                    &mut menu,
                 );
                 cursor.lift(comp.canvas_mut());
-                draw_desktop(comp.canvas_mut(), &windows, width, height, Hot::None);
+                draw_desktop(comp.canvas_mut(), &windows, width, height, Hot::None, menu);
                 flush_rect(fb, 0, 0, width as i32, height as i32);
                 cursor.follow(comp.canvas_mut(), fb, px, py);
                 let front = windows
@@ -1230,7 +1371,7 @@ fn main() {
             // The window moved and changed size, so the panel is redrawn before
             // the close button is pressed on it.
             cursor.lift(comp.canvas_mut());
-            draw_desktop(comp.canvas_mut(), &windows, width, height, Hot::None);
+            draw_desktop(comp.canvas_mut(), &windows, width, height, Hot::None, menu);
             flush_rect(fb, 0, 0, width as i32, height as i32);
         }
 
@@ -1247,7 +1388,7 @@ fn main() {
             println!("desk close held {}", held as u8);
             windows.pop();
             cursor.lift(comp.canvas_mut());
-            draw_desktop(comp.canvas_mut(), &windows, width, height, Hot::None);
+            draw_desktop(comp.canvas_mut(), &windows, width, height, Hot::None, menu);
             flush_rect(fb, 0, 0, width as i32, height as i32);
             // Whoever owns that pixel now: anything but the closed window's own
             // frame means the window really left the screen.
@@ -1260,6 +1401,44 @@ fn main() {
                 gone as u8
             );
         }
+        // The strip's way out: the power button opens a menu of two commands,
+        // a person's press on the first row asks the kernel for one, and the
+        // check never lets that request actually land — it must not reset the
+        // panel it is running on. What the check does prove is the call itself:
+        // a command word the kernel does not know comes back as an errno.
+        let (px, py) = power_centre(width, height);
+        println!("desk click {px},{py} power");
+        let _ = press(
+            click(&windows, width, height, px, py, menu),
+            &listener,
+            &mut comp,
+            &mut windows,
+            width,
+            height,
+            &mut menu,
+        );
+        println!("desk power menu {}", menu as u8);
+        cursor.lift(comp.canvas_mut());
+        draw_desktop(comp.canvas_mut(), &windows, width, height, Hot::None, menu);
+        flush_rect(fb, 0, 0, width as i32, height as i32);
+        let (rx, ry, rw, rh) = menu_row(0, width, height);
+        let (rx, ry) = (rx + rw / 2, ry + rh / 2);
+        println!("desk click {rx},{ry} power row");
+        let _ = press(
+            click(&windows, width, height, rx, ry, menu),
+            &listener,
+            &mut comp,
+            &mut windows,
+            width,
+            height,
+            &mut menu,
+        );
+        println!("desk power row {}", menu as u8);
+        cursor.lift(comp.canvas_mut());
+        draw_desktop(comp.canvas_mut(), &windows, width, height, Hot::None, menu);
+        flush_rect(fb, 0, 0, width as i32, height as i32);
+        let answer = unsafe { raw_syscall(NR::Reboot as usize, 0, 0, 0) } as isize;
+        println!("desk power check {answer}");
         println!("desk done");
     }
 
@@ -1312,17 +1491,18 @@ fn main() {
                 println!(
                     "desk click {x},{y} {}",
                     press(
-                        hit(&windows, width, height, x, y),
+                        click(&windows, width, height, x, y, menu),
                         &listener,
                         &mut comp,
                         &mut windows,
                         width,
                         height,
+                        &mut menu,
                     )
                 );
             }
             cursor.lift(comp.canvas_mut());
-            draw_desktop(comp.canvas_mut(), &windows, width, height, current);
+            draw_desktop(comp.canvas_mut(), &windows, width, height, current, menu);
             flush_rect(fb, 0, 0, width as i32, height as i32);
             painted = true;
             redraws += 1;
@@ -1334,7 +1514,7 @@ fn main() {
                     println!("desk drag {} to {nx},{ny}", grab.id);
                 }
                 cursor.lift(comp.canvas_mut());
-                draw_desktop(comp.canvas_mut(), &windows, width, height, current);
+                draw_desktop(comp.canvas_mut(), &windows, width, height, current, menu);
                 flush_rect(fb, 0, 0, width as i32, height as i32);
                 painted = true;
                 redraws += 1;
@@ -1347,11 +1527,11 @@ fn main() {
             // A hover repaints only when it crosses a target: the strip is
             // where that shows, and repainting for every motion would be the
             // lag the panel cannot afford.
-            let hovered = hot(&windows, height, x, y);
+            let hovered = hot(&windows, width, height, x, y, menu);
             if hovered != current {
                 current = hovered;
                 cursor.lift(comp.canvas_mut());
-                draw_desktop(comp.canvas_mut(), &windows, width, height, current);
+                draw_desktop(comp.canvas_mut(), &windows, width, height, current, menu);
                 flush_rect(fb, 0, 0, width as i32, height as i32);
                 painted = true;
             }
@@ -1409,6 +1589,37 @@ fn toggle_maximised(windows: &mut Vec<Win>, index: usize) -> bool {
 /// through the same decisions: `Dock` starts a program, `Task` brings a window
 /// back, sends the front one away, or raises one, `Button` acts on its window,
 /// and `Body` raises.
+/// Where a click lands. The menu floats above the strip and the button that
+/// opens it sits in the strip, so both are answered before any window: a click
+/// inside the open menu but not on a row closes it rather than falling through.
+fn click(windows: &[Win], width: u32, height: u32, x: i32, y: i32, menu: bool) -> Option<Hit> {
+    if let Some(action) = menu_hit(menu, width, height, x, y) {
+        return Some(Hit::Row(action));
+    }
+    if menu {
+        let (mx, my, mw, mh) = menu_rect(width, height);
+        if x >= mx && x < mx + mw && y >= my && y < my + mh {
+            // An empty part of the menu is still the menu: the press closes it.
+            return Some(Hit::Power);
+        }
+    }
+    if power_hit(width, height, x, y) {
+        return Some(Hit::Power);
+    }
+    hit(windows, width, height, x, y)
+}
+
+/// Ask the kernel to end the session. Only a refusal comes back, and the check
+/// build does not ask at all: it must not reset the panel it runs on.
+fn power(action: PowerAction) {
+    println!("desk power {}", action.name());
+    if SELF_TEST {
+        return;
+    }
+    let answer = unsafe { raw_syscall(NR::Reboot as usize, action.word() as usize, 0, 0) } as isize;
+    println!("desk power returned {answer}");
+}
+
 fn press(
     landed: Option<Hit>,
     listener: &UnixListener,
@@ -1416,6 +1627,7 @@ fn press(
     windows: &mut Vec<Win>,
     width: u32,
     height: u32,
+    menu: &mut bool,
 ) -> &'static str {
     match landed {
         Some(Hit::Dock(app)) => {
@@ -1447,6 +1659,15 @@ fn press(
                 }
             }
             action_name(action)
+        }
+        Some(Hit::Power) => {
+            *menu = !*menu;
+            "power menu"
+        }
+        Some(Hit::Row(action)) => {
+            *menu = false;
+            power(action);
+            "power row"
         }
         Some(Hit::Body(index)) => {
             // A click anywhere in a window raises it, the way a desktop does:

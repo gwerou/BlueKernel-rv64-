@@ -29,6 +29,7 @@ pub(super) mod sys_link;
 pub(super) mod sys_munmap;
 pub(super) mod sys_openat;
 pub(super) mod sys_path;
+pub(super) mod sys_power;
 pub(super) mod sys_read;
 pub(super) mod sys_signal;
 pub(super) mod sys_stat;
