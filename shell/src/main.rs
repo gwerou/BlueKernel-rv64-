@@ -72,11 +72,16 @@ fn run() {
     shell_loop();
 }
 
-/// Hand the panel to `/bin/fb-paint` when the kernel brought a display up.
+/// Hand the panel to `/bin/wl-desk` when the kernel brought a display up.
 ///
 /// The child owns `/dev/fb0` and the evdev nodes for as long as it runs; the
 /// shell does not wait for it, so a headless boot (or a failed start) degrades
 /// to exactly the serial console this would otherwise be.
+///
+/// A panel means a desktop, because that is what a machine with a screen is
+/// for. The framebuffer test console `/bin/fb-paint` is still there for a boot
+/// that asks for it: the command line token `fbpaint` (or `fb-paint`) keeps
+/// the old console, which is what the checks that drive it pass.
 #[cfg(shell_elf_user)]
 fn start_fb_console() {
     // `open` takes a C string, and a Rust string literal is *not* NUL
@@ -96,24 +101,26 @@ fn start_fb_console() {
     }
     // SAFETY: `panel` is a descriptor this function just opened and owns.
     unsafe { libc::close(panel) };
-    // A panel with a desktop in the command line boots into the desktop; every
-    // other boot keeps the framebuffer console, which is what the checks drive
-    // and what a board without a compositor wants.
-    let desktop = std::fs::read_to_string("/proc/cmdline")
-        .map(|line| line.contains("desktop"))
+    // Whole words, not substrings: `console=ttyS0` is an ordinary boot argument
+    // and must not be read as a request for the framebuffer console.
+    let console = std::fs::read_to_string("/proc/cmdline")
+        .map(|line| {
+            line.split_whitespace()
+                .any(|word| word == "fbpaint" || word == "fb-paint")
+        })
         .unwrap_or(false);
-    if desktop {
-        println!("wl-desk: desktop starting");
-        let argv = [String::from("wl-desk")];
-        if let Err(error) = external::spawn("/bin/wl-desk", &argv) {
-            println!("wl-desk: {}", error);
+    if console {
+        println!("fb-paint: framebuffer console starting, ESC exits");
+        let argv = [String::from("fb-paint")];
+        if let Err(error) = external::spawn(CONSOLE, &argv) {
+            println!("fb-paint: {}", error);
         }
         return;
     }
-    println!("fb-paint: framebuffer console starting, ESC exits");
-    let argv = [String::from("fb-paint")];
-    if let Err(error) = external::spawn(CONSOLE, &argv) {
-        println!("fb-paint: {}", error);
+    println!("wl-desk: desktop starting");
+    let argv = [String::from("wl-desk")];
+    if let Err(error) = external::spawn("/bin/wl-desk", &argv) {
+        println!("wl-desk: {}", error);
     }
 }
 
