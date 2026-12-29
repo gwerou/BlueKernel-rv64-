@@ -21,6 +21,7 @@
 // COUNT: desk win 2 at [0-9]+,[0-9]+ 320x200 == 1
 // COUNT: desk win 1 body 1 == 1
 // COUNT: desk win 2 body 1 == 1
+// COUNT: desk close held 1 == 1
 // COUNT: desk click [0-9]+,[0-9]+ close == 1
 // COUNT: desk closed 2 windows 1 gone 1 == 1
 // COUNT: desk done == 1
