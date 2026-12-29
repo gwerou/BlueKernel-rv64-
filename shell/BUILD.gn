@@ -692,6 +692,22 @@ if (filter_include(board_features, [ "user_shell" ]) != [] &&
     img = "//kernel/kernel:kernel_image_initramfs"
     qemu = "$qemu_exe"
     machine = "$qemu_machine"
+    qemu_args = qemu_extra_args + [
+                  "-device",
+                  "virtio-gpu-device",
+                  "-append",
+                  "fbpaint",
+                ]
+    net_args = qemu_net_args
+  }
+
+  # The same machine without that token: a panel with no request for the test
+  # console is a machine whose screen belongs to the desktop, which is the
+  # default a person meets when they boot this image themselves.
+  gen_qemu_runner("desktop_boot_runner") {
+    img = "//kernel/kernel:kernel_image_initramfs"
+    qemu = "$qemu_exe"
+    machine = "$qemu_machine"
     qemu_args = qemu_extra_args + [ "-device virtio-gpu-device" ]
     net_args = qemu_net_args
   }
@@ -730,6 +746,14 @@ if (filter_include(board_features, [ "user_shell" ]) != [] &&
   run_qemu_check("run_wl_desk_check") {
     runner = ":shell_solo_gpu_runner"
     checker = "tests/wl_desk.checker"
+  }
+
+  # Boot on a machine that has a panel and asks for nothing: the shell hands
+  # the screen to the desktop on its own, which is what a person who just runs
+  # the image sees.
+  run_qemu_check("run_wl_desk_boot_check") {
+    runner = ":desktop_boot_runner"
+    checker = "tests/wl_desk_boot.checker"
   }
 
   # The same image with a virtio-gpu, driving `/bin/wl-comp`: a compositor and
@@ -863,8 +887,12 @@ if (filter_include(board_features, [ "user_shell" ]) != [] &&
     qemu = "$qemu_exe"
     machine = "$qemu_machine"
     qemu_args = qemu_extra_args + [
-                  "-device virtio-rng-device",
-                  "-device virtio-gpu-device",
+                  "-device",
+                  "virtio-rng-device",
+                  "-device",
+                  "virtio-gpu-device",
+                  "-append",
+                  "fbpaint",
                 ]
     net_args = qemu_net_args
   }
