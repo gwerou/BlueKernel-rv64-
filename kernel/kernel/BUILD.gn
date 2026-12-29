@@ -390,6 +390,8 @@ if (_initramfs_enabled) {
       _std_elf_label,
       _std_shm_elf_label,
       _std_sock_elf_label,
+      _wk,
+      _wks,
       _wl_comp_elf_label,
       _wl_draw_elf_label,
       _wl_fb_elf_label,
@@ -397,10 +399,8 @@ if (_initramfs_enabled) {
       _wl_proto_elf_label,
       _wlc,
       _wld,
-      _wlw,
       _wlt,
-      _wk,
-      _wks,
+      _wlw,
     ]
     args = [
       "--output",
