@@ -1,0 +1,30 @@
+// TOTAL-TIMEOUT: 240
+// NEWLINE-TIMEOUT: 120
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: fb-paint: framebuffer console
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: fatal trap
+// ASSERT-FAIL: user .* — killing process
+// ASSERT-FAIL: execve: loader pipeline failed
+// COUNT: Hello, shell! == 1
+// COUNT: wl-desk: desktop starting == 1
+// COUNT: desk panel [0-9]+x[0-9]+ [0-9]+ stride == 1
+// COUNT: desk wallpaper [0-9]+ == 1
+// COUNT: desk dock [0-9]+x[0-9]+ at 0,[0-9]+ == 1
+// COUNT: desk icon terminal [0-9]+,[0-9]+ == 1
+// COUNT: desk icon paint [0-9]+,[0-9]+ == 1
+// COUNT: desk pointer [0-9]+ nodes == 1
+//
+// The image booted the way a person boots it: `-M virt`, a virtio-gpu, and no
+// command line at all. The shell finds the panel, finds no request for the test
+// console, and starts `/bin/wl-desk`, so the screen a person sees is a desktop
+// with a wallpaper and a dock rather than the framebuffer dashboard.
+//
+// `ASSERT-FAIL: fb-paint: framebuffer console` is the point of the check: the
+// two programs cannot both own the panel, and a boot that starts both is a bug
+// that would still satisfy every positive count above.
+//
+// Nothing here clicks. The dock opens windows only when something clicks an
+// icon, and that path is covered by `run_wl_desk_check`, which drives the same
+// programs with the same geometry through the self-test build. This check is
+// about the default: no flags, a panel, and a desktop on it.
