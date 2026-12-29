@@ -419,7 +419,6 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     ]
   }
 
-
   # `/bin/wl-term`: the terminal app's window, drawn by the app itself.
   build_rust("wl_term_user") {
     crate_type = "bin"
@@ -470,7 +469,7 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
 
   # The same desktop, built to open both applications itself: a check can read
   # the geometry and the pixels a person would otherwise have to click for.
-  build_rust("wl_desk_selftest_user") {
+  build_rust("wl_desk_st_user") {
     crate_type = "bin"
     sources = [ "src/wl_desk.rs" ]
     deps = [

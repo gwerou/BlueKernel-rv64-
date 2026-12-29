@@ -25,7 +25,7 @@
 // COUNT: desk closed 2 windows 1 gone 1 == 1
 // COUNT: desk done == 1
 // COUNT: desk pointer [0-9]+ nodes == 1
-// SEND-AFTER: Hello, shell! :: /bin/wl-desk-selftest\r
+// SEND-AFTER: Hello, shell! :: /bin/wl-desk-st\r
 //
 // The desktop the panel boots into, opened by the check through its self-test
 // build so no pointer is needed: both dock applications really fork and
