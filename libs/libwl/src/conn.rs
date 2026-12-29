@@ -329,6 +329,73 @@ impl Connection {
     }
 }
 
+/// Bytes read from a connection that no message has consumed yet.
+///
+/// A stream delivers messages in pieces: one read may stop in the middle of a
+/// message, and one send may carry several. A reader that waits for a specific
+/// event therefore keeps the tail until the rest of its message arrives,
+/// instead of assuming the whole answer came at once.
+pub struct Framer {
+    buf: [u8; MAX_MESSAGE],
+    len: usize,
+}
+
+impl Default for Framer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Framer {
+    pub fn new() -> Self {
+        Self {
+            buf: [0; MAX_MESSAGE],
+            len: 0,
+        }
+    }
+
+    /// Bytes held that no message has consumed yet.
+    pub fn pending(&self) -> usize {
+        self.len
+    }
+
+    /// Read whatever has arrived into the tail.
+    ///
+    /// Returns the byte count and how many descriptors came with it; a count of
+    /// zero is the peer closing.
+    pub fn fill(
+        &mut self,
+        conn: &Connection,
+        fds: &mut [i32; MAX_RECEIVE_FDS],
+    ) -> Option<(usize, usize)> {
+        if self.len == self.buf.len() {
+            return None;
+        }
+        let (len, fd_count) = conn.receive(&mut self.buf[self.len..], fds)?;
+        self.len += len;
+        Some((len, fd_count))
+    }
+
+    /// The first whole message, if the buffer holds one.
+    pub fn message(&self) -> Option<&[u8]> {
+        let header = wire::Header::parse(&self.buf[..self.len])?;
+        if header.size as usize > self.len {
+            return None;
+        }
+        Some(&self.buf[..header.size as usize])
+    }
+
+    /// Drop the `size` bytes of the message `message` handed out.
+    pub fn advance(&mut self, size: usize) {
+        if size >= self.len {
+            self.len = 0;
+            return;
+        }
+        self.buf.copy_within(size..self.len, 0);
+        self.len -= size;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,6 +408,41 @@ mod tests {
         args(&mut writer);
         let (len, _, _) = writer.finish();
         (buf, len)
+    }
+
+    #[test]
+    fn a_framer_keeps_a_message_until_its_tail_arrives() {
+        let (buf, len) = message(DISPLAY_ID, 1, &|w| {
+            w.object(7).unwrap();
+        });
+        let mut framer = Framer::new();
+        framer.buf[..len / 2].copy_from_slice(&buf[..len / 2]);
+        framer.len = len / 2;
+        assert!(framer.message().is_none());
+        framer.buf[framer.len..len].copy_from_slice(&buf[framer.len..len]);
+        framer.len = len;
+        let whole = framer.message().expect("whole message");
+        assert_eq!(whole.len(), len);
+        assert_eq!(wire::Header::parse(whole).map(|h| h.opcode), Some(1));
+    }
+
+    #[test]
+    fn a_framer_hands_out_batched_messages_one_at_a_time() {
+        let (first, first_len) = message(DISPLAY_ID, 0, &|_w| {});
+        let (second, second_len) = message(2, 1, &|w| {
+            w.uint(9).unwrap();
+        });
+        let mut framer = Framer::new();
+        framer.buf[..first_len].copy_from_slice(&first[..first_len]);
+        framer.buf[first_len..first_len + second_len].copy_from_slice(&second[..second_len]);
+        framer.len = first_len + second_len;
+        let head = framer.message().expect("first");
+        assert_eq!(head.len(), first_len);
+        let size = head.len();
+        framer.advance(size);
+        let next = framer.message().expect("second");
+        assert_eq!(next.len(), second_len);
+        assert_eq!(wire::Header::parse(next).map(|h| h.object), Some(2));
     }
 
     #[test]
