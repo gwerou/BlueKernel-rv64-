@@ -103,7 +103,7 @@ fn pump(conn: &mut Connection, objects: &mut Objects, globals: &mut Globals) -> 
         }
         // `global` carries (name, interface, version).
         let name = match event.values.get(0) {
-            Some(Value::Uint(v)) => *v,
+            Some(Value::Uint(v)) => v,
             _ => return,
         };
         let interface = match event.values.get(1) {
