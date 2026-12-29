@@ -449,6 +449,7 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     crate_type = "bin"
     sources = [ "src/wl_desk.rs" ]
     deps = [
+      "//kernel/header:blueos_header",
       "//libs/libc",
       "//libs/librs:crt1",
       "//libs/librs:librs_swi",
@@ -473,6 +474,7 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     crate_type = "bin"
     sources = [ "src/wl_desk.rs" ]
     deps = [
+      "//kernel/header:blueos_header",
       "//libs/libc",
       "//libs/librs:crt1",
       "//libs/librs:librs_swi",
