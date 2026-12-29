@@ -344,9 +344,8 @@ if (_initramfs_enabled) {
   _wlt_path = get_label_info(_wlt, "root_out_dir") + "/bin/wl_term_user"
   _wk = "//shell:wl_desk_user"
   _wk_path = get_label_info(_wk, "root_out_dir") + "/bin/wl_desk_user"
-  _wks = "//shell:wl_desk_selftest_user"
-  _wks_path =
-      get_label_info(_wks, "root_out_dir") + "/bin/wl_desk_selftest_user"
+  _wks = "//shell:wl_desk_st_user"
+  _wks_path = get_label_info(_wks, "root_out_dir") + "/bin/wl_desk_st_user"
   _wl_draw_elf_label = "//shell:wl_draw_user"
   _wl_draw_elf_path =
       get_label_info(_wl_draw_elf_label, "root_out_dir") + "/bin/wl_draw_user"
@@ -451,7 +450,7 @@ if (_initramfs_enabled) {
       "--file",
       "/bin/wl-desk=" + rebase_path(_wk_path),
       "--file",
-      "/bin/wl-desk-selftest=" + rebase_path(_wks_path),
+      "/bin/wl-desk-st=" + rebase_path(_wks_path),
     ]
   }
 
