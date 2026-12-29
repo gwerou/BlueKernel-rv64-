@@ -453,6 +453,16 @@ fn fill(mapping: *mut u8) {
     }
 }
 
+/// The desktop's side of one served client: its connection, the compositor
+/// that draws for it, and the two things a host needs to learn from the wire —
+/// which surface the client created and whether it has committed a frame.
+struct Peer<'a> {
+    conn: &'a mut Connection,
+    comp: &'a mut Compositor<FbCanvas>,
+    surface: u32,
+    committed: bool,
+}
+
 /// Repaint the whole screen from the state the desktop is in: wallpaper, each
 /// window's pixels re-placed from the buffer the compositor kept, then the
 /// frames and the dock. Without the re-place a window would vanish, because the
@@ -772,8 +782,101 @@ fn main() {
         "dock paint hit"
     );
     println!("wl desktop click {paint_x},{paint_y} dock paint");
+
+    // The scripted client has shown what the desktop does with a surface it
+    // owns; the next program to use this socket is a separate process, so the
+    // compositor starts from nothing. Object ids are per client, and a second
+    // client's surface 3 is not the first one's.
+    drop(server);
+    drop(client);
+    drop(server_stream);
+    drop(client_stream);
+    comp.forget_clients();
+
+    // 10. A real client: the paint icon starts `/bin/wl-window`, which binds
+    // the globals this socket offers and commits a frame of its own. The
+    // desktop accepts it, gives the surface a window of its client's size, and
+    // frames it like any other — the window's position and its buttons are the
+    // desktop's, the pixels are the client's.
     let pid = spawn(App::Paint);
     println!("wl desktop launched paint {pid}");
+    let (peer_stream, _) = listener.accept().expect("accept client");
+    let mut peer = Connection::new(peer_stream.as_raw_fd());
+    let mut peer_objects = Objects::new();
+    let mut surface_of_client = 0u32;
+    let mut committed = false;
+    for _ in 0..32 {
+        let mut buf = [0u8; MAX_MESSAGE];
+        let mut fds = [0i32; conn::MAX_RECEIVE_FDS];
+        let (len, fd_count) = peer.receive(&mut buf, &mut fds).expect("receive client");
+        if len == 0 {
+            break;
+        }
+        let mut state = Peer {
+            conn: &mut peer,
+            comp: &mut comp,
+            surface: surface_of_client,
+            committed,
+        };
+        let mut handler = |state: &mut Peer, objects: &mut Objects, event: Event| {
+            if let Some(interface) = event.interface {
+                // The two moments that matter to a host: a surface came into
+                // being, and a frame arrived on it.
+                if interface.name == "wl_compositor" && event.opcode == 0 {
+                    if let Some(Value::NewId(id)) = event.values.get(0) {
+                        state.surface = id;
+                    }
+                }
+                if interface.name == "wl_surface" && event.opcode == 6 {
+                    state.committed = true;
+                }
+            }
+            state
+                .comp
+                .handle(state.conn, objects, event)
+                .expect("client request");
+        };
+        conn::dispatch(
+            &mut state,
+            &mut peer_objects,
+            Direction::Requests,
+            &buf[..len],
+            &fds[..fd_count],
+            &mut handler,
+        )
+        .expect("dispatch client");
+        surface_of_client = state.surface;
+        committed = state.committed;
+        if committed {
+            break;
+        }
+    }
+    assert!(committed, "client commit");
+    println!("wl desktop client surface {surface_of_client}");
+
+    let (client_width, client_height) = comp.size(surface_of_client).expect("client buffer");
+    let (client_x, client_y) = (48, 72);
+    assert!(
+        comp.place(surface_of_client, client_x, client_y),
+        "place client"
+    );
+    let client_window = Window {
+        surface: surface_of_client,
+        x: client_x,
+        y: client_y,
+        width: client_width,
+        height: client_height,
+        state: State::Normal,
+    };
+    assert!(windows.add(client_window), "client window");
+    windows.decorate(comp.canvas_mut());
+    windows.dock(comp.canvas_mut());
+    let client_body = comp
+        .canvas()
+        .get((client_x + 10) as u32, (client_y + 10) as u32)
+        != shell::WALLPAPER;
+    println!("wl desktop window 2 at {client_x},{client_y} {client_width}x{client_height}");
+    println!("wl desktop window 2 body {}", client_body as u8);
 
     flush_rect(fb, 0, 0, width as i32, height as i32);
     println!("wl desktop done");

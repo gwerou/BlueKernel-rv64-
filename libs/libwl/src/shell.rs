@@ -112,7 +112,7 @@ impl Action {
 pub enum App {
     /// A shell, which is the whole point of a terminal icon.
     Terminal,
-    /// The framebuffer paint and input test.
+    /// The image program: a Wayland client that draws its own window's frame.
     Paint,
 }
 
