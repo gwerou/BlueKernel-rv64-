@@ -394,6 +394,31 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     ]
   }
 
+  # `/bin/wl-window`: a client in its own process. It binds the globals a
+  # desktop's socket offers and commits a frame; where that frame lands is the
+  # desktop's decision, which is what makes it a window rather than a picture.
+  build_rust("wl_window_user") {
+    crate_type = "bin"
+    sources = [ "src/wl_window.rs" ]
+    deps = [
+      "//libs/libc",
+      "//libs/librs:crt1",
+      "//libs/librs:librs_swi",
+      "//libs/libwl:libwl",
+    ]
+    configs += [ "//build/boards/${board}:app_config" ]
+    linker_script = "link.x"
+    rustflags = [
+      "-Cpanic=abort",
+      "-Crelocation-model=static",
+      "-Clink-arg=-Wl,-static",
+      "-Clink-arg=-Wl,--no-pie",
+      "-Clink-arg=-nostartfiles",
+      "-Clink-arg=-Wl,-u,_start",
+      "-Clink-arg=-Wl,-e,_start",
+    ]
+  }
+
   # `/bin/wl-comp`: a compositor in its own process, serving a client in
   # another. The parent owns `/dev/fb0`, the child allocates its pool after the
   # fork, and two commits land on the panel — the shape `/bin/fb-paint` needs

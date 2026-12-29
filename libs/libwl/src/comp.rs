@@ -171,6 +171,44 @@ impl<C: Canvas> Compositor<C> {
         true
     }
 
+    /// The size of the buffer in a window, if that window has one.
+    ///
+    /// A desktop frames a window at the size its client drew, so it has to ask
+    /// the compositor rather than assume: a client is free to commit anything
+    /// that fits its pool.
+    pub fn size(&self, surface: u32) -> Option<(u32, u32)> {
+        for window in self.surfaces.iter().flatten() {
+            if window.id != surface {
+                continue;
+            }
+            let buffer_id = window.buffer?;
+            for buffer in self.buffers.iter().flatten() {
+                if buffer.id == buffer_id {
+                    return Some((buffer.width, buffer.height));
+                }
+            }
+        }
+        None
+    }
+
+    /// Drop every client's objects, keeping the canvas.
+    ///
+    /// Object ids are per client, so the second program a desktop starts has a
+    /// surface 3 that is not the first program's: keeping the old mapping would
+    /// draw the wrong buffer, or refuse a pool it thinks it has already mapped.
+    /// The pools are unmapped here rather than leaked, since the client is gone
+    /// and nothing can reach those pages again.
+    pub fn forget_clients(&mut self) {
+        for pool in self.pools.iter_mut() {
+            if let Some(pool) = pool.take() {
+                unsafe { shm::unmap(pool.base, pool.size as usize) };
+            }
+        }
+        self.buffers = [None; MAX_BUFFERS];
+        self.surfaces = [None; MAX_SURFACES];
+        self.described = None;
+    }
+
     /// The display mode sent to a client that bound `wl_output`, if one did.
     ///
     /// The description is written to the connection, so a caller reading its
