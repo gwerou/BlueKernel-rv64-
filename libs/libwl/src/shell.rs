@@ -129,7 +129,7 @@ impl App {
     pub fn path(self) -> &'static str {
         match self {
             App::Terminal => "/init",
-            App::Paint => "/bin/fb-paint",
+            App::Paint => "/bin/wl-window",
         }
     }
 
