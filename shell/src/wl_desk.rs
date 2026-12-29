@@ -480,6 +480,7 @@ fn short_name(app: App) -> &'static str {
     match app {
         App::Terminal => "TERM",
         App::Paint => "PAINT",
+        App::Sysmon => "SYS",
     }
 }
 
@@ -489,6 +490,7 @@ fn icon_centre(app: App, height: u32) -> (i32, i32) {
     let index = match app {
         App::Terminal => 0,
         App::Paint => 1,
+        App::Sysmon => 2,
     };
     (
         shell::DOCK_PAD + index * shell::ICON_STEP,

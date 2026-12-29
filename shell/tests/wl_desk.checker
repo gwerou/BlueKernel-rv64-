@@ -13,23 +13,32 @@
 // COUNT: desk dock [0-9]+x[0-9]+ at 0,[0-9]+ == 1
 // COUNT: desk icon terminal [0-9]+,[0-9]+ == 1
 // COUNT: desk icon paint [0-9]+,[0-9]+ == 1
+// COUNT: desk icon sysmon [0-9]+,[0-9]+ == 1
 // COUNT: desk click [0-9]+,[0-9]+ dock terminal == 1
 // COUNT: desk click [0-9]+,[0-9]+ dock paint == 1
+// COUNT: desk click [0-9]+,[0-9]+ dock sysmon == 1
 // COUNT: desk spawn terminal [0-9]+ == 1
 // COUNT: desk spawn paint [0-9]+ == 1
+// COUNT: desk spawn sysmon [0-9]+ == 1
+// COUNT: sysmon mem [0-9]+ [0-9]+ [0-9]+ == 1
+// COUNT: sysmon threads [0-9]+ == 1
+// COUNT: sysmon committed == 1
 // COUNT: desk win 1 at [0-9]+,[0-9]+ 420x260 == 1
 // COUNT: desk win 2 at [0-9]+,[0-9]+ 320x200 == 1
+// COUNT: desk win 3 at [0-9]+,[0-9]+ 520x360 == 1
 // COUNT: desk win 1 body 1 == 1
 // COUNT: desk win 2 body 1 == 1
+// COUNT: desk win 3 body 1 == 1
 // COUNT: desk close held 1 == 1
 // COUNT: desk click [0-9]+,[0-9]+ close == 1
-// COUNT: desk closed 2 windows 1 gone 1 == 1
+// COUNT: desk closed 3 windows 2 gone 1 == 1
 // COUNT: desk task 0 at [0-9]+,[0-9]+ 148x34 == 1
 // COUNT: desk task 1 at [0-9]+,[0-9]+ 148x34 == 1
+// COUNT: desk task 2 at [0-9]+,[0-9]+ 148x34 == 1
 // COUNT: desk click [0-9]+,[0-9]+ task == 3
-// COUNT: desk task 0 task raise front 1 shown 2 == 1
-// COUNT: desk task 0 task minimise front 0 shown 1 == 1
-// COUNT: desk task 0 task restore front 1 shown 2 == 1
+// COUNT: desk task 0 task raise front 0 shown 3 == 1
+// COUNT: desk task 0 task minimise front 1 shown 2 == 1
+// COUNT: desk task 0 task restore front 0 shown 3 == 1
 // COUNT: desk grab [0-9]+ at [0-9]+,[0-9]+ == 1
 // COUNT: desk drag [0-9]+ to [0-9]+,[0-9]+ == 1
 // COUNT: desk drag [0-9]+ moved 1 == 1
@@ -46,6 +55,8 @@
 // of the screen, with a title bar and three round buttons centred in it. A
 // drag by the title bar moves a window and a double click on that bar
 // maximises it and puts it back, which is what a window on a desktop is for.
+// The third icon starts the task manager, whose window is a snapshot of the
+// kernel's own tables: memory, uptime and one row per thread.
 // The last click lands on the close button of the newest window, so the count on
 // the wallpaper showing through is a window that really went away. The live
 // loop stays up afterwards, which is what makes this a desktop rather than a

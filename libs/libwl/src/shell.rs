@@ -114,6 +114,9 @@ pub enum App {
     Terminal,
     /// The image program: a Wayland client that draws its own window's frame.
     Paint,
+    /// The task manager: a client that reads the kernel's own tables and draws
+    /// them as bars and rows.
+    Sysmon,
 }
 
 impl App {
@@ -122,6 +125,7 @@ impl App {
         match self {
             App::Terminal => "terminal",
             App::Paint => "paint",
+            App::Sysmon => "sysmon",
         }
     }
 
@@ -130,12 +134,13 @@ impl App {
         match self {
             App::Terminal => "/bin/wl-term",
             App::Paint => "/bin/wl-window",
+            App::Sysmon => "/bin/wl-sysmon",
         }
     }
 
-    /// Both, in the order they are drawn from left to right.
-    pub fn all() -> [App; 2] {
-        [App::Terminal, App::Paint]
+    /// All of them, in the order they are drawn from left to right.
+    pub fn all() -> [App; 3] {
+        [App::Terminal, App::Paint, App::Sysmon]
     }
 
     /// Where this app's icon sits in the dock.
@@ -143,6 +148,7 @@ impl App {
         let index = match self {
             App::Terminal => 0,
             App::Paint => 1,
+            App::Sysmon => 2,
         };
         let centre_y = output_height as i32 - DOCK_H as i32 / 2;
         (DOCK_PAD + index * ICON_STEP, centre_y)
@@ -324,6 +330,13 @@ impl Shell {
                     fill(canvas, cx - 8, cy - 7, 4, 15, 0x00d0_5044);
                     fill(canvas, cx - 2, cy - 7, 4, 15, 0x004c_a96a);
                     fill(canvas, cx + 4, cy - 7, 4, 15, 0x0048_8ad0);
+                }
+                App::Sysmon => {
+                    // A gauge: three bars of different heights, the tallest
+                    // the one a task manager's memory strip would reach.
+                    fill(canvas, cx - 7, cy, 4, 8, ICON_MARK);
+                    fill(canvas, cx - 1, cy - 4, 4, 12, ICON_MARK);
+                    fill(canvas, cx + 5, cy - 7, 4, 15, ICON_MARK);
                 }
             }
         }
