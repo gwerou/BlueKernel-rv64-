@@ -149,8 +149,23 @@ pub mod syscalls {
         // waiting in `poll(2)` has no other way to be woken from outside the
         // descriptors it is already watching.
         EventFd,
+        // End the running system (`reboot(2)`): the argument is one of the
+        // commands in [`reboot`], so a caller that asks for a name the kernel
+        // does not know is told so instead of losing the machine.
+        Reboot,
         LastNR,
     }
+}
+
+/// `reboot(2)` commands, in Linux's numbers: a program built for Linux sends
+/// these exact words, so the kernel cannot invent its own.
+pub mod reboot {
+    /// Restart the machine.
+    pub const RESTART: i32 = 0x0123_4567;
+    /// Stop the system without cutting power.
+    pub const HALT: i32 = 0xcdef_0123;
+    /// Cut power.
+    pub const POWER_OFF: i32 = 0x4321_fedc;
 }
 
 /// `struct pollfd` shared by the native poll syscall and user libraries.

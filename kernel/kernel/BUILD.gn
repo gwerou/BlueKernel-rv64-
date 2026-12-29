@@ -395,7 +395,6 @@ if (_initramfs_enabled) {
       _std_sock_elf_label,
       _wk,
       _wks,
-      _wsm,
       _wl_comp_elf_label,
       _wl_draw_elf_label,
       _wl_fb_elf_label,
@@ -405,6 +404,7 @@ if (_initramfs_enabled) {
       _wld,
       _wlt,
       _wlw,
+      _wsm,
     ]
     args = [
       "--output",
