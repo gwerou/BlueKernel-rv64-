@@ -1219,9 +1219,11 @@ fn main() {
                 println!("desk drag {id} to {nx},{ny}");
                 println!("desk drag {id} moved {}", ((nx, ny) != (wx, wy)) as u8);
             }
-            let maximised = toggle_maximised(&mut windows, windows.len() - 1);
+            let front = windows.len() - 1;
+            let maximised = toggle_maximised(&mut windows, front);
             println!("desk double click {gx},{gy} max {}", maximised as u8);
-            let restored = toggle_maximised(&mut windows, windows.len() - 1);
+            let front = windows.len() - 1;
+            let restored = toggle_maximised(&mut windows, front);
             println!("desk double click {gx},{gy} max {}", restored as u8);
         }
 
