@@ -30,6 +30,11 @@
 // COUNT: desk task 0 task raise front 1 shown 2 == 1
 // COUNT: desk task 0 task minimise front 0 shown 1 == 1
 // COUNT: desk task 0 task restore front 1 shown 2 == 1
+// COUNT: desk grab [0-9]+ at [0-9]+,[0-9]+ == 1
+// COUNT: desk drag [0-9]+ to [0-9]+,[0-9]+ == 1
+// COUNT: desk drag [0-9]+ moved 1 == 1
+// COUNT: desk double click [0-9]+,[0-9]+ max 1 == 1
+// COUNT: desk double click [0-9]+,[0-9]+ max 0 == 1
 // COUNT: desk done == 1
 // COUNT: desk pointer [0-9]+ nodes == 1
 // SEND-AFTER: Hello, shell! :: /bin/wl-desk-st\r
@@ -38,8 +43,10 @@
 // build so no pointer is needed: both dock applications really fork and
 // `execve`, each one binds this desktop's socket and commits a frame, and the
 // desktop shows that frame in a window of the client's own size, in the middle
-// of the screen, with a title bar and three round buttons centred in it. The
-// last click lands on the close button of the newest window, so the count on
+// of the screen, with a title bar and three round buttons centred in it. A
+// drag by the title bar moves a window and a double click on that bar
+// maximises it and puts it back, which is what a window on a desktop is for.
+// The last click lands on the close button of the newest window, so the count on
 // the wallpaper showing through is a window that really went away. The live
 // loop stays up afterwards, which is what makes this a desktop rather than a
 // program that ran once on the panel.

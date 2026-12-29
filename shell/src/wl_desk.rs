@@ -87,6 +87,10 @@ const TASK_GAP: u32 = 8;
 /// Where the first button starts: past the icon column and its label.
 const TASK_X: i32 = 152;
 
+/// How many windows the panel hosts at once. Each one keeps a copy of its own
+/// pixels, so the limit is what the memory of a 512 MiB machine can hold.
+const MAX_OPEN: usize = 6;
+
 /// The task strip's palette.
 const TASK: u32 = 0x0027_3346;
 const TASK_EDGE: u32 = 0x0036_4656;
@@ -184,7 +188,25 @@ fn sleep_ms(ms: i64) {
 /// What the pointer did since the last read.
 struct Activity {
     moved: bool,
-    click: Option<(i32, i32)>,
+    press: Option<(i32, i32)>,
+    release: bool,
+}
+
+/// Milliseconds since boot, from the clock the kernel keeps.
+fn now_ms() -> u64 {
+    let mut stamp = Timespec {
+        seconds: 0,
+        nanos: 0,
+    };
+    let _ = unsafe {
+        raw_syscall(
+            NR::ClockGetTime as usize,
+            CLOCK_MONOTONIC,
+            &mut stamp as *mut Timespec as usize,
+            0,
+        )
+    };
+    stamp.seconds as u64 * 1000 + stamp.nanos as u64 / 1_000_000
 }
 
 /// The pointer, read as the bytes the kernel's evdev bridge produces.
@@ -239,7 +261,8 @@ impl Pointer {
     /// a caller can draw a cursor where it now is whether or not it clicked.
     fn drain(&mut self) -> Activity {
         let mut records = [0u8; EVENT_SIZE * 32];
-        let mut click = None;
+        let mut press = None;
+        let mut release = false;
         let mut moved = false;
         for index in 0..MAX_INPUTS {
             let fd = self.fds[index];
@@ -287,15 +310,20 @@ impl Pointer {
                     } else if kind == EV_KEY && (code == BTN_LEFT || code == BTN_TOUCH) {
                         if value > 0 && !self.pressed {
                             self.pressed = true;
-                            click = Some((self.x, self.y));
-                        } else if value == 0 {
+                            press = Some((self.x, self.y));
+                        } else if value == 0 && self.pressed {
                             self.pressed = false;
+                            release = true;
                         }
                     }
                 }
             }
         }
-        Activity { moved, click }
+        Activity {
+            moved,
+            press,
+            release,
+        }
     }
 }
 
@@ -504,6 +532,20 @@ fn task_at(windows: &[Win], height: u32, x: i32, y: i32) -> Option<usize> {
     }
     None
 }
+
+/// A window the pointer took hold of by its title bar, and where in that
+/// window the hold began. The id rather than the index, because a press also
+/// raises the window, and a raise reorders the stack.
+#[derive(Clone, Copy)]
+struct Grab {
+    id: u32,
+    dx: i32,
+    dy: i32,
+}
+
+/// Two presses this close together on the same window's bar are a double
+/// click, which maximises a window or puts it back.
+const DOUBLE_CLICK_MS: u64 = 350;
 
 /// What the pointer is over, as far as the strip is concerned: the halo an
 /// icon or a window button wears while the cursor is on it.
@@ -987,6 +1029,10 @@ fn open(
     width: u32,
     height: u32,
 ) -> bool {
+    if windows.len() >= MAX_OPEN {
+        println!("desk spawn {} refused {MAX_OPEN}", app.name());
+        return false;
+    }
     let pid = spawn(app.path());
     println!("desk spawn {} {pid}", app.name());
     let Some(stream) = wait_for_client(listener) else {
@@ -1156,6 +1202,29 @@ fn main() {
                 );
             }
         }
+        // A drag by the title bar moves the window, and a double click on that
+        // bar maximises it and puts it back.
+        let picked = windows.last().map(|win| {
+            let (bx, by, _, _) = bar(win, width, height);
+            (win.id, win.x, win.y, bx + 30, by + 8)
+        });
+        if let Some((id, wx, wy, gx, gy)) = picked {
+            println!("desk grab {id} at {gx},{gy}");
+            let held = Grab {
+                id,
+                dx: gx - wx,
+                dy: gy - wy,
+            };
+            if let Some((nx, ny)) = drag_to(&mut windows, held, gx + 120, gy + 90, width, height) {
+                println!("desk drag {id} to {nx},{ny}");
+                println!("desk drag {id} moved {}", ((nx, ny) != (wx, wy)) as u8);
+            }
+            let maximised = toggle_maximised(&mut windows, windows.len() - 1);
+            println!("desk double click {gx},{gy} max {}", maximised as u8);
+            let restored = toggle_maximised(&mut windows, windows.len() - 1);
+            println!("desk double click {gx},{gy} max {}", restored as u8);
+        }
+
         // One button press, at the close button of the front window, so the
         // check sees a click do what a person expects rather than only drawing.
         if let Some(win) = windows.last() {
@@ -1192,48 +1261,139 @@ fn main() {
     // The desktop never exits: this is the screen, not a test that ran on it.
     let mut redraws = 0u32;
     let mut current = Hot::None;
+    // The window the pointer is dragging, and the last press on a title bar so
+    // a second one in quick succession counts as a double click.
+    let mut held: Option<Grab> = None;
+    let mut last: Option<(u64, u32)> = None;
     loop {
         let activity = pointer.drain();
-        if !activity.moved && activity.click.is_none() {
+        if !activity.moved && activity.press.is_none() && !activity.release {
             sleep_ms(16);
             continue;
         }
         let (x, y) = (pointer.x, pointer.y);
-        // A hover repaints only when it crosses a target: the strip is where
-        // that shows, and repainting it for every motion would be the lag the
-        // panel cannot afford.
-        let hovered = hot(&windows, height, x, y);
         let mut painted = false;
-        if hovered != current {
-            current = hovered;
-            cursor.lift(comp.canvas_mut());
-            draw_desktop(comp.canvas_mut(), &windows, width, height, current);
-            flush_rect(fb, 0, 0, width as i32, height as i32);
-            painted = true;
-        }
-        if let Some((x, y)) = activity.click {
-            println!(
-                "desk click {x},{y} {}",
-                press(
-                    hit(&windows, width, height, x, y),
-                    &listener,
-                    &mut comp,
-                    &mut windows,
-                    width,
-                    height,
-                )
-            );
+
+        if let Some((x, y)) = activity.press {
+            // A press on a title bar takes hold of that window, and two of them
+            // in quick succession maximise it or put it back. A press anywhere
+            // else makes the window under it the front one, at once.
+            let mut grabbed = false;
+            if let Some(Hit::Body(index)) = hit(&windows, width, height, x, y) {
+                if in_bar(&windows[index], width, height, x, y) {
+                    let id = windows[index].id;
+                    let repeated = last
+                        .map(|(at, which)| which == id && now_ms() - at < DOUBLE_CLICK_MS)
+                        .unwrap_or(false);
+                    last = Some((now_ms(), id));
+                    if repeated {
+                        let maximised = toggle_maximised(&mut windows, index);
+                        println!("desk double click {x},{y} max {}", maximised as u8);
+                        grabbed = true;
+                    } else if windows[index].state != State::Maximised {
+                        held = Some(Grab {
+                            id,
+                            dx: x - windows[index].x,
+                            dy: y - windows[index].y,
+                        });
+                    }
+                }
+            }
+            if !grabbed {
+                println!(
+                    "desk click {x},{y} {}",
+                    press(
+                        hit(&windows, width, height, x, y),
+                        &listener,
+                        &mut comp,
+                        &mut windows,
+                        width,
+                        height,
+                    )
+                );
+            }
             cursor.lift(comp.canvas_mut());
             draw_desktop(comp.canvas_mut(), &windows, width, height, current);
             flush_rect(fb, 0, 0, width as i32, height as i32);
             painted = true;
             redraws += 1;
         }
+
+        if let Some(grab) = held {
+            if activity.moved {
+                if let Some((nx, ny)) = drag_to(&mut windows, grab, x, y, width, height) {
+                    println!("desk drag {} to {nx},{ny}", grab.id);
+                }
+                cursor.lift(comp.canvas_mut());
+                draw_desktop(comp.canvas_mut(), &windows, width, height, current);
+                flush_rect(fb, 0, 0, width as i32, height as i32);
+                painted = true;
+                redraws += 1;
+            }
+            if activity.release {
+                println!("desk release {}", grab.id);
+                held = None;
+            }
+        } else if activity.moved {
+            // A hover repaints only when it crosses a target: the strip is
+            // where that shows, and repainting for every motion would be the
+            // lag the panel cannot afford.
+            let hovered = hot(&windows, height, x, y);
+            if hovered != current {
+                current = hovered;
+                cursor.lift(comp.canvas_mut());
+                draw_desktop(comp.canvas_mut(), &windows, width, height, current);
+                flush_rect(fb, 0, 0, width as i32, height as i32);
+                painted = true;
+            }
+        }
+
         cursor.follow(comp.canvas_mut(), fb, pointer.x, pointer.y);
         if painted {
             println!("desk redraw {redraws} windows {}", windows.len());
         }
     }
+}
+
+/// Whether a pointer at `x`,`y` is on this window's title bar.
+fn in_bar(win: &Win, out_width: u32, out_height: u32, x: i32, y: i32) -> bool {
+    let (bx, by, bw, bh) = bar(win, out_width, out_height);
+    x >= bx && x < bx + bw as i32 && y >= by && y < by + bh as i32
+}
+
+/// Move the window a grab holds to follow the pointer: never off the panel,
+/// and never under the strip at the bottom.
+fn drag_to(
+    windows: &mut [Win],
+    held: Grab,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Option<(i32, i32)> {
+    let win = windows.iter_mut().find(|win| win.id == held.id)?;
+    if win.state == State::Maximised {
+        return None;
+    }
+    let max_x = (width as i32 - win.width as i32).max(0);
+    let max_y = (height as i32 - DOCK_H as i32 - shell::TITLE_H as i32 - win.height as i32).max(0);
+    win.x = (x - held.dx).clamp(0, max_x);
+    win.y = (y - held.dy).clamp(0, max_y);
+    Some((win.x, win.y))
+}
+
+/// Toggle a window between maximised and normal, raise it, and say whether it
+/// is now maximised.
+fn toggle_maximised(windows: &mut Vec<Win>, index: usize) -> bool {
+    let maximised = windows[index].state != State::Maximised;
+    windows[index].state = if maximised {
+        State::Maximised
+    } else {
+        State::Normal
+    };
+    let win = windows.remove(index);
+    windows.push(win);
+    maximised
 }
 
 /// What a click did, shared by the live loop and the self-test so both go
