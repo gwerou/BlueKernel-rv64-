@@ -41,8 +41,8 @@ extern crate librs;
 const PATH: &str = "/tmp/wayland-desktop";
 
 /// The window's frame, and the pool it is cut out of.
-const WIDTH: i32 = 320;
-const HEIGHT: i32 = 200;
+const WIDTH: i32 = 420;
+const HEIGHT: i32 = 260;
 const STRIDE: i32 = WIDTH * 4;
 const POOL_SIZE: i32 = STRIDE * HEIGHT;
 /// The mapping is a whole number of pages: this kernel's `mmap` refuses a
@@ -80,7 +80,7 @@ fn fill(mapping: *mut u8) {
             // different length so the frame does not read as a grid.
             let row = y.saturating_sub(44) / 26;
             let line = y >= 44 && y % 26 < 12 && !blank;
-            let length = WIDTH - 60 - (row % 3) * 40;
+            let length = WIDTH as u32 - 60 - (row % 3) * 40;
             let text = line && x > 18 && x < 18 + length;
             let pixel = if strip {
                 0x001c_2634
