@@ -740,7 +740,7 @@ if (filter_include(board_features, [ "user_shell" ]) != [] &&
   }
 
   # The same single-file image on a machine that is not the default one: two
-  # harts, 256 MiB. Everything the kernel claims about generality is about
+  # harts, 384 MiB. Everything the kernel claims about generality is about
   # reading the device tree instead of assuming, and the only way to keep that
   # true is to boot a *different* machine in CI — a four-hart default would let
   # a hard-coded 4 or a fixed 512 MiB heap survive forever.
@@ -757,7 +757,7 @@ if (filter_include(board_features, [ "user_shell" ]) != [] &&
       "-smp",
       "2",
       "-m",
-      "256M",
+      "384M",
       "-device",
       "virtio-keyboard-device",
       "-device",
