@@ -24,6 +24,12 @@
 // COUNT: desk close held 1 == 1
 // COUNT: desk click [0-9]+,[0-9]+ close == 1
 // COUNT: desk closed 2 windows 1 gone 1 == 1
+// COUNT: desk task 0 at [0-9]+,[0-9]+ 148x34 == 1
+// COUNT: desk task 1 at [0-9]+,[0-9]+ 148x34 == 1
+// COUNT: desk click [0-9]+,[0-9]+ task == 3
+// COUNT: desk task 0 task raise front 1 shown 2 == 1
+// COUNT: desk task 0 task minimise front 0 shown 1 == 1
+// COUNT: desk task 0 task restore front 1 shown 2 == 1
 // COUNT: desk done == 1
 // COUNT: desk pointer [0-9]+ nodes == 1
 // SEND-AFTER: Hello, shell! :: /bin/wl-desk-st\r
