@@ -157,6 +157,78 @@ pub mod syscalls {
     }
 }
 
+/// Native-to-Linux syscall number translation, for the user-space runtime.
+///
+/// When the kernel is built with `syscall_mode="linux_abi"` its table is keyed
+/// by Linux numbers, so a program that was written against BlueOS's native
+/// numbers (`blueos_scal`'s `bk_syscall!`) has to be translated before the
+/// trap. Only numbers whose *argument list, return value and struct layouts*
+/// are identical on both tables are listed here; calls whose shape differs
+/// (`open` vs `openat`, `poll` vs `ppoll`, `dup2` vs `dup3`, `stdio`
+/// `getrlimit` vs `prlimit64`, the socket calls that lack a destination) are
+/// deliberately absent: a caller that needs them has to be rewritten against
+/// the Linux shape, not renumbered. [`number`] answers [`UNMAPPED`] for those,
+/// which the kernel dispatches as `ENOSYS` — an honest "not on this table"
+/// rather than a call into some unrelated handler.
+///
+/// The constants are the asm-generic numbering riscv64 and aarch64 share;
+/// the kernel's linux_abi tests compare every entry against the generated
+/// `linux_syscalls::LinuxSysno` so a typo cannot survive CI.
+pub mod linux {
+    use super::NR;
+
+    /// The number handed to a kernel that has no Linux equivalent for a call.
+    ///
+    /// It is larger than any number the kernel's table compares against — the
+    /// Linux table tops out at the few hundred — so dispatch falls through to
+    /// its `ENOSYS` arm.
+    pub const UNMAPPED: usize = usize::MAX;
+
+    /// The Linux syscall number equivalent to the native number `native`, or
+    /// [`UNMAPPED`] when the two tables do not agree on the call's shape.
+    pub const fn number(native: usize) -> usize {
+        match native {
+            // Identity and scheduling.
+            x if x == NR::GetTid as usize => 178,    // gettid
+            x if x == NR::GetPid as usize => 172,    // getpid
+            x if x == NR::GetPpid as usize => 173,   // getppid
+            x if x == NR::Kill as usize => 129,      // kill
+            x if x == NR::ExitThread as usize => 93, // exit (the thread)
+            x if x == NR::Wait4 as usize => 260,     // wait4
+            x if x == NR::Execve as usize => 221,    // execve
+            // Descriptors and files. Both tables use the same argument order
+            // and the same returned `-errno`, and the rv64 ABI's structs are
+            // the Linux ones.
+            x if x == NR::Read as usize => 63,      // read
+            x if x == NR::Write as usize => 64,     // write
+            x if x == NR::Close as usize => 57,     // close
+            x if x == NR::Lseek as usize => 62,     // lseek
+            x if x == NR::Fcntl as usize => 25,     // fcntl
+            x if x == NR::FStat as usize => 80,     // fstat
+            x if x == NR::Statfs as usize => 43,    // statfs
+            x if x == NR::FStatfs as usize => 44,   // fstatfs
+            x if x == NR::Ftruncate as usize => 46, // ftruncate
+            x if x == NR::Pread as usize => 67,     // pread64
+            x if x == NR::Pwrite as usize => 68,    // pwrite64
+            x if x == NR::Pipe2 as usize => 59,     // pipe2
+            x if x == NR::Chdir as usize => 49,     // chdir
+            x if x == NR::Getcwd as usize => 17,    // getcwd
+            x if x == NR::Mount as usize => 40,     // mount
+            // Memory.
+            x if x == NR::Mmap as usize => 222,     // mmap
+            x if x == NR::Munmap as usize => 215,   // munmap
+            x if x == NR::Mprotect as usize => 226, // mprotect
+            // Time, randomness and system control.
+            x if x == NR::ClockGetTime as usize => 113, // clock_gettime
+            x if x == NR::ClockSetTime as usize => 112, // clock_settime
+            x if x == NR::ClockNanoSleep as usize => 115, // clock_nanosleep
+            x if x == NR::GetRandom as usize => 278,    // getrandom
+            x if x == NR::Reboot as usize => 142,       // reboot
+            _ => UNMAPPED,
+        }
+    }
+}
+
 /// `reboot(2)` commands, in Linux's numbers: a program built for Linux sends
 /// these exact words, so the kernel cannot invent its own.
 pub mod reboot {

@@ -1920,3 +1920,90 @@ pub mod reboot;
 #[cfg(all(user_mode, target_arch = "riscv64"))]
 pub(crate) mod user_stage;
 // End syscall modules.
+
+/// The translation table `blueos_scal` uses in `linux_abi` mode must name the
+/// same numbers as the generated `linux_syscalls::LinuxSysno` the kernel
+/// dispatches on; a drift between the two would send a native-numbered call
+/// to an unrelated handler.
+#[cfg(all(test, syscall_mode = "linux_abi"))]
+mod linux_number_tests {
+    use blueos_header::syscalls::{linux, NR};
+    // The kernel's own harness, not the std one.
+    use blueos_test_macro::test;
+
+    macro_rules! check {
+        ($($native:ident => $linux:ident),* $(,)?) => {
+            $(assert_eq!(
+                linux::number(NR::$native as usize),
+                linux_syscalls::LinuxSysno::$linux as usize,
+                concat!(stringify!($native), " must translate to ", stringify!($linux)),
+            );)*
+        };
+    }
+
+    #[test]
+    fn native_numbers_translate_to_the_linux_ones_the_kernel_dispatches() {
+        check! {
+            GetTid => Gettid,
+            GetPid => Getpid,
+            GetPpid => Getppid,
+            Kill => Kill,
+            ExitThread => Exit,
+            Wait4 => Wait4,
+            Execve => Execve,
+            Read => Read,
+            Write => Write,
+            Close => Close,
+            Lseek => Lseek,
+            Fcntl => Fcntl,
+            FStat => Fstat,
+            Statfs => Statfs,
+            FStatfs => Fstatfs,
+            Ftruncate => Ftruncate,
+            Pread => Pread64,
+            Pwrite => Pwrite64,
+            Pipe2 => Pipe2,
+            Chdir => Chdir,
+            Getcwd => Getcwd,
+            Mount => Mount,
+            Mmap => Mmap,
+            Munmap => Munmap,
+            Mprotect => Mprotect,
+            ClockGetTime => ClockGettime,
+            ClockSetTime => ClockSettime,
+            ClockNanoSleep => ClockNanosleep,
+            GetRandom => Getrandom,
+            Reboot => Reboot,
+        }
+    }
+
+    #[test]
+    fn calls_with_a_different_shape_are_not_renumbered() {
+        // A number with no Linux equivalent, and one whose Linux call exists
+        // but takes a different argument list (`open` has no number on rv64,
+        // it is `openat`; `poll` is `ppoll`; `dup2` is `dup3`).
+        assert_eq!(linux::number(NR::Nop as usize), linux::UNMAPPED);
+        assert_eq!(linux::number(NR::Open as usize), linux::UNMAPPED);
+        assert_eq!(linux::number(NR::Poll as usize), linux::UNMAPPED);
+        assert_eq!(linux::number(NR::Dup2 as usize), linux::UNMAPPED);
+        assert_eq!(linux::number(NR::CreateThread as usize), linux::UNMAPPED);
+        assert_eq!(linux::number(NR::AtomicWait as usize), linux::UNMAPPED);
+        assert_eq!(linux::number(NR::Sysconf as usize), linux::UNMAPPED);
+        assert_eq!(linux::number(NR::LastNR as usize), linux::UNMAPPED);
+    }
+
+    #[test]
+    fn the_translation_is_injective() {
+        let mut seen = [false; 512];
+        let mut native = 0usize;
+        while native < NR::LastNR as usize {
+            let nr = linux::number(native);
+            if nr != linux::UNMAPPED {
+                assert!(nr < seen.len(), "translated number out of range");
+                assert!(!seen[nr], "two native numbers share one Linux number");
+                seen[nr] = true;
+            }
+            native += 1;
+        }
+    }
+}

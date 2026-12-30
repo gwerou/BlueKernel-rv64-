@@ -17,27 +17,53 @@
 #[cfg(not(syscall_mode = "dsc"))]
 pub mod platform;
 
+/// The number the kernel actually expects for a native `NR` value.
+///
+/// In `swi` and `dsc` modes the two are the same number. In `linux_abi` mode
+/// the kernel's table is keyed by Linux numbers, so the native number is
+/// translated through [`blueos_header::syscalls::linux`]; a call with no
+/// Linux equivalent becomes `UNMAPPED`, which the kernel answers with
+/// `ENOSYS`.
+#[inline(always)]
+pub const fn syscall_nr(native: usize) -> usize {
+    #[cfg(syscall_mode = "linux_abi")]
+    {
+        blueos_header::syscalls::linux::number(native)
+    }
+    #[cfg(not(syscall_mode = "linux_abi"))]
+    {
+        native
+    }
+}
+
 #[cfg(not(syscall_mode = "dsc"))]
 #[macro_export]
 macro_rules! bk_syscall {
     ($nr:expr_2021) => {
-        unsafe { $crate::platform::syscall0($nr as usize) }
+        unsafe { $crate::platform::syscall0($crate::syscall_nr($nr as usize)) }
     };
     ($nr:expr_2021, $a1:expr_2021) => {
-        unsafe { $crate::platform::syscall1($nr as usize, $a1 as usize) }
+        unsafe { $crate::platform::syscall1($crate::syscall_nr($nr as usize), $a1 as usize) }
     };
     ($nr:expr_2021, $a1:expr_2021, $a2:expr_2021) => {
-        unsafe { $crate::platform::syscall2($nr as usize, $a1 as usize, $a2 as usize) }
+        unsafe {
+            $crate::platform::syscall2($crate::syscall_nr($nr as usize), $a1 as usize, $a2 as usize)
+        }
     };
     ($nr:expr_2021, $a1:expr_2021, $a2:expr_2021, $a3:expr_2021) => {
         unsafe {
-            $crate::platform::syscall3($nr as usize, $a1 as usize, $a2 as usize, $a3 as usize)
+            $crate::platform::syscall3(
+                $crate::syscall_nr($nr as usize),
+                $a1 as usize,
+                $a2 as usize,
+                $a3 as usize,
+            )
         }
     };
     ($nr:expr_2021, $a1:expr_2021, $a2:expr_2021, $a3:expr_2021, $a4:expr_2021) => {
         unsafe {
             $crate::platform::syscall4(
-                $nr as usize,
+                $crate::syscall_nr($nr as usize),
                 $a1 as usize,
                 $a2 as usize,
                 $a3 as usize,
@@ -48,7 +74,7 @@ macro_rules! bk_syscall {
     ($nr:expr_2021, $a1:expr_2021, $a2:expr_2021, $a3:expr_2021, $a4:expr_2021, $a5:expr_2021) => {
         unsafe {
             $crate::platform::syscall5(
-                $nr as usize,
+                $crate::syscall_nr($nr as usize),
                 $a1 as usize,
                 $a2 as usize,
                 $a3 as usize,
@@ -60,7 +86,7 @@ macro_rules! bk_syscall {
     ($nr:expr_2021, $a1:expr_2021, $a2:expr_2021, $a3:expr_2021, $a4:expr_2021, $a5:expr_2021, $a6:expr_2021) => {
         unsafe {
             $crate::platform::syscall6(
-                $nr as usize,
+                $crate::syscall_nr($nr as usize),
                 $a1 as usize,
                 $a2 as usize,
                 $a3 as usize,
