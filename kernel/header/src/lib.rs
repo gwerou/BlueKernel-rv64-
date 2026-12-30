@@ -195,6 +195,7 @@ pub mod syscalls {
                 x if x == NR::GetPpid as usize => 173, // getppid
                 x if x == NR::Kill as usize => 129,    // kill
                 x if x == NR::ExitThread as usize => 93, // exit (the thread)
+                x if x == NR::SchedYield as usize => 124, // sched_yield
                 // Signals. The native table passes a `sigset_t` inline; the
                 // Linux calls carry an explicit `sigsetsize` argument instead.
                 // librs supplies it at the call sites under `linux_abi`.

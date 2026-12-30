@@ -18,7 +18,10 @@
 
 #[allow(unused_imports)]
 use blueos_header::syscalls::NR::{AtomicWait, AtomicWake};
+#[allow(unused_imports)]
 use blueos_scal::bk_syscall;
+#[cfg(syscall_mode = "linux_abi")]
+use blueos_scal::LinuxSysno;
 use core::{
     cell::UnsafeCell,
     ffi::c_int,
@@ -38,22 +41,66 @@ pub mod waitval;
 type Result<T, E = c_int> = core::result::Result<T, E>;
 
 pub(crate) fn futex_wake(atomic: &AtomicUsize, val: usize) -> c_int {
-    let mut woken: usize = val;
-    bk_syscall!(
-        AtomicWake,
-        atomic.as_ptr() as usize,
-        &mut woken as *mut usize
-    );
-    woken as c_int
+    #[cfg(syscall_mode = "linux_abi")]
+    {
+        // `futex(uaddr, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, val, ...)`: returns
+        // the number of threads woken, or -errno.
+        const FUTEX_WAKE_PRIVATE: usize = 1 | 128;
+        return unsafe {
+            bk_syscall!(
+                LinuxSysno::Futex as usize,
+                atomic.as_ptr() as usize,
+                FUTEX_WAKE_PRIVATE,
+                val,
+                0usize,
+                0usize,
+                0usize
+            )
+        } as c_int;
+    }
+    #[cfg(not(syscall_mode = "linux_abi"))]
+    {
+        let mut woken: usize = val;
+        bk_syscall!(
+            AtomicWake,
+            atomic.as_ptr() as usize,
+            &mut woken as *mut usize
+        );
+        woken as c_int
+    }
 }
 
 pub(crate) fn futex_wait(atomic: &AtomicUsize, val: usize, timeout: Option<&timespec>) -> c_int {
-    bk_syscall!(
-        AtomicWait,
-        atomic.as_ptr() as usize,
-        val,
-        timeout.map_or(core::ptr::null(), |t| t as *const timespec)
-    ) as c_int
+    #[cfg(syscall_mode = "linux_abi")]
+    {
+        // `futex(uaddr, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, val, timeout, ...)`.
+        // 0 means woken, -EAGAIN means the word changed first, -ETIMEDOUT
+        // means the timeout expired; callers re-check the word either way.
+        const FUTEX_WAIT_PRIVATE: usize = 0 | 128;
+        return unsafe {
+            bk_syscall!(
+                LinuxSysno::Futex as usize,
+                atomic.as_ptr() as usize,
+                FUTEX_WAIT_PRIVATE,
+                val,
+                timeout.map_or(
+                    core::ptr::null::<timespec>() as usize,
+                    |t| t as *const timespec as usize
+                ),
+                0usize,
+                0usize
+            )
+        } as c_int;
+    }
+    #[cfg(not(syscall_mode = "linux_abi"))]
+    {
+        bk_syscall!(
+            AtomicWait,
+            atomic.as_ptr() as usize,
+            val,
+            timeout.map_or(core::ptr::null(), |t| t as *const timespec)
+        ) as c_int
+    }
 }
 
 #[repr(i32)]
