@@ -496,8 +496,14 @@ const LAUNCHER_ARGV0: &[u8] = b"exec_app";
 /// program that keeps line-editing state and formatted output on its stack
 /// (the shell) needs at least this much. The user window below `user_end()`
 /// has room for it.
+///
+/// The desktop raised this: it holds a `wl_shm` framer per live client and
+/// draws three of them, and in a debug build its frames passed the old 64 KiB
+/// floor — a store into the guard page below the stack, from the self-test,
+/// which is the loudest possible way to ask for a bigger budget. A compositor
+/// is the heaviest program this image runs, so the floor follows it.
 #[cfg(user_mode)]
-pub(crate) const MIN_USER_STACK_SIZE: usize = 64 * 1024;
+pub(crate) const MIN_USER_STACK_SIZE: usize = 128 * 1024;
 
 /// Spawn the first user-mode process end to end.
 ///

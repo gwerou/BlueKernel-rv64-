@@ -1584,9 +1584,11 @@ fn main() {
                     height,
                     &mut menu,
                 );
+                println!("desk step press");
                 cursor.lift(comp.canvas_mut());
                 draw_desktop(comp.canvas_mut(), &windows, width, height, Hot::None, menu);
                 flush_rect(fb, 0, 0, width as i32, height as i32);
+                println!("desk step drawn");
                 cursor.follow(comp.canvas_mut(), fb, px, py);
                 let front = windows
                     .iter()
