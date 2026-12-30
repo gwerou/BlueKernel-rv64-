@@ -1166,7 +1166,7 @@ fn serve(
                     if interface.name == "wl_surface" && event.opcode == 6 {
                         state.committed = true;
                     }
-                    seat_request(state, objects, event);
+                    seat_request(state, objects, &event);
                 }
                 if state
                     .comp
@@ -1258,7 +1258,7 @@ fn pump(peer: &mut Peer, comp: &mut Compositor<FbCanvas>) -> Step {
                 if interface.name == "wl_surface" && event.opcode == 6 {
                     state.committed = true;
                 }
-                seat_request(state, objects, event);
+                seat_request(state, objects, &event);
             }
             if state
                 .comp
@@ -1299,7 +1299,7 @@ fn pump(peer: &mut Peer, comp: &mut Compositor<FbCanvas>) -> Step {
 /// Note a request that asked the seat for a device, so this end knows the id
 /// to address that device's events to. Shared by the first frame and the pump:
 /// both read the same stream and both have to recognise it.
-fn seat_request(state: &mut Served, objects: &mut Objects, event: Event) {
+fn seat_request(state: &mut Served, objects: &mut Objects, event: &Event) {
     if event.interface.map(|interface| interface.name) != Some("wl_seat") {
         return;
     }
