@@ -59,11 +59,17 @@ pub(super) fn current_umask() -> usize {
     }
 }
 
+/// Clear from `mode` every permission bit `mask` forbids.
+///
+/// Only permission bits are the mask's to clear: a set-uid bit the caller asked
+/// for survives a `umask 022`, exactly as it does on Linux.
+pub(super) fn mask_mode(mode: usize, mask: u16) -> usize {
+    mode & !(mask as usize & PERMISSION_BITS)
+}
+
 /// Clear from `mode` every bit the process's mask forbids.
 pub(super) fn apply_umask(mode: usize) -> usize {
-    // Only permission bits are the mask's to clear: a set-uid bit the caller
-    // asked for survives a `umask 022`, exactly as it does on Linux.
-    mode & !(current_umask() & PERMISSION_BITS)
+    mask_mode(mode, current_umask() as u16)
 }
 
 /// Stage `info` into `buf` in the caller's memory.
@@ -241,8 +247,12 @@ mod tests {
 
     #[test]
     fn the_mask_clears_permission_bits_and_leaves_the_rest() {
-        // With no process there is no mask, so nothing is cleared.
-        assert_eq!(apply_umask(0o666), 0o666);
-        assert_eq!(apply_umask(0o4755), 0o4755);
+        // `umask 022`: group and others lose write, the owner keeps everything.
+        assert_eq!(mask_mode(0o666, 0o022), 0o644);
+        // The mask only reaches permission bits: a bit the caller asked for
+        // above them — set-uid here — is not its to clear.
+        assert_eq!(mask_mode(0o4755, 0o022), 0o4755);
+        assert_eq!(mask_mode(0o777, 0o077), 0o700);
+        assert_eq!(mask_mode(0o777, 0), 0o777);
     }
 }
