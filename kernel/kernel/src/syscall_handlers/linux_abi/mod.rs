@@ -27,6 +27,7 @@ pub(super) mod sys_getdents64;
 pub(super) mod sys_identity;
 pub(super) mod sys_ioctl;
 pub(super) mod sys_link;
+pub(super) mod sys_memfd_eventfd;
 pub(super) mod sys_munmap;
 pub(super) mod sys_openat;
 pub(super) mod sys_path;
