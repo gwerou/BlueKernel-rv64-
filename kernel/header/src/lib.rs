@@ -214,6 +214,7 @@ pub mod syscalls {
                 x if x == NR::Close as usize => 57,     // close
                 x if x == NR::Lseek as usize => 62,     // lseek
                 x if x == NR::Fcntl as usize => 25,     // fcntl
+                x if x == NR::Ioctl as usize => 29,     // ioctl
                 x if x == NR::FStat as usize => 80,     // fstat
                 x if x == NR::Statfs as usize => 43,    // statfs
                 x if x == NR::FStatfs as usize => 44,   // fstatfs
