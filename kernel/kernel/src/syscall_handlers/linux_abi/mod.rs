@@ -75,8 +75,8 @@ pub(crate) use sys_signal::{
     sys_sigaltstack, sys_tgkill,
 };
 pub(crate) use sys_sockets::{
-    sys_accept, sys_bind, sys_connect, sys_listen, sys_recvfrom, sys_recvmsg, sys_sendmsg,
-    sys_sendto, sys_shutdown, sys_socket, sys_socketpair,
+    sys_accept, sys_bind, sys_connect, sys_getsockopt, sys_listen, sys_recvfrom, sys_recvmsg,
+    sys_sendmsg, sys_sendto, sys_setsockopt, sys_shutdown, sys_socket, sys_socketpair,
 };
 pub(crate) use sys_stat::{sys_fstat, sys_newfstatat};
 pub(crate) use sys_wait::sys_wait4;

@@ -1909,6 +1909,8 @@ syscall_table! {
     (Sendto, sys_sendto),
     (Recvfrom, sys_recvfrom),
     (Shutdown, sys_shutdown),
+    (Setsockopt, sys_setsockopt),
+    (Getsockopt, sys_getsockopt),
     (Sendmsg, sys_sendmsg),
     (Recvmsg, sys_recvmsg),
     // Shared anonymous memory and the event counter a poll loop waits on.
@@ -1984,6 +1986,8 @@ mod linux_number_tests {
             Sendto => Sendto,
             Recvfrom => Recvfrom,
             Shutdown => Shutdown,
+            Setsockopt => Setsockopt,
+            Getsockopt => Getsockopt,
             Sendmsg => Sendmsg,
             Recvmsg => Recvmsg,
             MemfdCreate => MemfdCreate,
