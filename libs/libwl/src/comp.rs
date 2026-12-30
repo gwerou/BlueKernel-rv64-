@@ -294,11 +294,11 @@ impl<C: Canvas> Compositor<C> {
                 Ok(())
             }
             ("wl_surface", 0) => {
-                self.destroy_surface(objects, event);
+                self.destroy_surface(owner, objects, event);
                 Ok(())
             }
             ("wl_surface", 1) => {
-                self.attach(objects, event);
+                self.attach(owner, event);
                 Ok(())
             }
             ("wl_surface", 6) => self.commit(owner, conn, objects, event),
