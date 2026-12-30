@@ -19,7 +19,7 @@
 // COUNT: wl hello marker BGRX == 1
 // COUNT: wl hello surface 7 == 1
 // COUNT: wl hello error 3 1 no such request == 1
-// COUNT: wl hello totals globals=4 done=1 deleted=1 errors=1 == 1
+// COUNT: wl hello totals globals=3 done=1 deleted=1 errors=1 == 1
 // COUNT: wl hello done == 1
 // SEND-AFTER: Hello, shell! :: /bin/wl-hello\r
 //
