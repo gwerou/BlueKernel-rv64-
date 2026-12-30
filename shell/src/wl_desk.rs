@@ -1086,6 +1086,13 @@ fn arrow(canvas: &mut FbCanvas, x: i32, y: i32) {
 /// One client kept open: its connection, its object table, the message being
 /// assembled, and what it has told this end it wants to hear.
 struct Peer {
+    /// The socket itself, not just its number: a peer without the stream would
+    /// close the connection the moment this value was built.
+    stream: UnixStream,
+    /// This client's number in the compositor's tables. Ids on the wire are
+    /// per connection, so every client gets one of these to keep two clients'
+    /// surface 3 apart.
+    owner: u32,
     conn: Connection,
     objects: Objects,
     framer: Framer,
@@ -1114,8 +1121,12 @@ enum Step {
 /// The connection is the point: a client that keeps running keeps drawing, and
 /// the desktop keeps it so a second commit can replace the first. What ends
 /// here is only the wait for the first frame, which is what sizes the window.
-fn serve(stream: UnixStream, comp: &mut Compositor<FbCanvas>) -> Option<(Peer, u32, u32)> {
-    let mut peer = Connection::new(stream.as_raw_fd());
+fn serve(
+    stream: UnixStream,
+    comp: &mut Compositor<FbCanvas>,
+    owner: u32,
+) -> Option<(Peer, u32, u32)> {
+    let conn = Connection::new(stream.as_raw_fd());
     let mut objects = Objects::new();
     let mut framer = Framer::new();
     let mut surface = 0u32;
@@ -1123,7 +1134,7 @@ fn serve(stream: UnixStream, comp: &mut Compositor<FbCanvas>) -> Option<(Peer, u
     let mut committed = false;
     'serve: for _ in 0..64 {
         let mut fds = [0i32; conn::MAX_RECEIVE_FDS];
-        let (read, fd_count) = framer.fill(&peer, &mut fds)?;
+        let (read, fd_count) = framer.fill(&conn, &mut fds)?;
         if read == 0 {
             break;
         }
@@ -1131,7 +1142,8 @@ fn serve(stream: UnixStream, comp: &mut Compositor<FbCanvas>) -> Option<(Peer, u
         // complete message is served and the tail waits for its rest.
         while let Some(size) = framer.message().map(<[u8]>::len) {
             let mut state = Served {
-                conn: &mut peer,
+                owner,
+                conn: &mut conn,
                 comp,
                 surface,
                 keyboard: 0,
@@ -1159,7 +1171,11 @@ fn serve(stream: UnixStream, comp: &mut Compositor<FbCanvas>) -> Option<(Peer, u
                         }
                     }
                 }
-                if state.comp.handle(state.conn, objects, event).is_err() {
+                if state
+                    .comp
+                    .handle(state.owner, state.conn, objects, event)
+                    .is_err()
+                {
                     return;
                 }
             };
@@ -1184,10 +1200,12 @@ fn serve(stream: UnixStream, comp: &mut Compositor<FbCanvas>) -> Option<(Peer, u
     if !committed {
         return None;
     }
-    let (width, height) = comp.size(surface)?;
+    let (width, height) = comp.size(owner, surface)?;
     Some((
         Peer {
-            conn: peer,
+            stream,
+            owner,
+            conn,
             objects,
             framer,
             surface,
@@ -1221,6 +1239,7 @@ fn pump(peer: &mut Peer, comp: &mut Compositor<FbCanvas>) -> Step {
     let mut committed = false;
     while let Some(size) = peer.framer.message().map(<[u8]>::len) {
         let mut state = Served {
+            owner: peer.owner,
             conn: &mut peer.conn,
             comp,
             surface,
@@ -1247,7 +1266,11 @@ fn pump(peer: &mut Peer, comp: &mut Compositor<FbCanvas>) -> Step {
                     }
                 }
             }
-            if state.comp.handle(state.conn, objects, event).is_err() {
+            if state
+                .comp
+                .handle(state.owner, state.conn, objects, event)
+                .is_err()
+            {
                 return;
             }
         };
@@ -1325,6 +1348,8 @@ fn key_to_front(windows: &mut [Win], code: u32) -> Option<u32> {
 
 /// What `serve` needs while a request is being handled.
 struct Served<'a> {
+    /// Which client this is, for the compositor's id tables.
+    owner: u32,
     conn: &'a mut Connection,
     comp: &'a mut Compositor<FbCanvas>,
     surface: u32,
@@ -1389,18 +1414,18 @@ fn open(
         println!("desk spawn {} no client", app.name());
         return false;
     };
-    let Some((peer, client_width, client_height)) = serve(stream, comp) else {
+    let id = windows.iter().map(|win| win.id).max().unwrap_or(0) + 1;
+    let Some((peer, client_width, client_height)) = serve(stream, comp, id) else {
         println!("desk spawn {} lost", app.name());
         return false;
     };
     let surface = peer.surface;
     let (x, y) = cascade(windows.len(), width, height);
-    if !comp.place(surface, x, y) {
+    if !comp.place(id, surface, x, y) {
         println!("desk place {surface} failed");
         return false;
     }
     let face = snapshot(comp.canvas(), x, y, client_width, client_height);
-    let id = windows.iter().map(|win| win.id).max().unwrap_or(0) + 1;
     windows.push(Win {
         id,
         app,
@@ -1700,11 +1725,11 @@ fn main() {
                     println!("desk client {} gone", win.id);
                 }
                 Step::Frame => {
-                    if let Some((w, h)) = comp.size(peer.surface) {
+                    if let Some((w, h)) = comp.size(peer.owner, peer.surface) {
                         win.width = w;
                         win.height = h;
                     }
-                    comp.place(peer.surface, win.x, win.y);
+                    comp.place(peer.owner, peer.surface, win.x, win.y);
                     win.face = snapshot(comp.canvas(), win.x, win.y, win.width, win.height);
                     refreshed += 1;
                 }
@@ -1896,7 +1921,7 @@ fn power(action: PowerAction) {
 fn close_window(comp: &mut Compositor<FbCanvas>, windows: &mut Vec<Win>, index: usize) {
     let win = windows.remove(index);
     if let Some(peer) = win.peer {
-        comp.forget_client(peer.surface);
+        comp.forget_client(peer.owner);
     }
 }
 

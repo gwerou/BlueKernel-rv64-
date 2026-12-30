@@ -83,6 +83,9 @@ pub trait Canvas {
 /// A client's pixel storage: a descriptor, its length, and the mapping of it.
 #[derive(Clone, Copy)]
 pub struct Pool {
+    /// Which client created it: ids are per connection, so the client has to be
+    /// part of what a pool is.
+    owner: u32,
     id: u32,
     fd: i32,
     size: u32,
@@ -92,6 +95,7 @@ pub struct Pool {
 /// A rectangle inside a [`Pool`], ready to be shown.
 #[derive(Clone, Copy)]
 pub struct Buffer {
+    owner: u32,
     id: u32,
     pool: u32,
     offset: u32,
@@ -103,6 +107,7 @@ pub struct Buffer {
 /// A window: the buffer last committed to it, and where it sits.
 #[derive(Clone, Copy)]
 pub struct Surface {
+    owner: u32,
     id: u32,
     /// `None` until the client attaches something, which is a window that
     /// exists but shows nothing.
@@ -157,11 +162,11 @@ impl<C: Canvas> Compositor<C> {
     /// keeps drawing the same buffer: what moves is where the compositor places
     /// it, so a reposition has to re-blit from the buffer already stored. Says
     /// whether the surface exists and had something to place.
-    pub fn place(&mut self, surface: u32, x: i32, y: i32) -> bool {
+    pub fn place(&mut self, owner: u32, surface: u32, x: i32, y: i32) -> bool {
         let mut placed = None;
         for slot in self.surfaces.iter_mut() {
             if let Some(window) = slot {
-                if window.id == surface {
+                if window.owner == owner && window.id == surface {
                     window.x = x;
                     window.y = y;
                     placed = Some(*window);
@@ -185,14 +190,14 @@ impl<C: Canvas> Compositor<C> {
     /// A desktop frames a window at the size its client drew, so it has to ask
     /// the compositor rather than assume: a client is free to commit anything
     /// that fits its pool.
-    pub fn size(&self, surface: u32) -> Option<(u32, u32)> {
+    pub fn size(&self, owner: u32, surface: u32) -> Option<(u32, u32)> {
         for window in self.surfaces.iter().flatten() {
-            if window.id != surface {
+            if window.owner != owner || window.id != surface {
                 continue;
             }
             let buffer_id = window.buffer?;
             for buffer in self.buffers.iter().flatten() {
-                if buffer.id == buffer_id {
+                if buffer.owner == owner && buffer.id == buffer_id {
                     return Some((buffer.width, buffer.height));
                 }
             }
@@ -225,33 +230,20 @@ impl<C: Canvas> Compositor<C> {
     /// closing windows from filling the fixed tables. The other clients' pools
     /// are untouched, which is why this is per surface rather than the blanket
     /// [`forget_clients`](Self::forget_clients).
-    pub fn forget_client(&mut self, surface: u32) {
-        let mut buffer = None;
+    pub fn forget_client(&mut self, owner: u32) {
         for slot in self.surfaces.iter_mut() {
-            if slot.map(|window| window.id) == Some(surface) {
-                buffer = slot.and_then(|window| window.buffer);
+            if slot.map(|window| window.owner) == Some(owner) {
                 *slot = None;
             }
         }
-        let Some(buffer) = buffer else { return };
-        let mut pool = None;
-        for slot in self.buffers.iter() {
-            if let Some(held) = slot {
-                if held.id == buffer {
-                    pool = Some(held.pool);
-                }
-            }
-        }
-        let Some(pool) = pool else { return };
         for slot in self.buffers.iter_mut() {
-            if slot.map(|held| held.pool) == Some(pool) {
+            if slot.map(|held| held.owner) == Some(owner) {
                 *slot = None;
             }
         }
         for slot in self.pools.iter_mut() {
-            if slot.map(|mapped| mapped.id) == Some(pool) {
-                let mapped = slot.take();
-                if let Some(mapped) = mapped {
+            if slot.map(|mapped| mapped.owner) == Some(owner) {
+                if let Some(mapped) = slot.take() {
                     unsafe { shm::unmap(mapped.base, mapped.size as usize) };
                 }
             }
@@ -274,6 +266,7 @@ impl<C: Canvas> Compositor<C> {
     /// a `wl_display.error` was sent and the client is expected to close.
     pub fn handle(
         &mut self,
+        owner: u32,
         conn: &mut Connection,
         objects: &mut Objects,
         event: Event,
@@ -293,11 +286,11 @@ impl<C: Canvas> Compositor<C> {
             ("wl_display", 0) => self.sync(conn, objects, event),
             ("wl_display", 1) => self.get_registry(conn, objects, event),
             ("wl_registry", 0) => self.bind(conn, objects, event),
-            ("wl_compositor", 0) => self.create_surface(conn, objects, event),
-            ("wl_shm", 0) => self.create_pool(conn, objects, event),
-            ("wl_shm_pool", 0) => self.create_buffer(conn, objects, event),
+            ("wl_compositor", 0) => self.create_surface(owner, conn, objects, event),
+            ("wl_shm", 0) => self.create_pool(owner, conn, objects, event),
+            ("wl_shm_pool", 0) => self.create_buffer(owner, conn, objects, event),
             ("wl_shm_pool", 1) => {
-                self.destroy_pool(conn, objects, event);
+                self.destroy_pool(owner, objects, event);
                 Ok(())
             }
             ("wl_surface", 0) => {
@@ -308,9 +301,9 @@ impl<C: Canvas> Compositor<C> {
                 self.attach(objects, event);
                 Ok(())
             }
-            ("wl_surface", 6) => self.commit(conn, objects, event),
+            ("wl_surface", 6) => self.commit(owner, conn, objects, event),
             ("wl_buffer", 0) => {
-                self.destroy_buffer(objects, event);
+                self.destroy_buffer(owner, objects, event);
                 Ok(())
             }
             // `damage`, `set_buffer_scale` and the rest of `wl_surface` carry
@@ -467,6 +460,7 @@ impl<C: Canvas> Compositor<C> {
     /// `wl_compositor.create_surface`.
     fn create_surface(
         &mut self,
+        owner: u32,
         conn: &mut Connection,
         objects: &mut Objects,
         event: Event,
@@ -484,6 +478,7 @@ impl<C: Canvas> Compositor<C> {
         for slot in self.surfaces.iter_mut() {
             if slot.is_none() {
                 *slot = Some(Surface {
+                    owner,
                     id,
                     buffer: None,
                     pending: None,
@@ -501,6 +496,7 @@ impl<C: Canvas> Compositor<C> {
     /// mapped, after which the client's writes are this compositor's reads.
     fn create_pool(
         &mut self,
+        owner: u32,
         conn: &mut Connection,
         objects: &mut Objects,
         event: Event,
@@ -539,6 +535,7 @@ impl<C: Canvas> Compositor<C> {
         for slot in self.pools.iter_mut() {
             if slot.is_none() {
                 *slot = Some(Pool {
+                    owner,
                     id,
                     fd,
                     size: size as u32,
@@ -559,6 +556,7 @@ impl<C: Canvas> Compositor<C> {
     /// be read out of bounds on the frame that commits it.
     fn create_buffer(
         &mut self,
+        owner: u32,
         conn: &mut Connection,
         objects: &mut Objects,
         event: Event,
@@ -579,7 +577,7 @@ impl<C: Canvas> Compositor<C> {
             self.error(conn, event.object, INVALID_ARGUMENT, "malformed buffer");
             return Err(());
         };
-        let Some(pool) = self.pool(event.object) else {
+        let Some(pool) = self.pool(owner, event.object) else {
             self.error(
                 conn,
                 event.object,
@@ -615,6 +613,7 @@ impl<C: Canvas> Compositor<C> {
         for slot in self.buffers.iter_mut() {
             if slot.is_none() {
                 *slot = Some(Buffer {
+                    owner,
                     id,
                     pool: pool.id,
                     offset: offset as u32,
@@ -631,11 +630,11 @@ impl<C: Canvas> Compositor<C> {
 
     /// `wl_shm_pool.destroy`: the mapping goes back with it. The descriptor is
     /// the client's and is not closed here.
-    fn destroy_pool(&mut self, _conn: &mut Connection, objects: &mut Objects, event: Event) {
+    fn destroy_pool(&mut self, owner: u32, objects: &mut Objects, event: Event) {
         let mut released = None;
         for slot in self.pools.iter_mut() {
             let Some(pool) = *slot else { continue };
-            if pool.id == event.object {
+            if pool.owner == owner && pool.id == event.object {
                 *slot = None;
                 released = Some(pool);
             }
@@ -649,7 +648,7 @@ impl<C: Canvas> Compositor<C> {
         // their ids are the client's to release.
         for slot in self.buffers.iter_mut() {
             let Some(buffer) = *slot else { continue };
-            if released.map(|pool| pool.id) == Some(buffer.pool) {
+            if released.map(|pool| (pool.owner, pool.id)) == Some((buffer.owner, buffer.pool)) {
                 *slot = None;
             }
         }
@@ -657,10 +656,10 @@ impl<C: Canvas> Compositor<C> {
     }
 
     /// `wl_surface.destroy`.
-    fn destroy_surface(&mut self, objects: &mut Objects, event: Event) {
+    fn destroy_surface(&mut self, owner: u32, objects: &mut Objects, event: Event) {
         for slot in self.surfaces.iter_mut() {
             let Some(surface) = *slot else { continue };
-            if surface.id == event.object {
+            if surface.owner == owner && surface.id == event.object {
                 *slot = None;
             }
         }
@@ -668,10 +667,10 @@ impl<C: Canvas> Compositor<C> {
     }
 
     /// `wl_buffer.destroy`.
-    fn destroy_buffer(&mut self, objects: &mut Objects, event: Event) {
+    fn destroy_buffer(&mut self, owner: u32, objects: &mut Objects, event: Event) {
         for slot in self.buffers.iter_mut() {
             let Some(buffer) = *slot else { continue };
-            if buffer.id == event.object {
+            if buffer.owner == owner && buffer.id == event.object {
                 *slot = None;
             }
         }
@@ -680,7 +679,7 @@ impl<C: Canvas> Compositor<C> {
 
     /// `wl_surface.attach`: remembered until the commit. A null buffer detaches
     /// the surface, which is a window that keeps its place and shows nothing.
-    fn attach(&mut self, _objects: &mut Objects, event: Event) {
+    fn attach(&mut self, owner: u32, event: Event) {
         let buffer = match event.values.get(0) {
             Some(Value::Object(id)) if id != 0 => Some(id),
             _ => None,
@@ -695,7 +694,7 @@ impl<C: Canvas> Compositor<C> {
         };
         for slot in self.surfaces.iter_mut() {
             let Some(surface) = slot else { continue };
-            if surface.id == event.object {
+            if surface.owner == owner && surface.id == event.object {
                 surface.pending = buffer;
                 surface.x = x;
                 surface.y = y;
@@ -707,6 +706,7 @@ impl<C: Canvas> Compositor<C> {
     /// and is handed back so the client may draw the next frame into it.
     fn commit(
         &mut self,
+        owner: u32,
         conn: &mut Connection,
         _objects: &mut Objects,
         event: Event,
@@ -714,7 +714,7 @@ impl<C: Canvas> Compositor<C> {
         let mut shown = None;
         for slot in self.surfaces.iter_mut() {
             let Some(surface) = slot else { continue };
-            if surface.id == event.object {
+            if surface.owner == owner && surface.id == event.object {
                 surface.buffer = surface.pending;
                 shown = Some(*surface);
             }
@@ -745,10 +745,10 @@ impl<C: Canvas> Compositor<C> {
     /// Copy one buffer into the output at the surface's position, clipped to
     /// both the buffer and the output.
     fn blit(&mut self, surface: Surface, buffer_id: u32) {
-        let Some(buffer) = self.buffer(buffer_id) else {
+        let Some(buffer) = self.buffer(surface.owner, buffer_id) else {
             return;
         };
-        let Some(pool) = self.pool(buffer.pool) else {
+        let Some(pool) = self.pool(buffer.owner, buffer.pool) else {
             return;
         };
         let width = self.canvas.width() as i64;
@@ -774,19 +774,19 @@ impl<C: Canvas> Compositor<C> {
         }
     }
 
-    fn pool(&self, id: u32) -> Option<Pool> {
+    fn pool(&self, owner: u32, id: u32) -> Option<Pool> {
         self.pools
             .iter()
             .flatten()
-            .find(|pool| pool.id == id)
+            .find(|pool| pool.owner == owner && pool.id == id)
             .copied()
     }
 
-    fn buffer(&self, id: u32) -> Option<Buffer> {
+    fn buffer(&self, owner: u32, id: u32) -> Option<Buffer> {
         self.buffers
             .iter()
             .flatten()
-            .find(|buffer| buffer.id == id)
+            .find(|buffer| buffer.owner == owner && buffer.id == id)
             .copied()
     }
 

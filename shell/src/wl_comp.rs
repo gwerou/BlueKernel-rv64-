@@ -41,6 +41,10 @@ use libwl::comp::{Canvas, Compositor};
 use libwl::conn::{self, Connection, Direction, Event, Objects};
 use libwl::wire::MAX_MESSAGE;
 
+/// The one client this binary serves: ids on the wire are per connection,
+/// and the compositor keeps a number beside them so two clients cannot clash.
+const CLIENT: u32 = 1;
+
 // Nothing here names `librs` beyond the syscall wrapper: the C layer `std`
 // calls lives there, so the crate has to be in the link either way.
 extern crate librs;
@@ -371,7 +375,7 @@ fn main() {
             let object = event.object;
             let opcode = event.opcode;
             let known = event.known;
-            if comp.handle(conn, objects, event).is_err() {
+            if comp.handle(CLIENT, conn, objects, event).is_err() {
                 // Name the request instead of panicking on `()`: a rejection
                 // here is the only trace of *which* message was refused.
                 println!("wl comp reject {object} {opcode} known={known} fds={fds_n}");
