@@ -67,6 +67,7 @@ pub(crate) use sys_fd::{sys_dup, sys_dup3, sys_fcntl, sys_lseek, sys_pipe2};
 pub(crate) use sys_fileio::{sys_ftruncate, sys_pread64, sys_pwrite64, sys_readv, sys_truncate};
 pub(crate) use sys_fsinfo::{sys_fstatfs, sys_statfs, sys_sysinfo, sys_umask};
 pub(crate) use sys_link::{sys_linkat, sys_readlinkat, sys_renameat2, sys_symlinkat};
+pub(crate) use sys_memfd_eventfd::{sys_eventfd2, sys_memfd_create};
 pub(crate) use sys_path::{sys_faccessat, sys_mkdirat, sys_unlinkat};
 pub(crate) use sys_rusage::{sys_getrusage, sys_prlimit64, sys_times};
 pub(crate) use sys_signal::{
