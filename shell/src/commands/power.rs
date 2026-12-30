@@ -19,9 +19,18 @@
 //! it: on a machine with a finisher the next thing on this console is the
 //! emulator going away, and on one without, the trap that reports it.
 
-use blueos_header::reboot::{HALT, POWER_OFF, RESTART};
-use blueos_header::syscalls::NR;
 use core::arch::asm;
+
+/// `NR::Reboot` in `kernel/header/src/lib.rs`, spelled as a number the way the
+/// other commands spell theirs: the shell binary does not link the header
+/// crate, so the index travels as a literal and this comment is the link back.
+const NR_REBOOT: usize = 98;
+
+/// The command words `reboot(2)` accepts (`kernel/header/src/lib.rs`):
+/// `RESTART`, `HALT`, `POWER_OFF`.
+const RESTART: i32 = 0x0123_4567;
+const HALT: i32 = 0xcdef_0123u32 as i32;
+const POWER_OFF: i32 = 0x4321_fedc;
 
 unsafe fn raw_syscall(number: usize, a0: usize, a1: usize, a2: usize) -> usize {
     let ret;
@@ -41,7 +50,7 @@ unsafe fn raw_syscall(number: usize, a0: usize, a1: usize, a2: usize) -> usize {
 /// Send one command word and say what came back. Only a refusal returns.
 fn end(command: i32, doing: &str) -> Result<(), String> {
     println!("{doing}");
-    let answer = unsafe { raw_syscall(NR::Reboot as usize, command as usize, 0, 0) } as isize;
+    let answer = unsafe { raw_syscall(NR_REBOOT, command as usize, 0, 0) } as isize;
     Err(format!("{doing} refused: {answer}"))
 }
 
