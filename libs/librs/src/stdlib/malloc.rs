@@ -15,14 +15,102 @@
 // The current flat backend allocates through kernel syscalls. This libc owns
 // no separate heap metadata; blocks remain compatible across this API family.
 use crate::errno::ERRNO;
+#[cfg(not(syscall_mode = "linux_abi"))]
 use blueos_header::syscalls::NR::{AllocMem, FreeMem, ReallocMem};
 use blueos_scal::bk_syscall;
+#[cfg(syscall_mode = "linux_abi")]
+use blueos_scal::LinuxSysno;
 use core::{alloc::Layout, ptr};
 use libc::{c_int, c_void, size_t, EINVAL, ENOMEM};
 
 // Cover fundamental C alignment, including long double, on current ELF ABIs.
 // Rust std also relies on malloc/realloc providing its system minimum alignment.
 const MALLOC_ALIGNMENT: usize = 16;
+
+// The Linux ABI has no `AllocMem`/`FreeMem`/`ReallocMem`: the kernel only
+// hands out memory through `mmap` and takes it back through `munmap`. Each
+// Linux allocation therefore carries its mapping base, mapping length and
+// user size in a 32-byte header placed immediately before the pointer the
+// caller receives. 32 bytes keeps the returned pointer 16-byte aligned when
+// the mapping base is page aligned (it is), and is large enough to leave
+// room for the header when the caller asks for a larger alignment.
+#[cfg(syscall_mode = "linux_abi")]
+const LINUX_HEADER_SIZE: usize = 32;
+#[cfg(syscall_mode = "linux_abi")]
+const LINUX_PAGE_SIZE: usize = 4096;
+#[cfg(syscall_mode = "linux_abi")]
+const PROT_READ: usize = 1;
+#[cfg(syscall_mode = "linux_abi")]
+const PROT_WRITE: usize = 1 << 1;
+#[cfg(syscall_mode = "linux_abi")]
+const MAP_PRIVATE: usize = 1 << 1;
+#[cfg(syscall_mode = "linux_abi")]
+const MAP_ANONYMOUS: usize = 1 << 5;
+
+/// Round `value` up to a multiple of `align` (a power of two), or `None` on
+/// overflow.
+#[cfg(syscall_mode = "linux_abi")]
+fn align_up(value: usize, align: usize) -> Option<usize> {
+    value.checked_add(align - 1).map(|v| v & !(align - 1))
+}
+
+/// Map anonymous zeroed memory, or `None` with errno set.
+#[cfg(syscall_mode = "linux_abi")]
+fn linux_map(len: usize) -> Option<*mut u8> {
+    let ret = bk_syscall!(
+        LinuxSysno::Mmap as usize,
+        0usize,
+        len,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1isize,
+        0usize
+    ) as isize;
+    if ret <= 0 {
+        ERRNO.set(ENOMEM);
+        return None;
+    }
+    Some(ret as usize as *mut u8)
+}
+
+/// One Linux-backed allocation of at least `size` bytes with `align`.
+/// Returns null on failure. `size` must be non-zero and `align` a power of
+/// two.
+#[cfg(syscall_mode = "linux_abi")]
+unsafe fn linux_allocate(align: usize, size: usize) -> *mut c_void {
+    let align = align.max(MALLOC_ALIGNMENT);
+    let Some(extra) = align_up(LINUX_HEADER_SIZE + align - 1, align) else {
+        ERRNO.set(ENOMEM);
+        return ptr::null_mut();
+    };
+    let Some(body) = size.checked_add(extra) else {
+        ERRNO.set(ENOMEM);
+        return ptr::null_mut();
+    };
+    let Some(len) = align_up(body, LINUX_PAGE_SIZE) else {
+        ERRNO.set(ENOMEM);
+        return ptr::null_mut();
+    };
+    let Some(base) = linux_map(len) else {
+        return ptr::null_mut();
+    };
+    let base_addr = base as usize;
+    let Some(aligned) = align_up(base_addr + LINUX_HEADER_SIZE, align) else {
+        let _ = bk_syscall!(LinuxSysno::Munmap as usize, base_addr, len);
+        ERRNO.set(ENOMEM);
+        return ptr::null_mut();
+    };
+    let header = (aligned - LINUX_HEADER_SIZE) as *mut usize;
+    // SAFETY: the mapping spans at least `LINUX_HEADER_SIZE` bytes before
+    // `aligned` and at least `size` bytes after it.
+    unsafe {
+        header.write(base_addr);
+        header.add(1).write(len);
+        header.add(2).write(size);
+        header.add(3).write(0);
+    }
+    aligned as *mut c_void
+}
 
 /// Allocate without modifying errno. Failure leaves the output unchanged.
 ///
@@ -47,13 +135,28 @@ pub unsafe extern "C" fn posix_memalign(
         unsafe { output.write(ptr::null_mut()) };
         return 0;
     }
-    // SAFETY: `output` is a valid exclusive pointer slot per the contract, and
-    // `size`/`align` were validated for the kernel allocator, which writes the
-    // new block's address through `output`.
-    if bk_syscall!(AllocMem, output, size, align) != 0 {
-        return ENOMEM;
+    #[cfg(syscall_mode = "linux_abi")]
+    {
+        // SAFETY: `size` is non-zero and `align` was validated to be a power
+        // of two of at least pointer size; `output` is a valid writable slot.
+        let block = unsafe { linux_allocate(align, size) };
+        if block.is_null() {
+            return ENOMEM;
+        }
+        // SAFETY: `output` is a valid exclusive pointer slot per the contract.
+        unsafe { output.write(block) };
+        return 0;
     }
-    0
+    #[cfg(not(syscall_mode = "linux_abi"))]
+    {
+        // SAFETY: `output` is a valid exclusive pointer slot per the contract, and
+        // `size`/`align` were validated for the kernel allocator, which writes the
+        // new block's address through `output`.
+        if bk_syscall!(AllocMem, output, size, align) != 0 {
+            return ENOMEM;
+        }
+        0
+    }
 }
 
 /// Release an allocation; NULL is accepted.
@@ -63,7 +166,25 @@ pub unsafe extern "C" fn posix_memalign(
 /// exclusive ownership and no subsequent access through the released pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn free(ptr: *mut c_void) {
-    bk_syscall!(FreeMem, ptr);
+    if ptr.is_null() {
+        return;
+    }
+    #[cfg(syscall_mode = "linux_abi")]
+    {
+        // SAFETY: `ptr` is a live base from `linux_allocate`, so the 32 bytes
+        // before it hold the mapping base and length written there.
+        let header = unsafe {
+            ptr.cast::<usize>()
+                .sub(LINUX_HEADER_SIZE / size_of::<usize>())
+        };
+        let base = unsafe { header.read() };
+        let len = unsafe { header.add(1).read() };
+        let _ = bk_syscall!(LinuxSysno::Munmap as usize, base, len);
+    }
+    #[cfg(not(syscall_mode = "linux_abi"))]
+    {
+        bk_syscall!(FreeMem, ptr);
+    }
 }
 
 /// Allocate uninitialized bytes, or return NULL for zero size or failure.
@@ -129,14 +250,49 @@ pub unsafe extern "C" fn memalign(align: size_t, size: size_t) -> *mut c_void {
 /// family. A successful resize invalidates every old pointer into the block.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn realloc(ptr: *mut c_void, size: size_t) -> *mut c_void {
-    let mut moved = ptr::null_mut();
-    // SAFETY: `ptr` satisfies the `# Safety` contract above (null or an
-    // exclusively owned live base), `moved` is a writable slot, and the kernel
-    // preserves the old allocation when the resize fails.
-    if bk_syscall!(ReallocMem, &raw mut moved, ptr, size, MALLOC_ALIGNMENT) != 0 {
-        ERRNO.set(ENOMEM);
+    #[cfg(syscall_mode = "linux_abi")]
+    {
+        if ptr.is_null() {
+            // SAFETY: forwarding a null pointer and a caller-owned size to
+            // `malloc`, which needs no precondition beyond the size.
+            return unsafe { malloc(size) };
+        }
+        if size == 0 {
+            // SAFETY: `ptr` is a live base per this function's contract.
+            unsafe { free(ptr) };
+            return ptr::null_mut();
+        }
+        // SAFETY: `ptr` is a live base from `linux_allocate`; its header holds
+        // the user size written when it was created.
+        let header = unsafe {
+            ptr.cast::<usize>()
+                .sub(LINUX_HEADER_SIZE / size_of::<usize>())
+        };
+        let old_size = unsafe { header.add(2).read() };
+        // SAFETY: `old_size` is the size of the live block `ptr`.
+        let fresh = unsafe { malloc(size) };
+        if fresh.is_null() {
+            return ptr::null_mut();
+        }
+        let copy = old_size.min(size);
+        // SAFETY: `fresh` is a new block of `size` bytes and `ptr` is a live
+        // block of at least `copy` bytes; the ranges do not overlap.
+        unsafe { ptr::copy_nonoverlapping(ptr.cast::<u8>(), fresh.cast::<u8>(), copy) };
+        // SAFETY: `ptr` is a live base and is no longer used after the copy.
+        unsafe { free(ptr) };
+        return fresh;
     }
-    moved
+    #[cfg(not(syscall_mode = "linux_abi"))]
+    {
+        let mut moved = ptr::null_mut();
+        // SAFETY: `ptr` satisfies the `# Safety` contract above (null or an
+        // exclusively owned live base), `moved` is a writable slot, and the kernel
+        // preserves the old allocation when the resize fails.
+        if bk_syscall!(ReallocMem, &raw mut moved, ptr, size, MALLOC_ALIGNMENT) != 0 {
+            ERRNO.set(ENOMEM);
+        }
+        moved
+    }
 }
 
 #[cfg(test)]
