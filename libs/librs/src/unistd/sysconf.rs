@@ -44,7 +44,44 @@ pub const _SC_HOST_NAME_MAX: c_int = 180;
 /// On BlueOS the kernel owns every tunable (CPU count, page counts, descriptor
 /// budget), so the value comes straight from the `Sysconf` syscall instead of a
 /// compiled-in table that drifts away from the real configuration.
-#[cfg(target_os = "blueos")]
+#[cfg(all(target_os = "blueos", syscall_mode = "linux_abi"))]
+fn linux_sysconf(name: c_int) -> c_long {
+    // Linux has no `sysconf` syscall: the C library owns the table. These
+    // numbers mirror what the kernel's native `Sysconf` handler answers, so a
+    // program sees the same configuration on either ABI.
+    match name {
+        _SC_ARG_MAX => 4096,
+        _SC_CHILD_MAX => 128,
+        _SC_CLK_TCK => 100,
+        _SC_NGROUPS_MAX => 0,
+        // Kernel `MAX_FD`: a freshly created process's fd table holds 1024.
+        _SC_OPEN_MAX => 1024,
+        _SC_STREAM_MAX => 16,
+        _SC_TZNAME_MAX => -1,
+        _SC_VERSION => 200809,
+        _SC_PAGESIZE => 4096,
+        _SC_RE_DUP_MAX => 32767,
+        _SC_GETGR_R_SIZE_MAX | _SC_GETPW_R_SIZE_MAX => 1024,
+        _SC_LOGIN_NAME_MAX => 255,
+        _SC_TTY_NAME_MAX => 32,
+        _SC_SYMLOOP_MAX => 40,
+        _SC_HOST_NAME_MAX => 255,
+        // relibc numbers this one 58; answer both spellings.
+        58 => 1,
+        _SC_NPROCESSORS_CONF | _SC_NPROCESSORS_ONLN => 1,
+        _ => -1,
+    }
+}
+
+/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sysconf.html>.
+#[cfg(all(target_os = "blueos", syscall_mode = "linux_abi"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn sysconf(name: c_int) -> c_long {
+    linux_sysconf(name)
+}
+
+/// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sysconf.html>.
+#[cfg(all(target_os = "blueos", not(syscall_mode = "linux_abi")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn sysconf(name: c_int) -> c_long {
     use blueos_header::syscalls::NR::Sysconf;
