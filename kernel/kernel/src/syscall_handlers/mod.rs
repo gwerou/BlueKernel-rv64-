@@ -1911,6 +1911,12 @@ syscall_table! {
     (Shutdown, sys_shutdown),
     (Sendmsg, sys_sendmsg),
     (Recvmsg, sys_recvmsg),
+    // Shared anonymous memory and the event counter a poll loop waits on.
+    // Their VFS objects predate the Linux table; these entries give them the
+    // numbers a Linux-built program asks for (`memfd_create` 279, `eventfd2`
+    // 290).
+    (MemfdCreate, sys_memfd_create),
+    (Eventfd2, sys_eventfd2),
     // `sched_yield(2)`: the native handler already yields the calling thread's
     // slice; the same implementation serves the Linux number.
     (SchedYield, sched_yield),
@@ -1980,6 +1986,10 @@ mod linux_number_tests {
             Shutdown => Shutdown,
             Sendmsg => Sendmsg,
             Recvmsg => Recvmsg,
+            MemfdCreate => MemfdCreate,
+            EventFd => Eventfd2,
+            MemfdCreate => MemfdCreate,
+            EventFd => Eventfd2,
             SigAltStack => Sigaltstack,
             RtSigSuspend => RtSigsuspend,
             RtSigAction => RtSigaction,

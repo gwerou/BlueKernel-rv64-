@@ -238,10 +238,12 @@ pub mod syscalls {
                 x if x == NR::Shutdown as usize => 210, // shutdown
                 x if x == NR::Sendmsg as usize => 211, // sendmsg
                 x if x == NR::Recvmsg as usize => 212, // recvmsg
-                // Memory.
-                x if x == NR::Mmap as usize => 222,     // mmap
-                x if x == NR::Munmap as usize => 215,   // munmap
-                x if x == NR::Mprotect as usize => 226, // mprotect
+                // Memory and event notification.
+                x if x == NR::MemfdCreate as usize => 279, // memfd_create
+                x if x == NR::EventFd as usize => 290,     // eventfd2
+                x if x == NR::Mmap as usize => 222,        // mmap
+                x if x == NR::Munmap as usize => 215,      // munmap
+                x if x == NR::Mprotect as usize => 226,    // mprotect
                 // Time, randomness and system control.
                 x if x == NR::ClockGetTime as usize => 113, // clock_gettime
                 x if x == NR::ClockSetTime as usize => 112, // clock_settime
