@@ -40,13 +40,13 @@ use crate::wire::Value;
 pub const FORMAT_XRGB8888: u32 = 1;
 
 /// Pools a session may hold open at once.
-pub const MAX_POOLS: usize = 4;
+pub const MAX_POOLS: usize = 8;
 
 /// Buffers, live or attached, across all pools.
-pub const MAX_BUFFERS: usize = 8;
+pub const MAX_BUFFERS: usize = 16;
 
 /// Surfaces, which is to say windows: one per client application.
-pub const MAX_SURFACES: usize = 4;
+pub const MAX_SURFACES: usize = 8;
 
 /// `WL_DISPLAY_ERROR_INVALID_METHOD`.
 const INVALID_METHOD: u32 = 1;
@@ -57,7 +57,16 @@ const INVALID_METHOD: u32 = 1;
 const INVALID_ARGUMENT: u32 = 2;
 
 /// The globals a session offers, with the versions this implementation speaks.
-pub const GLOBALS: [(&str, u32); 3] = [("wl_compositor", 4), ("wl_shm", 1), ("wl_output", 2)];
+pub const GLOBALS: [(&str, u32); 4] = [
+    ("wl_compositor", 4),
+    ("wl_shm", 1),
+    ("wl_output", 2),
+    ("wl_seat", 9),
+];
+
+/// `wl_seat.capabilities` bits.
+pub const CAPABILITY_POINTER: u32 = 1;
+pub const CAPABILITY_KEYBOARD: u32 = 2;
 
 /// Where a compositor's frames end up.
 pub trait Canvas {
@@ -207,6 +216,46 @@ impl<C: Canvas> Compositor<C> {
         self.buffers = [None; MAX_BUFFERS];
         self.surfaces = [None; MAX_SURFACES];
         self.described = None;
+    }
+
+    /// Drop one client's surface, its buffers and the pool behind them.
+    ///
+    /// A window that closed leaves nothing reachable: the pool is a mapping the
+    /// client lent this end, so unmapping it here is what keeps opening and
+    /// closing windows from filling the fixed tables. The other clients' pools
+    /// are untouched, which is why this is per surface rather than the blanket
+    /// [`forget_clients`](Self::forget_clients).
+    pub fn forget_client(&mut self, surface: u32) {
+        let mut buffer = None;
+        for slot in self.surfaces.iter_mut() {
+            if slot.map(|window| window.id) == Some(surface) {
+                buffer = slot.and_then(|window| window.buffer);
+                *slot = None;
+            }
+        }
+        let Some(buffer) = buffer else { return };
+        let mut pool = None;
+        for slot in self.buffers.iter() {
+            if let Some(held) = slot {
+                if held.id == buffer {
+                    pool = Some(held.pool);
+                }
+            }
+        }
+        let Some(pool) = pool else { return };
+        for slot in self.buffers.iter_mut() {
+            if slot.map(|held| held.pool) == Some(pool) {
+                *slot = None;
+            }
+        }
+        for slot in self.pools.iter_mut() {
+            if slot.map(|mapped| mapped.id) == Some(pool) {
+                let mapped = slot.take();
+                if let Some(mapped) = mapped {
+                    unsafe { shm::unmap(mapped.base, mapped.size as usize) };
+                }
+            }
+        }
     }
 
     /// The display mode sent to a client that bound `wl_output`, if one did.
@@ -402,6 +451,14 @@ impl<C: Canvas> Compositor<C> {
             conn.request(id, 2, |_w| Some(())).ok_or(())?;
             conn.flush().ok_or(())?;
             self.described = Some((width as u32, height as u32));
+        }
+        // A seat announces what it can send before a client asks for any of
+        // it: this desktop has a pointer and a keyboard, and the client decides
+        // which to create from that answer.
+        if known.name == "wl_seat" {
+            conn.request(id, 0, |w| w.uint(CAPABILITY_POINTER | CAPABILITY_KEYBOARD))
+                .ok_or(())?;
+            conn.flush().ok_or(())?;
         }
         let _ = version;
         Ok(())

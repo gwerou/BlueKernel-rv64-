@@ -47,6 +47,10 @@
 // COUNT: desk click [0-9]+,[0-9]+ power == 1
 // COUNT: desk power menu 1 == 1
 // COUNT: desk click [0-9]+,[0-9]+ menu row == 1
+// COUNT: desk key 30 to [0-9]+ == 1
+// COUNT: term key 30 == 1
+// COUNT: term line a frame 1 == 1
+// COUNT: desk key echo 1 == 1
 // COUNT: desk power off == 1
 // COUNT: desk power row 0 == 1
 // COUNT: desk power check -22 == 1

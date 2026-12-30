@@ -39,6 +39,7 @@ use blueos_header::syscalls::NR;
 use librs::syscall::{Sys, Syscall};
 use libwl::comp::{Canvas, Compositor};
 use libwl::conn::{self, Connection, Direction, Event, Framer, Objects};
+use libwl::proto;
 use libwl::shell::{self, Action, App, State};
 use libwl::wire::Value;
 
@@ -60,6 +61,14 @@ const MAP_SHARED: i32 = 1;
 
 /// One evdev record, as the kernel's input bridge emits it.
 const EVENT_SIZE: usize = 24;
+
+/// Keys one read can carry to a client. A panel read is 32 records, and a
+/// person presses one key at a time, so this is generous rather than tight.
+const KEYS_PER_READ: usize = 8;
+
+/// `KEY_A` in the panel's code table: the key the check presses, one that a
+/// terminal turns into a character rather than acting on.
+const KEY_A: u32 = 30;
 /// Every input node the kernel may have registered.
 const MAX_INPUTS: usize = 8;
 const EV_KEY: u16 = 0x01;
@@ -200,6 +209,10 @@ struct Activity {
     moved: bool,
     press: Option<(i32, i32)>,
     release: bool,
+    /// Keys that went down this read, in the order the panel reported them,
+    /// as evdev codes. A client hears them if it asked the seat for a keyboard.
+    keys: [u32; KEYS_PER_READ],
+    keys_len: usize,
 }
 
 /// Milliseconds since boot, from the clock the kernel keeps.
@@ -274,6 +287,8 @@ impl Pointer {
         let mut press = None;
         let mut release = false;
         let mut moved = false;
+        let mut keys = [0u32; KEYS_PER_READ];
+        let mut keys_len = 0usize;
         for index in 0..MAX_INPUTS {
             let fd = self.fds[index];
             if fd < 0 {
@@ -317,6 +332,14 @@ impl Pointer {
                         self.y = value * (self.height - 1).max(0) / 32767;
                         self.clamp();
                         moved = true;
+                    } else if kind == EV_KEY && code < BTN_LEFT && value == 1 {
+                        // A button code is a pointer button; anything below the
+                        // button range is a key, and only the press is news to
+                        // a client that redraws on it.
+                        if keys_len < KEYS_PER_READ {
+                            keys[keys_len] = code as u32;
+                            keys_len += 1;
+                        }
                     } else if kind == EV_KEY && (code == BTN_LEFT || code == BTN_TOUCH) {
                         if value > 0 && !self.pressed {
                             self.pressed = true;
@@ -333,6 +356,8 @@ impl Pointer {
             moved,
             press,
             release,
+            keys,
+            keys_len,
         }
     }
 }
@@ -431,6 +456,10 @@ struct Win {
     height: u32,
     state: State,
     face: Vec<u32>,
+    /// The client's connection while it is still open. A program that keeps
+    /// drawing keeps this, and every frame it commits after the first replaces
+    /// the pixels in the window; one that closed leaves the last frame behind.
+    peer: Option<Peer>,
 }
 
 impl Win {
@@ -1054,12 +1083,43 @@ fn arrow(canvas: &mut FbCanvas, x: i32, y: i32) {
     }
 }
 
-/// Serve one client until it commits a frame, and report its surface and size.
-fn serve(stream: UnixStream, comp: &mut Compositor<FbCanvas>) -> Option<(u32, u32, u32)> {
+/// One client kept open: its connection, its object table, the message being
+/// assembled, and what it has told this end it wants to hear.
+struct Peer {
+    conn: Connection,
+    objects: Objects,
+    framer: Framer,
+    surface: u32,
+    /// The `wl_keyboard` id, once the client asked the seat for one.
+    keyboard: u32,
+    /// The serial the last event this end sent carried: Wayland numbers the
+    /// events a client receives, and a client uses them to pair a `key` with
+    /// the state that was current when it was sent.
+    serial: u32,
+}
+
+/// What reading from a client did.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Step {
+    /// Nothing had arrived yet.
+    Idle,
+    /// A frame was committed, so the window has new pixels.
+    Frame,
+    /// The client's end of the connection closed.
+    Gone,
+}
+
+/// Serve one client until it commits a frame, and hand the connection back.
+///
+/// The connection is the point: a client that keeps running keeps drawing, and
+/// the desktop keeps it so a second commit can replace the first. What ends
+/// here is only the wait for the first frame, which is what sizes the window.
+fn serve(stream: UnixStream, comp: &mut Compositor<FbCanvas>) -> Option<(Peer, u32, u32)> {
     let mut peer = Connection::new(stream.as_raw_fd());
     let mut objects = Objects::new();
     let mut framer = Framer::new();
     let mut surface = 0u32;
+    let mut keyboard = 0u32;
     let mut committed = false;
     'serve: for _ in 0..64 {
         let mut fds = [0i32; conn::MAX_RECEIVE_FDS];
@@ -1074,6 +1134,7 @@ fn serve(stream: UnixStream, comp: &mut Compositor<FbCanvas>) -> Option<(u32, u3
                 conn: &mut peer,
                 comp,
                 surface,
+                keyboard: 0,
                 committed,
             };
             let mut handler = |state: &mut Served, objects: &mut Objects, event: Event| {
@@ -1085,6 +1146,17 @@ fn serve(stream: UnixStream, comp: &mut Compositor<FbCanvas>) -> Option<(u32, u3
                     }
                     if interface.name == "wl_surface" && event.opcode == 6 {
                         state.committed = true;
+                    }
+                    // `wl_seat.get_keyboard`: the id is the client's, and this
+                    // end needs it to address the key events it will send.
+                    if interface.name == "wl_seat" && event.opcode == 1 {
+                        if let Some(Value::NewId(id)) = event.values.get(0) {
+                            state.keyboard = id;
+                            let _ = objects.insert(conn::Object {
+                                id,
+                                interface: &proto::WL_KEYBOARD,
+                            });
+                        }
                     }
                 }
                 if state.comp.handle(state.conn, objects, event).is_err() {
@@ -1102,6 +1174,7 @@ fn serve(stream: UnixStream, comp: &mut Compositor<FbCanvas>) -> Option<(u32, u3
             )?;
             framer.advance(size);
             surface = state.surface;
+            keyboard = state.keyboard;
             committed = state.committed;
             if committed {
                 break 'serve;
@@ -1112,7 +1185,142 @@ fn serve(stream: UnixStream, comp: &mut Compositor<FbCanvas>) -> Option<(u32, u3
         return None;
     }
     let (width, height) = comp.size(surface)?;
-    Some((surface, width, height))
+    Some((
+        Peer {
+            conn: peer,
+            objects,
+            framer,
+            surface,
+            keyboard,
+            serial: 0,
+        },
+        width,
+        height,
+    ))
+}
+
+/// Read whatever a client has sent since the last look.
+///
+/// The read does not block: this desktop watches several clients and the panel
+/// at once, so an empty queue is `Idle` rather than something to wait for. A
+/// peer that closed reports zero bytes, which is the one case where the window
+/// stops being refreshed for good.
+fn pump(peer: &mut Peer, comp: &mut Compositor<FbCanvas>) -> Step {
+    let mut fds = [0i32; conn::MAX_RECEIVE_FDS];
+    let Some((read, fd_count)) = peer
+        .framer
+        .fill_flags(&peer.conn, &mut fds, libwl::fd::DONTWAIT)
+    else {
+        return Step::Idle;
+    };
+    if read == 0 {
+        return Step::Gone;
+    }
+    let mut surface = peer.surface;
+    let mut keyboard = peer.keyboard;
+    let mut committed = false;
+    while let Some(size) = peer.framer.message().map(<[u8]>::len) {
+        let mut state = Served {
+            conn: &mut peer.conn,
+            comp,
+            surface,
+            keyboard,
+            committed,
+        };
+        let mut handler = |state: &mut Served, objects: &mut Objects, event: Event| {
+            if let Some(interface) = event.interface {
+                if interface.name == "wl_compositor" && event.opcode == 0 {
+                    if let Some(Value::NewId(id)) = event.values.get(0) {
+                        state.surface = id;
+                    }
+                }
+                if interface.name == "wl_surface" && event.opcode == 6 {
+                    state.committed = true;
+                }
+                if interface.name == "wl_seat" && event.opcode == 1 {
+                    if let Some(Value::NewId(id)) = event.values.get(0) {
+                        state.keyboard = id;
+                        let _ = objects.insert(conn::Object {
+                            id,
+                            interface: &proto::WL_KEYBOARD,
+                        });
+                    }
+                }
+            }
+            if state.comp.handle(state.conn, objects, event).is_err() {
+                return;
+            }
+        };
+        let message = peer.framer.message().expect("message");
+        if conn::dispatch(
+            &mut state,
+            &mut peer.objects,
+            Direction::Requests,
+            message,
+            &fds[..fd_count],
+            &mut handler,
+        )
+        .is_none()
+        {
+            return Step::Gone;
+        }
+        peer.framer.advance(size);
+        surface = state.surface;
+        keyboard = state.keyboard;
+        committed |= state.committed;
+    }
+    peer.surface = surface;
+    peer.keyboard = keyboard;
+    if committed {
+        Step::Frame
+    } else {
+        Step::Idle
+    }
+}
+
+/// Tell a client that a key went down.
+///
+/// The code is the panel's own (evdev), because this desktop does not own a
+/// keymap to translate it with: the client that asked for a keyboard carries
+/// the table from code to character, which is one table for the application
+/// rather than a copy in the compositor. No `keymap` event is sent for that
+/// reason — the one the protocol allows would have to carry a descriptor to an
+/// XKB file this image does not have.
+fn send_key(peer: &mut Peer, code: u32) {
+    if peer.keyboard == 0 {
+        return;
+    }
+    peer.serial = peer.serial.wrapping_add(1);
+    let serial = peer.serial;
+    let _ = peer.conn.request(peer.keyboard, 3, |w| {
+        w.uint(serial)?;
+        w.uint(0)?;
+        w.uint(code)?;
+        w.uint(1)
+    });
+    let _ = peer.conn.flush();
+}
+
+/// Send a key to one window's client, and say which window took it.
+fn key_to(windows: &mut [Win], index: usize, code: u32) -> Option<u32> {
+    let win = windows.get_mut(index)?;
+    if win.state == State::Minimised {
+        return None;
+    }
+    let id = win.id;
+    if let Some(peer) = win.peer.as_mut() {
+        send_key(peer, code);
+    }
+    Some(id)
+}
+
+/// Send a key to the front window: the one whose title bar a person last
+/// pressed, which is the one a keyboard is talking to.
+fn key_to_front(windows: &mut [Win], code: u32) -> Option<u32> {
+    let index = windows
+        .iter()
+        .rposition(|win| win.state != State::Minimised && win.peer.is_some())?;
+    key_to(windows, index, code)
 }
 
 /// What `serve` needs while a request is being handled.
@@ -1120,6 +1328,8 @@ struct Served<'a> {
     conn: &'a mut Connection,
     comp: &'a mut Compositor<FbCanvas>,
     surface: u32,
+    /// The `wl_keyboard` id once the client asks for one.
+    keyboard: u32,
     committed: bool,
 }
 
@@ -1179,17 +1389,17 @@ fn open(
         println!("desk spawn {} no client", app.name());
         return false;
     };
-    let Some((surface, client_width, client_height)) = serve(stream, comp) else {
+    let Some((peer, client_width, client_height)) = serve(stream, comp) else {
         println!("desk spawn {} lost", app.name());
         return false;
     };
+    let surface = peer.surface;
     let (x, y) = cascade(windows.len(), width, height);
     if !comp.place(surface, x, y) {
         println!("desk place {surface} failed");
         return false;
     }
     let face = snapshot(comp.canvas(), x, y, client_width, client_height);
-    comp.forget_clients();
     let id = windows.iter().map(|win| win.id).max().unwrap_or(0) + 1;
     windows.push(Win {
         id,
@@ -1200,6 +1410,7 @@ fn open(
         height: client_height,
         state: State::Normal,
         face,
+        peer: Some(peer),
     });
     println!(
         "desk win {} at {x},{y} {client_width}x{client_height}",
@@ -1311,6 +1522,26 @@ fn main() {
             let (tx, ty, tw, th) = task_rect(index, height);
             println!("desk task {index} at {tx},{ty} {tw}x{th}");
         }
+        // A key reaches a client and comes back as a new frame. The terminal is
+        // the program that shows it: it prints the code it received and the
+        // line it now holds, and the frame it commits is what the window shows.
+        let took = key_to(&mut windows, 0, KEY_A);
+        println!("desk key {} to {}", KEY_A, took.unwrap_or(0));
+        let mut echo = false;
+        for _ in 0..80 {
+            for win in windows.iter_mut() {
+                if let Some(peer) = win.peer.as_mut() {
+                    if pump(peer, &mut comp) == Step::Frame {
+                        echo = true;
+                    }
+                }
+            }
+            if echo {
+                break;
+            }
+            sleep_ms(10);
+        }
+        println!("desk key echo {}", echo as u8);
         // Three presses on the first window's button, in the order a person
         // meets them: the window that is not in front comes forward, a second
         // press on the front one sends it away, and a third brings it back.
@@ -1454,9 +1685,47 @@ fn main() {
     let mut held: Option<Grab> = None;
     let mut last: Option<(u64, u32)> = None;
     loop {
+        // Whatever a client drew since the last look goes into its window
+        // before the panel is touched again: a program that keeps running is
+        // what makes this a desktop rather than the first frame of one.
+        let mut refreshed = 0u32;
+        for win in windows.iter_mut() {
+            let Some(peer) = win.peer.as_mut() else {
+                continue;
+            };
+            match pump(peer, &mut comp) {
+                Step::Idle => {}
+                Step::Gone => {
+                    win.peer = None;
+                    println!("desk client {} gone", win.id);
+                }
+                Step::Frame => {
+                    if let Some((w, h)) = comp.size(peer.surface) {
+                        win.width = w;
+                        win.height = h;
+                    }
+                    comp.place(peer.surface, win.x, win.y);
+                    win.face = snapshot(comp.canvas(), win.x, win.y, win.width, win.height);
+                    refreshed += 1;
+                }
+            }
+        }
+        if refreshed > 0 {
+            cursor.lift(comp.canvas_mut());
+            draw_desktop(comp.canvas_mut(), &windows, width, height, current, menu);
+            flush_rect(fb, 0, 0, width as i32, height as i32);
+            println!("desk refresh {refreshed} windows {}", windows.len());
+        }
+
         let activity = pointer.drain();
+        for index in 0..activity.keys_len {
+            let code = activity.keys[index];
+            if let Some(id) = key_to_front(&mut windows, code) {
+                println!("desk key {code} to {id}");
+            }
+        }
         if !activity.moved && activity.press.is_none() && !activity.release {
-            sleep_ms(16);
+            sleep_ms(8);
             continue;
         }
         let (x, y) = (pointer.x, pointer.y);
@@ -1620,6 +1889,17 @@ fn power(action: PowerAction) {
     println!("desk power returned {answer}");
 }
 
+/// Close a window: hand back its pool and let go of its client.
+///
+/// Dropping the peer closes the socket, which is how a client that keeps
+/// drawing learns the window is gone; the pool it lent this end goes with it.
+fn close_window(comp: &mut Compositor<FbCanvas>, windows: &mut Vec<Win>, index: usize) {
+    let win = windows.remove(index);
+    if let Some(peer) = win.peer {
+        comp.forget_client(peer.surface);
+    }
+}
+
 fn press(
     landed: Option<Hit>,
     listener: &UnixListener,
@@ -1655,7 +1935,7 @@ fn press(
                 Action::Minimise => windows[index].state = State::Minimised,
                 Action::Maximise => windows[index].state = State::Maximised,
                 Action::Close => {
-                    windows.remove(index);
+                    close_window(comp, windows, index);
                 }
             }
             action_name(action)
