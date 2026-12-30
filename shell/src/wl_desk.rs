@@ -1423,7 +1423,7 @@ fn main() {
         flush_rect(fb, 0, 0, width as i32, height as i32);
         let (rx, ry, rw, rh) = menu_row(0, width, height);
         let (rx, ry) = (rx + rw / 2, ry + rh / 2);
-        println!("desk click {rx},{ry} power row");
+        println!("desk click {rx},{ry} menu row");
         let _ = press(
             click(&windows, width, height, rx, ry, menu),
             &listener,
