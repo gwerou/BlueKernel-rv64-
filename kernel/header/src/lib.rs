@@ -163,7 +163,7 @@ pub mod reboot {
     /// Restart the machine.
     pub const RESTART: i32 = 0x0123_4567;
     /// Stop the system without cutting power.
-    pub const HALT: i32 = 0xcdef_0123;
+    pub const HALT: i32 = 0xcdef_0123u32 as i32;
     /// Cut power.
     pub const POWER_OFF: i32 = 0x4321_fedc;
 }
