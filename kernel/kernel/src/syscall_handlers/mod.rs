@@ -1879,6 +1879,12 @@ syscall_table! {
     (Chdir, sys_chdir),
     (Fchdir, sys_fchdir),
     (Getcwd, sys_getcwd),
+    // Waiting on readiness. The native table had `poll`; a program built for
+    // Linux asks for `ppoll`, because that is the call it can hand a `timespec`
+    // and a signal mask, and `poll` itself is only what a C library synthesises
+    // from it. Both numbers are here so neither path ends in `ENOSYS`.
+    (Poll, sys_poll),
+    (Ppoll, sys_ppoll),
 }
 
 #[cfg(not(enable_syscall))]
