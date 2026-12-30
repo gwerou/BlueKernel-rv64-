@@ -180,8 +180,10 @@ pub mod syscalls {
         ///
         /// It is larger than any number the kernel's table compares against — the
         /// Linux table tops out at the few hundred — so dispatch falls through to
-        /// its `ENOSYS` arm.
-        pub const UNMAPPED: usize = usize::MAX;
+        /// its `ENOSYS` arm. It must not be `usize::MAX`: that is the kernel's
+        /// private `NR_SWITCH` word, which a user-mode trap is refused for with
+        /// `EPERM` before dispatch ever sees it.
+        pub const UNMAPPED: usize = 4096;
 
         /// The Linux syscall number equivalent to the native number `native`, or
         /// [`UNMAPPED`] when the two tables do not agree on the call's shape.
