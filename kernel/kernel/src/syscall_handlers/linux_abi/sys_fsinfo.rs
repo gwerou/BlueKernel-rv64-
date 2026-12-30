@@ -124,8 +124,12 @@ pub fn do_umask(mask: usize) -> isize {
 }
 
 /// `struct sysinfo`, asm-generic LP64 layout: eight-byte longs, and the two
-/// sixteen-bit counters between `freeswap` and `totalhigh` are what keeps the
-/// total at 104 bytes.
+/// sixteen-bit counters between `freeswap` and `totalhigh`.
+/// 112 bytes: the eight-byte fields up to `freeswap`, the two sixteen-bit
+/// counters, then `totalhigh` realigned to eight, and the tail padded up to the
+/// struct's own alignment after `mem_unit`. The `char _f[]` Linux declares at
+/// the end is empty on LP64, which is why `self.mem_unit + 4` is where the
+/// tail padding starts rather than a field.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Sysinfo {
@@ -222,8 +226,9 @@ mod tests {
     #[test]
     fn the_layout_is_the_linux_abi_one() {
         // Eight 64-bit words, the two 16-bit counters, two more words and the
-        // unit: what a riscv64 program's `struct sysinfo` is.
-        assert_eq!(size_of::<Sysinfo>(), 104);
+        // unit, then the padding up to eight-byte alignment: what a riscv64
+        // program's `struct sysinfo` is.
+        assert_eq!(size_of::<Sysinfo>(), 112);
         assert_eq!(size_of::<Statfs>(), size_of::<libc::statfs>());
     }
 
