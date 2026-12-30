@@ -37,6 +37,9 @@ use libwl::conn::{self, Connection, Direction, Event, Objects};
 use libwl::proto;
 use libwl::wire::{Value, MAX_MESSAGE};
 
+/// The one client this binary serves.
+const CLIENT: u32 = 1;
+
 // Nothing here names `librs`: the C layer `std` calls lives there, so the crate
 // has to be in the link even though no item of it is referenced.
 extern crate librs;
@@ -141,7 +144,7 @@ fn pump_server(conn: &mut Connection, objects: &mut Objects, comp: &mut Composit
     let mut handler = |(conn, comp): &mut (&mut Connection, &mut Compositor<TestCanvas>),
                        objects: &mut Objects,
                        event: Event| {
-        comp.handle(conn, objects, event).expect("request");
+        comp.handle(CLIENT, conn, objects, event).expect("request");
     };
     conn::dispatch(
         &mut (&mut *conn, comp),

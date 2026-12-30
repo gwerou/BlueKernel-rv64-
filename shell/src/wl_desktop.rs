@@ -46,6 +46,10 @@ use libwl::proto;
 use libwl::shell::{self, Action, App, Shell, State, Window};
 use libwl::wire::{Value, MAX_MESSAGE};
 
+/// The one client this binary serves: ids on the wire are per connection,
+/// and the compositor keeps a number beside them so two clients cannot clash.
+const CLIENT: u32 = 1;
+
 // Nothing here names `librs`: the C layer `std` calls lives there, so the crate
 // has to be in the link even though no item of it is referenced.
 extern crate librs;
@@ -383,7 +387,7 @@ fn pump_server(conn: &mut Connection, objects: &mut Objects, comp: &mut Composit
                        event: Event| {
         let name = event.interface.map_or("-", |interface| interface.name);
         let opcode = event.opcode;
-        if comp.handle(conn, objects, event).is_err() {
+        if comp.handle(CLIENT, conn, objects, event).is_err() {
             println!("wl desktop rejected {name} {opcode}");
         }
     };
@@ -475,10 +479,10 @@ fn repaint(comp: &mut Compositor<FbCanvas>, windows: &Shell, width: u32, height:
         }
         match window.state {
             State::Maximised => {
-                comp.place(window.surface, 0, shell::TITLE_H as i32);
+                comp.place(CLIENT, window.surface, 0, shell::TITLE_H as i32);
             }
             _ => {
-                comp.place(window.surface, window.x, window.y);
+                comp.place(CLIENT, window.surface, window.x, window.y);
             }
         }
     }
@@ -721,7 +725,7 @@ fn main() {
 
     // 5. Back on screen: the client's buffer is re-placed, no second commit.
     windows.set_state(surface, State::Normal);
-    assert!(comp.place(surface, x, y), "place back");
+    assert!(comp.place(CLIENT, surface, x, y), "place back");
     windows.decorate(comp.canvas_mut());
     let body_back = comp.canvas().get(x as u32 + 8, y as u32 + 8) != shell::WALLPAPER;
     println!("wl desktop restore 1 body back {}", body_back as u8);
@@ -733,7 +737,7 @@ fn main() {
     windows.set_state(surface, State::Maximised);
     shell::fill(comp.canvas_mut(), 0, 0, width, height, shell::WALLPAPER);
     assert!(
-        comp.place(surface, 0, shell::TITLE_H as i32),
+        comp.place(CLIENT, surface, 0, shell::TITLE_H as i32),
         "place maximised"
     );
     windows.decorate(comp.canvas_mut());
@@ -837,7 +841,7 @@ fn main() {
                 }
                 state
                     .comp
-                    .handle(state.conn, objects, event)
+                    .handle(CLIENT, state.conn, objects, event)
                     .expect("client request");
             };
             let message = framer.message().expect("message");
@@ -861,10 +865,11 @@ fn main() {
     assert!(committed, "client commit");
     println!("wl desktop client surface {surface_of_client}");
 
-    let (client_width, client_height) = comp.size(surface_of_client).expect("client buffer");
+    let (client_width, client_height) =
+        comp.size(CLIENT, surface_of_client).expect("client buffer");
     let (client_x, client_y) = (48, 72);
     assert!(
-        comp.place(surface_of_client, client_x, client_y),
+        comp.place(CLIENT, surface_of_client, client_x, client_y),
         "place client"
     );
     let client_window = Window {
