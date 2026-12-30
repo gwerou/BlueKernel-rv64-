@@ -30,6 +30,7 @@ pub(super) mod sys_munmap;
 pub(super) mod sys_openat;
 pub(super) mod sys_path;
 pub(super) mod sys_poll;
+pub(crate) use sys_poll::sys_ppoll;
 pub(super) mod sys_power;
 pub(super) mod sys_read;
 pub(super) mod sys_signal;
