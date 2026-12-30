@@ -1882,8 +1882,8 @@ syscall_table! {
     // Waiting on readiness. The native table had `poll`; a program built for
     // Linux asks for `ppoll`, because that is the call it can hand a `timespec`
     // and a signal mask, and `poll` itself is only what a C library synthesises
-    // from it. Both numbers are here so neither path ends in `ENOSYS`.
-    (Poll, sys_poll),
+    // from it. riscv64 Linux has no `poll` number at all, so `ppoll` is the
+    // one this table registers.
     (Ppoll, sys_ppoll),
 }
 

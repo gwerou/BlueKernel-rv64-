@@ -82,7 +82,7 @@ fn read_timeout(ptr: usize) -> Result<i32, error::Error> {
     let millis = stage
         .sec
         .saturating_mul(1000)
-        .saturating_add(stage.nsec.div_ceil(NS_PER_MS));
+        .saturating_add((stage.nsec + NS_PER_MS - 1) / NS_PER_MS);
     Ok(millis.min(i32::MAX as i64) as i32)
 }
 
@@ -138,17 +138,6 @@ fn do_ppoll(fds: usize, nfds: usize, timeout: usize, mask: usize, mask_size: usi
 
 // One module per number: the dispatch table names the syscall, and a table
 // entry resolves to `handle_context` inside the module of the same name.
-
-pub(crate) mod sys_poll {
-    use crate::syscall_handlers::Context;
-
-    pub fn handle_context(ctx: &Context) -> usize {
-        map_args!(ctx.args, 0, fds, usize);
-        map_args!(ctx.args, 1, nfds, usize);
-        map_args!(ctx.args, 2, timeout, i32);
-        super::do_poll(fds, nfds, timeout) as usize
-    }
-}
 
 pub(crate) mod sys_ppoll {
     use crate::syscall_handlers::Context;
