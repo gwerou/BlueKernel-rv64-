@@ -236,6 +236,8 @@ pub mod syscalls {
                 x if x == NR::Sendto as usize => 206,  // sendto
                 x if x == NR::Recvfrom as usize => 207, // recvfrom
                 x if x == NR::Shutdown as usize => 210, // shutdown
+                x if x == NR::Setsockopt as usize => 208, // setsockopt
+                x if x == NR::Getsockopt as usize => 209, // getsockopt
                 x if x == NR::Sendmsg as usize => 211, // sendmsg
                 x if x == NR::Recvmsg as usize => 212, // recvmsg
                 // Memory and event notification.

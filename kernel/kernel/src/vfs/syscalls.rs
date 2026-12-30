@@ -640,6 +640,106 @@ pub fn unix_accept(fd: c_int, addr: *mut u8, len: *mut u32) -> Option<c_int> {
     Some(new_fd)
 }
 
+/// Largest option payload either direction stages: a `timeval` is sixteen
+/// bytes and the integer options are four, so a frame this size covers every
+/// option this kernel answers.
+pub const SOCKOPT_MAX: usize = 64;
+
+/// Linux `SOL_SOCKET` option numbers a local socket accepts or answers.
+const SOL_SOCKET: c_int = 1;
+const SO_REUSEADDR: c_int = 2;
+const SO_TYPE: c_int = 3;
+const SO_ERROR: c_int = 4;
+const SO_SNDBUF: c_int = 7;
+const SO_RCVBUF: c_int = 8;
+const SO_KEEPALIVE: c_int = 9;
+const SO_REUSEPORT: c_int = 15;
+const SO_RCVTIMEO: c_int = 20;
+const SO_SNDTIMEO: c_int = 21;
+const SO_PROTOCOL: c_int = 38;
+const SO_DOMAIN: c_int = 39;
+
+/// `setsockopt(2)` on a local socket, or `None` when `fd` is not one.
+///
+/// The buffers here are already staged into kernel memory by the caller.
+/// Local sockets have no knobs that change transport behaviour, so the
+/// options a portable program routinely sets before connecting (address
+/// reuse, keepalive, buffer sizes, zero timeouts) are accepted and the rest
+/// are refused, which is what a caller has to hear to fall back.
+pub fn unix_setsockopt(
+    fd: c_int,
+    level: c_int,
+    option_name: c_int,
+    option_value: *const u8,
+    option_len: usize,
+) -> Option<c_int> {
+    let _ops = local_socket_ops(fd)?;
+    if level != SOL_SOCKET {
+        return Some(-libc::ENOPROTOOPT as c_int);
+    }
+    if option_len != 0 && option_value.is_null() {
+        return Some(-libc::EFAULT as c_int);
+    }
+    match option_name {
+        SO_REUSEADDR | SO_KEEPALIVE | SO_SNDBUF | SO_RCVBUF | SO_REUSEPORT => Some(0),
+        SO_RCVTIMEO | SO_SNDTIMEO => {
+            if option_len < 16 {
+                Some(-libc::EINVAL as c_int)
+            } else {
+                Some(0)
+            }
+        }
+        _ => Some(-libc::ENOPROTOOPT as c_int),
+    }
+}
+
+/// `getsockopt(2)` on a local socket, or `None` when `fd` is not one.
+///
+/// `value` is a kernel buffer of `*len` bytes and `len` is updated in place
+/// with how much was written, the same contract the Linux call has after the
+/// user pointers have been staged.
+pub fn unix_getsockopt(
+    fd: c_int,
+    level: c_int,
+    option_name: c_int,
+    value: *mut u8,
+    len: &mut usize,
+) -> Option<c_int> {
+    let _ops = local_socket_ops(fd)?;
+    if level != SOL_SOCKET {
+        return Some(-libc::ENOPROTOOPT as c_int);
+    }
+    if value.is_null() {
+        return Some(-libc::EFAULT as c_int);
+    }
+    let write_int = |v: c_int, len: &mut usize| -> Option<c_int> {
+        if *len < 4 {
+            return Some(-libc::EINVAL as c_int);
+        }
+        // SAFETY: the caller guaranteed `value` points to `*len` writable
+        // bytes in kernel memory and we checked at least four of them.
+        unsafe { core::ptr::write_unaligned(value as *mut c_int, v) };
+        *len = 4;
+        Some(0)
+    };
+    match option_name {
+        SO_TYPE => write_int(libc::SOCK_STREAM, len),
+        SO_DOMAIN => write_int(libc::AF_UNIX, len),
+        SO_PROTOCOL | SO_ERROR => write_int(0, len),
+        SO_SNDBUF | SO_RCVBUF => write_int(crate::vfs::unix_socket::SOCKET_CAPACITY as c_int, len),
+        SO_RCVTIMEO | SO_SNDTIMEO => {
+            if *len < 16 {
+                return Some(-libc::EINVAL as c_int);
+            }
+            // SAFETY: same contract as above, sixteen writable bytes.
+            unsafe { core::ptr::write_bytes(value, 0, 16) };
+            *len = 16;
+            Some(0)
+        }
+        _ => Some(-libc::ENOPROTOOPT as c_int),
+    }
+}
+
 /// `shutdown(2)` on a local socket, or `None` when `fd` is not one.
 ///
 /// Both a connected pair and a nameable socket answer: a Wayland connection

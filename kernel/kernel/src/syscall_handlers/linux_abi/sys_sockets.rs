@@ -24,7 +24,11 @@
 //! `recvfrom` with a null address — so both are registered here and fall back
 //! to the connected local socket when the address is absent.
 
-use crate::syscall_handlers::Context;
+use crate::{mm::user_access, syscall_handlers::Context};
+
+/// Largest socket option payload either direction stages: sixteen bytes for a
+/// `timeval`, four for the integer options, with room to spare.
+const SOCKOPT_MAX: usize = 64;
 
 #[cfg(enable_vfs)]
 use crate::vfs::syscalls as vfs;
@@ -194,6 +198,158 @@ pub fn do_recvfrom(
     }
 }
 
+/// `setsockopt(fd, level, option_name, option_value, option_len)`.
+///
+/// The option value lives in the caller's memory, so it is copied into a
+/// small kernel buffer first; both the local-socket handler and the network
+/// stack then read an ordinary kernel pointer. A network option that the
+/// stack declines with `ENOPROTOOPT` but that is safe to honour as a no-op
+/// (`SO_REUSEADDR`, `SO_REUSEPORT`) is accepted once the descriptor is known
+/// to be a live socket.
+pub fn do_setsockopt(
+    fd: i32,
+    level: i32,
+    option_name: i32,
+    option_value: usize,
+    option_len: u32,
+) -> isize {
+    let len = option_len as usize;
+    if len > SOCKOPT_MAX {
+        return -libc::EINVAL as isize;
+    }
+    if len != 0 && option_value == 0 {
+        return -libc::EFAULT as isize;
+    }
+    let mut staged = [0u8; SOCKOPT_MAX];
+    if len != 0 {
+        let root = match user_access::current_root() {
+            Ok(root) => root,
+            Err(e) => return e.to_errno() as isize,
+        };
+        if let Err(e) = user_access::copy_from_user(root, &mut staged[..len], option_value) {
+            return e.to_errno() as isize;
+        }
+    }
+    #[cfg(enable_vfs)]
+    if let Some(rc) = vfs::unix_setsockopt(fd, level, option_name, staged.as_ptr(), len) {
+        return rc as isize;
+    }
+    #[cfg(enable_net)]
+    {
+        let rc = net::setsockopt(
+            fd,
+            level,
+            option_name,
+            staged.as_ptr() as *const core::ffi::c_void,
+            option_len,
+        );
+        const SOL_SOCKET: i32 = 1;
+        const SO_REUSEADDR: i32 = 2;
+        const SO_REUSEPORT: i32 = 15;
+        if rc == -libc::ENOPROTOOPT
+            && level == SOL_SOCKET
+            && (option_name == SO_REUSEADDR || option_name == SO_REUSEPORT)
+        {
+            return 0;
+        }
+        rc as isize
+    }
+    #[cfg(not(enable_net))]
+    {
+        let _ = (fd, level, option_name);
+        net_unavailable()
+    }
+}
+
+/// `getsockopt(fd, level, option_name, option_value, option_len)`.
+///
+/// Both the option value and its length are in caller memory in both
+/// directions: the length is read in, caps the copy, and the value plus the
+/// updated length are copied back only when the call succeeded. The network
+/// stack reports an unsupported option as bare `-1`, which becomes
+/// `ENOPROTOOPT` here instead of leaving an unrelated errno in place.
+pub fn do_getsockopt(
+    fd: i32,
+    level: i32,
+    option_name: i32,
+    option_value: usize,
+    option_len: usize,
+) -> isize {
+    if option_value == 0 || option_len == 0 {
+        return -libc::EFAULT as isize;
+    }
+    let root = match user_access::current_root() {
+        Ok(root) => root,
+        Err(e) => return e.to_errno() as isize,
+    };
+    let mut len_bytes = [0u8; core::mem::size_of::<u32>()];
+    if let Err(e) = user_access::copy_from_user(root, &mut len_bytes, option_len) {
+        return e.to_errno() as isize;
+    }
+    let capacity = u32::from_ne_bytes(len_bytes) as usize;
+    let staged_len = capacity.min(SOCKOPT_MAX);
+    let mut staged = [0u8; SOCKOPT_MAX];
+    let mut out_len = staged_len;
+    let mut rc;
+    #[cfg(enable_vfs)]
+    {
+        if let Some(local) =
+            vfs::unix_getsockopt(fd, level, option_name, staged.as_mut_ptr(), &mut out_len)
+        {
+            rc = local as isize;
+        } else {
+            rc = net_getsockopt(fd, level, option_name, staged.as_mut_ptr(), &mut out_len);
+        }
+    }
+    #[cfg(not(enable_vfs))]
+    {
+        rc = net_getsockopt(fd, level, option_name, staged.as_mut_ptr(), &mut out_len);
+    }
+    if rc != 0 {
+        return rc;
+    }
+    let written = out_len.min(staged_len);
+    if let Err(e) = user_access::copy_to_user(root, option_value, &staged[..written]) {
+        return e.to_errno() as isize;
+    }
+    let new_len = (out_len as u32).to_ne_bytes();
+    if let Err(e) = user_access::copy_to_user(root, option_len, &new_len) {
+        return e.to_errno() as isize;
+    }
+    0
+}
+
+#[cfg(enable_net)]
+fn net_getsockopt(fd: i32, level: i32, option_name: i32, value: *mut u8, len: &mut usize) -> isize {
+    let mut socklen = *len as libc::socklen_t;
+    let rc = net::getsockopt(
+        fd,
+        level,
+        option_name,
+        value as *mut core::ffi::c_void,
+        &mut socklen as *mut libc::socklen_t,
+    );
+    if rc == 0 {
+        *len = socklen as usize;
+        0
+    } else if rc == -1 {
+        -libc::ENOPROTOOPT as isize
+    } else {
+        rc as isize
+    }
+}
+
+#[cfg(not(enable_net))]
+fn net_getsockopt(
+    _fd: i32,
+    _level: i32,
+    _option_name: i32,
+    _value: *mut u8,
+    _len: &mut usize,
+) -> isize {
+    net_unavailable()
+}
+
 /// `shutdown(fd, how)`.
 pub fn do_shutdown(fd: i32, how: i32) -> isize {
     #[cfg(enable_vfs)]
@@ -328,6 +484,30 @@ pub(crate) mod sys_recvfrom {
         map_args!(ctx.args, 4, addr, usize);
         map_args!(ctx.args, 5, addrlen, usize);
         super::do_recvfrom(fd, buf, len, flags, addr, addrlen) as usize
+    }
+}
+
+pub(crate) mod sys_setsockopt {
+    use super::*;
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, fd, i32);
+        map_args!(ctx.args, 1, level, i32);
+        map_args!(ctx.args, 2, option_name, i32);
+        map_args!(ctx.args, 3, option_value, usize);
+        map_args!(ctx.args, 4, option_len, u32);
+        super::do_setsockopt(fd, level, option_name, option_value, option_len) as usize
+    }
+}
+
+pub(crate) mod sys_getsockopt {
+    use super::*;
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, fd, i32);
+        map_args!(ctx.args, 1, level, i32);
+        map_args!(ctx.args, 2, option_name, i32);
+        map_args!(ctx.args, 3, option_value, usize);
+        map_args!(ctx.args, 4, option_len, usize);
+        super::do_getsockopt(fd, level, option_name, option_value, option_len) as usize
     }
 }
 
