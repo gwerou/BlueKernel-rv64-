@@ -91,12 +91,12 @@ fn thread_cpu_time_ns(thread: &Thread) -> i64 {
     duration_to_ns_saturated(dur)
 }
 
-fn current_thread_cpu_time_ns() -> i64 {
+pub(crate) fn current_thread_cpu_time_ns() -> i64 {
     let current = scheduler::current_thread();
     thread_cpu_time_ns(&current)
 }
 
-fn current_process_cpu_time_ns() -> i64 {
+pub(crate) fn current_process_cpu_time_ns() -> i64 {
     // calling thread's CPU time as the process-wide accounting(aka. think an not multi-threaded process).
     current_thread_cpu_time_ns()
 }

@@ -628,6 +628,13 @@ pub fn process_count() -> usize {
     PROCESS_MANAGER.get().map_or(0, |m| m.table.count())
 }
 
+/// The process with `pid`, or `None` if no such process is alive. Used by the
+/// calls that name another process (`prlimit64(2)`); self-targeted ones keep
+/// using [`current_process`].
+pub fn process_by_pid(pid: u32) -> Option<Arc<Process>> {
+    PROCESS_MANAGER.get().and_then(|m| m.table.get(Pid(pid)))
+}
+
 /// Soft `RLIMIT_NOFILE` of the calling process, or `None` outside a process.
 ///
 /// `open`/`dup` consult this so a lowered descriptor limit is enforced rather

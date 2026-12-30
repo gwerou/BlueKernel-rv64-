@@ -1891,6 +1891,9 @@ syscall_table! {
     (Fstatfs, sys_fstatfs),
     (Umask, sys_umask),
     (Sysinfo, sys_sysinfo),
+    (Prlimit64, sys_prlimit64),
+    (Getrusage, sys_getrusage),
+    (Times, sys_times),
 }
 
 #[cfg(not(enable_syscall))]

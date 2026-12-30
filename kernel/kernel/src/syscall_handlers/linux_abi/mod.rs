@@ -34,6 +34,7 @@ pub(super) mod sys_poll;
 pub(crate) use sys_poll::sys_ppoll;
 pub(super) mod sys_power;
 pub(super) mod sys_read;
+pub(super) mod sys_rusage;
 pub(super) mod sys_signal;
 pub(super) mod sys_stat;
 pub(super) mod sys_time;
@@ -65,6 +66,7 @@ pub(crate) use sys_fileio::{sys_ftruncate, sys_pread64, sys_pwrite64, sys_readv,
 pub(crate) use sys_fsinfo::{sys_fstatfs, sys_statfs, sys_sysinfo, sys_umask};
 pub(crate) use sys_link::{sys_linkat, sys_readlinkat, sys_renameat2, sys_symlinkat};
 pub(crate) use sys_path::{sys_faccessat, sys_mkdirat, sys_unlinkat};
+pub(crate) use sys_rusage::{sys_getrusage, sys_prlimit64, sys_times};
 pub(crate) use sys_signal::{
     sys_kill, sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigsuspend,
     sys_sigaltstack, sys_tgkill,
