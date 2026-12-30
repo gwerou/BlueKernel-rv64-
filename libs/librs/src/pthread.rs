@@ -34,6 +34,8 @@ use blueos_header::{
     thread::{SpawnArgs, UserThreadStart, DEFAULT_STACK_SIZE, STACK_ALIGN},
 };
 use blueos_scal::bk_syscall;
+#[cfg(syscall_mode = "linux_abi")]
+use blueos_scal::LinuxSysno;
 use core::{
     alloc::Layout,
     cell::SyncUnsafeCell,
@@ -169,6 +171,58 @@ extern "C" fn user_thread_trampoline(a0: usize, a1: usize, a2: usize, a3: usize)
         bk_syscall!(ExitThread, 0 as c_int);
     }
     unreachable!("ExitThread returned from the user thread trampoline");
+}
+
+/// Linux `clone` flags for a thread in the caller's thread group sharing the
+/// address space, descriptors, cwd, signal dispositions and semundo state:
+/// `CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+/// CLONE_SYSVSEM`.
+#[cfg(syscall_mode = "linux_abi")]
+const LINUX_THREAD_FLAGS: usize = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000;
+
+/// Enter a newly cloned thread. `arg` is the `PosixRoutineInfo` on the new
+/// stack. The Linux clone syscall returns in the child on that stack with
+/// `a0 = 0`; this wrapper asks the kernel for the new tid so the TCB map is
+/// keyed by the same value `pthread_self`/`GetTid` reports, then runs the
+/// POSIX routine (which ends in `pthread_exit`).
+#[cfg(syscall_mode = "linux_abi")]
+extern "C" fn linux_thread_entry(arg: *mut c_void) {
+    let tid = bk_syscall!(LinuxSysno::Gettid as usize) as usize;
+    register_posix_tcb(tid, core::ptr::null_mut());
+    posix_start_routine(arg);
+}
+
+/// Raw `clone` call for a librs thread.
+///
+/// The kernel copies the caller's user trap frame for the child and changes
+/// only `sp` (to `stack`, i.e. `a1`) and `a0` (to 0). A Rust function cannot
+/// return through that frame with a switched stack, so this naked stub keeps
+/// `entry`/`arg` in temporaries the trap frame carries across the `ecall`,
+/// then in the child passes `arg` in `a0` and jumps to `entry`.
+///
+/// Returns the child tid (> 0) or -errno in the parent.
+#[cfg(syscall_mode = "linux_abi")]
+#[unsafe(naked)]
+unsafe extern "C" fn linux_clone_thread(
+    flags: usize,
+    stack: usize,
+    entry: usize,
+    arg: usize,
+) -> isize {
+    core::arch::naked_asm!(
+        "mv t0, a2",
+        "mv t1, a3",
+        "li a2, 0",
+        "li a3, 0",
+        "li a4, 0",
+        "li a7, 220", // LINUX_CLONE_NR; cannot reference a Rust const from asm
+        "ecall",
+        "bnez a0, 2f",
+        "mv a0, t1",
+        "li ra, 0",
+        "jalr t0",
+        "2: ret",
+    )
 }
 
 #[linkage = "weak"]
@@ -405,6 +459,7 @@ pub extern "C" fn pthread_create(
     posix_routine_info.arg = arg;
     posix_routine_info.storage_start = storage_start;
     posix_routine_info.storage_size = storage_size;
+    #[cfg(not(syscall_mode = "linux_abi"))]
     let mut spawn_args = SpawnArgs {
         spawn_hook: Some(register_posix_tcb),
         entry: posix_start_routine,
@@ -414,6 +469,24 @@ pub extern "C" fn pthread_create(
         stack_size,
         trampoline: Some(user_thread_trampoline),
     };
+    #[cfg(syscall_mode = "linux_abi")]
+    let raw_tid = {
+        // The Linux kernel has no `CreateThread`: create the thread with
+        // `clone` and let its child-side stub enter `linux_thread_entry`
+        // with a pointer to the routine info. `PosixRoutineInfo` lives at
+        // `storage_start + stack_size`, just past the child's stack top.
+        let stack_top = unsafe { storage_start.add(stack_size) } as usize;
+        assert_eq!(stack_top % STACK_ALIGN, 0);
+        unsafe {
+            linux_clone_thread(
+                LINUX_THREAD_FLAGS,
+                stack_top,
+                linux_thread_entry as usize,
+                posix_routine_info_ptr as usize,
+            )
+        }
+    };
+    #[cfg(not(syscall_mode = "linux_abi"))]
     let raw_tid = bk_syscall!(CreateThread, &mut spawn_args as *mut SpawnArgs) as isize;
     // Kernel convention: success is a small positive tid, failure is -errno.
     // POSIX pthread_create returns an error number directly (not -1, and it
