@@ -32,7 +32,7 @@ pub fn handle(command: c_int) -> c_long {
         HALT => crate::power::Action::Halt,
         _ => return -(libc::EINVAL as c_long),
     };
-    info!("reboot: {}", action.name());
+    log::info!("reboot: {}", action.name());
     // `reset` does not return, so nothing below this line runs.
     crate::power::reset(action)
 }
