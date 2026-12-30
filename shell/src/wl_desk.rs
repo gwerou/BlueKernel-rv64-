@@ -1099,6 +1099,11 @@ struct Peer {
     surface: u32,
     /// The `wl_keyboard` id, once the client asked the seat for one.
     keyboard: u32,
+    /// The `wl_pointer` id, once the client asked the seat for one.
+    pointer: u32,
+    /// Whether this client currently holds the pointer: `enter` is sent once
+    /// when the pointer arrives over its window, and `leave` when it goes.
+    entered: bool,
     /// The serial the last event this end sent carried: Wayland numbers the
     /// events a client receives, and a client uses them to pair a `key` with
     /// the state that was current when it was sent.
@@ -1131,6 +1136,7 @@ fn serve(
     let mut framer = Framer::new();
     let mut surface = 0u32;
     let mut keyboard = 0u32;
+    let mut pointer = 0u32;
     let mut committed = false;
     'serve: for _ in 0..64 {
         let mut fds = [0i32; conn::MAX_RECEIVE_FDS];
@@ -1147,6 +1153,7 @@ fn serve(
                 comp,
                 surface,
                 keyboard,
+                pointer,
                 committed,
             };
             let mut handler = |state: &mut Served, objects: &mut Objects, event: Event| {
@@ -1159,17 +1166,7 @@ fn serve(
                     if interface.name == "wl_surface" && event.opcode == 6 {
                         state.committed = true;
                     }
-                    // `wl_seat.get_keyboard`: the id is the client's, and this
-                    // end needs it to address the key events it will send.
-                    if interface.name == "wl_seat" && event.opcode == 1 {
-                        if let Some(Value::NewId(id)) = event.values.get(0) {
-                            state.keyboard = id;
-                            let _ = objects.insert(conn::Object {
-                                id,
-                                interface: &proto::WL_KEYBOARD,
-                            });
-                        }
-                    }
+                    seat_request(state, objects, event);
                 }
                 if state
                     .comp
@@ -1191,6 +1188,7 @@ fn serve(
             framer.advance(size);
             surface = state.surface;
             keyboard = state.keyboard;
+            pointer = state.pointer;
             committed = state.committed;
             if committed {
                 break 'serve;
@@ -1210,6 +1208,8 @@ fn serve(
             framer,
             surface,
             keyboard,
+            pointer,
+            entered: false,
             serial: 0,
         },
         width,
@@ -1236,6 +1236,7 @@ fn pump(peer: &mut Peer, comp: &mut Compositor<FbCanvas>) -> Step {
     }
     let mut surface = peer.surface;
     let mut keyboard = peer.keyboard;
+    let mut pointer = peer.pointer;
     let mut committed = false;
     while let Some(size) = peer.framer.message().map(<[u8]>::len) {
         let mut state = Served {
@@ -1244,6 +1245,7 @@ fn pump(peer: &mut Peer, comp: &mut Compositor<FbCanvas>) -> Step {
             comp,
             surface,
             keyboard,
+            pointer,
             committed,
         };
         let mut handler = |state: &mut Served, objects: &mut Objects, event: Event| {
@@ -1256,15 +1258,7 @@ fn pump(peer: &mut Peer, comp: &mut Compositor<FbCanvas>) -> Step {
                 if interface.name == "wl_surface" && event.opcode == 6 {
                     state.committed = true;
                 }
-                if interface.name == "wl_seat" && event.opcode == 1 {
-                    if let Some(Value::NewId(id)) = event.values.get(0) {
-                        state.keyboard = id;
-                        let _ = objects.insert(conn::Object {
-                            id,
-                            interface: &proto::WL_KEYBOARD,
-                        });
-                    }
-                }
+                seat_request(state, objects, event);
             }
             if state
                 .comp
@@ -1294,11 +1288,167 @@ fn pump(peer: &mut Peer, comp: &mut Compositor<FbCanvas>) -> Step {
     }
     peer.surface = surface;
     peer.keyboard = keyboard;
+    peer.pointer = pointer;
     if committed {
         Step::Frame
     } else {
         Step::Idle
     }
+}
+
+/// Note a request that asked the seat for a device, so this end knows the id
+/// to address that device's events to. Shared by the first frame and the pump:
+/// both read the same stream and both have to recognise it.
+fn seat_request(state: &mut Served, objects: &mut Objects, event: Event) {
+    if event.interface.map(|interface| interface.name) != Some("wl_seat") {
+        return;
+    }
+    let Some(Value::NewId(id)) = event.values.get(0) else {
+        return;
+    };
+    match event.opcode {
+        0 => {
+            state.pointer = id;
+            let _ = objects.insert(conn::Object {
+                id,
+                interface: &proto::WL_POINTER,
+            });
+        }
+        1 => {
+            state.keyboard = id;
+            let _ = objects.insert(conn::Object {
+                id,
+                interface: &proto::WL_KEYBOARD,
+            });
+        }
+        _ => {}
+    }
+}
+
+/// A coordinate as `wl_fixed`: 24 whole bits and 8 fractional, so a pixel is
+/// the number shifted left by eight.
+const fn fixed(value: i32) -> i32 {
+    value << 8
+}
+
+/// Tell a client the pointer arrived over its window, at `x`,`y` inside it.
+fn pointer_enter(peer: &mut Peer, x: i32, y: i32) {
+    if peer.pointer == 0 {
+        return;
+    }
+    peer.serial = peer.serial.wrapping_add(1);
+    let serial = peer.serial;
+    let surface = peer.surface;
+    let _ = peer.conn.request(peer.pointer, 0, |w| {
+        w.uint(serial)?;
+        w.object(surface)?;
+        w.int(fixed(x))?;
+        w.int(fixed(y))
+    });
+    let _ = peer.conn.flush();
+}
+
+/// Tell a client the pointer moved inside its window.
+fn pointer_motion(peer: &mut Peer, x: i32, y: i32) {
+    if peer.pointer == 0 {
+        return;
+    }
+    let _ = peer.conn.request(peer.pointer, 2, |w| {
+        w.uint(0)?;
+        w.int(fixed(x))?;
+        w.int(fixed(y))
+    });
+    let _ = peer.conn.flush();
+}
+
+/// Tell a client the pointer left its window.
+fn pointer_leave(peer: &mut Peer) {
+    if peer.pointer == 0 {
+        return;
+    }
+    peer.serial = peer.serial.wrapping_add(1);
+    let serial = peer.serial;
+    let surface = peer.surface;
+    let _ = peer.conn.request(peer.pointer, 1, |w| {
+        w.uint(serial)?;
+        w.object(surface)
+    });
+    let _ = peer.conn.flush();
+}
+
+/// Tell a client a button went down or came up inside its window.
+fn pointer_button(peer: &mut Peer, button: u32, pressed: bool) {
+    if peer.pointer == 0 || !peer.entered {
+        return;
+    }
+    peer.serial = peer.serial.wrapping_add(1);
+    let serial = peer.serial;
+    let _ = peer.conn.request(peer.pointer, 3, |w| {
+        w.uint(serial)?;
+        w.uint(0)?;
+        w.uint(button)?;
+        w.uint(pressed as u32)
+    });
+    let _ = peer.conn.flush();
+}
+
+/// Send a button to one window's client, by window id.
+fn button_to(windows: &mut [Win], id: u32, pressed: bool) {
+    for win in windows.iter_mut() {
+        if win.id != id {
+            continue;
+        }
+        if let Some(peer) = win.peer.as_mut() {
+            pointer_button(peer, BTN_LEFT as u32, pressed);
+        }
+    }
+}
+
+/// Send the pointer to whatever window is under `x`,`y`.
+///
+/// The front-most window whose body holds the point is the one the pointer is
+/// in; every other client that believed it had the pointer hears `leave`. The
+/// answer is the id of that window, or nothing when the pointer is on the
+/// wallpaper, the strip, or the title bar of a window (chrome is the desktop's,
+/// not the client's).
+fn pointer_at(windows: &mut [Win], width: u32, height: u32, x: i32, y: i32) -> Option<u32> {
+    let mut inside = None;
+    for (index, win) in windows.iter().enumerate() {
+        if win.state == State::Minimised {
+            continue;
+        }
+        let (_, by, _, bh) = bar(win, width, height);
+        let top = by + bh as i32;
+        let right = win.x + win.width as i32;
+        let bottom = top + win.height as i32;
+        if x >= win.x && x < right && y >= top && y < bottom {
+            inside = Some((index, x - win.x, y - top));
+        }
+    }
+    let mut took = None;
+    for (index, win) in windows.iter_mut().enumerate() {
+        let Some(peer) = win.peer.as_mut() else {
+            continue;
+        };
+        match inside {
+            Some((under, local_x, local_y)) if under == index => {
+                if peer.entered {
+                    pointer_motion(peer, local_x, local_y);
+                } else {
+                    peer.entered = true;
+                    pointer_enter(peer, local_x, local_y);
+                }
+                took = Some(win.id);
+            }
+            _ => {
+                if peer.entered {
+                    peer.entered = false;
+                    pointer_leave(peer);
+                }
+            }
+        }
+    }
+    took
 }
 
 /// Tell a client that a key went down.
@@ -1355,6 +1505,8 @@ struct Served<'a> {
     surface: u32,
     /// The `wl_keyboard` id once the client asks for one.
     keyboard: u32,
+    /// The `wl_pointer` id once the client asks for one.
+    pointer: u32,
     committed: bool,
 }
 
@@ -1567,6 +1719,49 @@ fn main() {
             sleep_ms(10);
         }
         println!("desk key echo {}", echo as u8);
+        // The pointer goes to the same window the key went to: aim a little way
+        // inside its body, past the title bar, and ask the client whether it
+        // heard. A press there is a click the program sees, not the desktop.
+        let (px, py) = {
+            let (_, by, _, bh) = bar(&windows[0], width, height);
+            (windows[0].x + 40, by + bh as i32 + 30)
+        };
+        let reached = pointer_at(&mut windows, width, height, px, py);
+        println!("desk pointer to {}", reached.unwrap_or(0));
+        let mut heard = false;
+        for _ in 0..80 {
+            for win in windows.iter_mut() {
+                if let Some(peer) = win.peer.as_mut() {
+                    if pump(peer, &mut comp) == Step::Frame {
+                        heard = true;
+                    }
+                }
+            }
+            if heard {
+                break;
+            }
+            sleep_ms(10);
+        }
+        println!("desk pointer echo {}", heard as u8);
+        if let Some(id) = reached {
+            button_to(&mut windows, id, true);
+            println!("desk pointer button {id}");
+            let mut clicked = false;
+            for _ in 0..80 {
+                for win in windows.iter_mut() {
+                    if let Some(peer) = win.peer.as_mut() {
+                        if pump(peer, &mut comp) == Step::Frame {
+                            clicked = true;
+                        }
+                    }
+                }
+                if clicked {
+                    break;
+                }
+                sleep_ms(10);
+            }
+            println!("desk pointer click {}", clicked as u8);
+        }
         // Three presses on the first window's button, in the order a person
         // meets them: the window that is not in front comes forward, a second
         // press on the front one sends it away, and a third brings it back.
@@ -1757,6 +1952,23 @@ fn main() {
         }
         let (x, y) = (pointer.x, pointer.y);
         let mut painted = false;
+
+        // The pointer reaches the client whose window it is over, the way the
+        // keyboard reaches the front one. Drawn chrome — the bar, the buttons,
+        // the strip — stays the desktop's own.
+        if let Some(id) = pointer_at(&mut windows, width, height, x, y) {
+            if activity.press.is_some() {
+                button_to(&mut windows, id, true);
+                println!("desk pointer {id} press");
+            }
+            if activity.release {
+                button_to(&mut windows, id, false);
+                println!("desk pointer {id} release");
+            }
+            if activity.moved {
+                println!("desk pointer {id} motion");
+            }
+        }
 
         if let Some((x, y)) = activity.press {
             // A press on a title bar takes hold of that window, and two of them
