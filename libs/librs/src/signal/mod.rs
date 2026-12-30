@@ -76,6 +76,13 @@ fn syscall_result(ret: isize) -> c_int {
     }
 }
 
+// On the Linux ABI the kernel recognises `rt_sigreturn` by its Linux number
+// (139, asm-generic), which is not the native enum's value.
+#[cfg(all(target_arch = "riscv64", syscall_mode = "linux_abi"))]
+const SIGRETURN_NR: isize = 139;
+#[cfg(all(target_arch = "riscv64", not(syscall_mode = "linux_abi")))]
+const SIGRETURN_NR: isize = blueos_header::syscalls::NR::RtSigReturn as isize;
+
 #[cfg(target_arch = "riscv64")]
 #[unsafe(naked)]
 unsafe extern "C" fn __sigreturn_trampoline() {
@@ -85,7 +92,7 @@ unsafe extern "C" fn __sigreturn_trampoline() {
             "ecall",
             "1:",
             "j 1b",
-            nr = const blueos_header::syscalls::NR::RtSigReturn as isize,
+            nr = const SIGRETURN_NR,
         )
     }
 }

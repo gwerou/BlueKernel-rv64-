@@ -15,7 +15,8 @@
 declare_args() {
   # swi: native numbering through a software interrupt.
   # dsc: native handlers called directly.
-  # linux_abi: reserved for the Linux syscall ABI; dispatch is not implemented.
+  # linux_abi: Linux syscall ABI; the kernel table is keyed by Linux numbers
+  # and user space translates native numbers through blueos_header::syscalls::linux.
   syscall_mode = "dsc"
 }
 
