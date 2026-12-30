@@ -646,7 +646,6 @@ pub fn unix_accept(fd: c_int, addr: *mut u8, len: *mut u32) -> Option<c_int> {
 pub const SOCKOPT_MAX: usize = 64;
 
 /// Linux `SOL_SOCKET` option numbers a local socket accepts or answers.
-const SOL_SOCKET: c_int = 1;
 const SO_REUSEADDR: c_int = 2;
 const SO_TYPE: c_int = 3;
 const SO_ERROR: c_int = 4;
