@@ -455,7 +455,7 @@ fn main() {
         )
     };
     assert_ne!(mapping as isize, -1, "mmap pool");
-    fill(mapping, &Line::default());
+    fill(mapping, &Line::default(), None);
     client
         .request(shm, 0, |w| {
             w.object(pool_object)?;
@@ -537,7 +537,7 @@ fn main() {
                         // `button`: serial, time, button, state.
                         3 => {
                             if let Some(Value::Uint(button)) = event.values.get(2) {
-                                pressed.button = *button;
+                                pressed.button = button;
                             }
                             return;
                         }
