@@ -140,6 +140,7 @@ pub fn do_mkdirat(dirfd: i32, path: usize, mode: usize) -> isize {
         Ok(path) => path,
         Err(errno) => return errno,
     };
+    let mode = super::sys_fsinfo::apply_umask(mode);
     super::super::vfs_syscalls::mkdir(buffer.as_ptr() as *const libc::c_char, mode as libc::mode_t)
         as isize
 }

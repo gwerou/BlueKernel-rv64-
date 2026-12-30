@@ -30,18 +30,32 @@
 
 use crate::vfs::{dcache::Dcache, root::get_root_dir};
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU32, Ordering};
 use spin::Mutex as SpinMutex;
 
-/// Where a process is, for path resolution.
+/// Where a process is, for path resolution, and the file-mode mask its files
+/// are created under.
 pub struct FsEnv {
     cwd: SpinMutex<Arc<Dcache>>,
+    /// The `umask(2)` value: permission bits a creating call may not set.
+    ///
+    /// It lives here because Linux keeps it in `struct fs_struct` next to the
+    /// working directory, and for the same reason: it belongs to the process,
+    /// `fork` copies it, and a process can only ever tighten its own children's
+    /// by inheriting it. The default is the one every shell starts with.
+    umask: AtomicU32,
 }
+
+/// The mask every process starts with: group and others may read and enter,
+/// neither may write. This is `umask 022` in a shell.
+pub const DEFAULT_UMASK: u16 = 0o022;
 
 impl FsEnv {
     /// An environment standing at `cwd`.
     pub fn new(cwd: Arc<Dcache>) -> Arc<Self> {
         Arc::new(Self {
             cwd: SpinMutex::new(cwd),
+            umask: AtomicU32::new(DEFAULT_UMASK as u32),
         })
     }
 
@@ -60,6 +74,18 @@ impl FsEnv {
         self.cwd.lock().clone()
     }
 
+    /// The bits a new file may not carry.
+    pub fn mask(&self) -> u16 {
+        self.umask.load(Ordering::Relaxed) as u16
+    }
+
+    /// Set the mask, returning the one that was there: this is what `umask(2)`
+    /// answers, and the pair cannot be split into a read and a write because
+    /// the new value starts applying the moment it is returned.
+    pub fn swap_mask(&self, new: u16) -> u16 {
+        self.umask.swap((new & 0o777) as u32, Ordering::Relaxed) as u16
+    }
+
     /// Move to `dir`. The caller has already checked that it is a directory.
     pub fn set_cwd(&self, dir: Arc<Dcache>) {
         *self.cwd.lock() = dir;
@@ -72,7 +98,10 @@ impl FsEnv {
     /// Linux, so a child's `chdir` is its own business; a thread, which shares
     /// its process, sees the move immediately.
     pub fn duplicate(&self) -> Arc<Self> {
-        Self::new(self.cwd())
+        let copy = Self::new(self.cwd());
+        copy.umask
+            .store(self.umask.load(Ordering::Relaxed), Ordering::Relaxed);
+        copy
     }
 }
 
