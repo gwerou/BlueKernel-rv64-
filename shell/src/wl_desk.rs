@@ -1146,7 +1146,7 @@ fn serve(
                 conn: &mut conn,
                 comp,
                 surface,
-                keyboard: 0,
+                keyboard,
                 committed,
             };
             let mut handler = |state: &mut Served, objects: &mut Objects, event: Event| {
