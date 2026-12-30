@@ -1922,6 +1922,10 @@ syscall_table! {
     // `sched_yield(2)`: the native handler already yields the calling thread's
     // slice; the same implementation serves the Linux number.
     (SchedYield, sched_yield),
+    // CPU affinity: a program asks how many CPUs it runs on
+    // (`sched_getaffinity`) before sizing its thread pools.
+    (SchedGetaffinity, sys_sched_getaffinity),
+    (SchedSetaffinity, sys_sched_setaffinity),
 }
 
 #[cfg(not(enable_syscall))]

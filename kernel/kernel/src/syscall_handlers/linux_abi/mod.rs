@@ -36,6 +36,7 @@ pub(crate) use sys_poll::sys_ppoll;
 pub(super) mod sys_power;
 pub(super) mod sys_read;
 pub(super) mod sys_rusage;
+pub(super) mod sys_sched;
 pub(super) mod sys_signal;
 pub(super) mod sys_sockets;
 pub(super) mod sys_stat;
@@ -70,6 +71,7 @@ pub(crate) use sys_link::{sys_linkat, sys_readlinkat, sys_renameat2, sys_symlink
 pub(crate) use sys_memfd_eventfd::{sys_eventfd2, sys_memfd_create};
 pub(crate) use sys_path::{sys_faccessat, sys_mkdirat, sys_unlinkat};
 pub(crate) use sys_rusage::{sys_getrusage, sys_prlimit64, sys_times};
+pub(crate) use sys_sched::{sys_sched_getaffinity, sys_sched_setaffinity};
 pub(crate) use sys_signal::{
     sys_kill, sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigsuspend,
     sys_sigaltstack, sys_tgkill,
