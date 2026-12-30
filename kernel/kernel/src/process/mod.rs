@@ -623,6 +623,11 @@ pub fn current_process() -> Option<Arc<Process>> {
     scheduler::current_thread_ref().process()
 }
 
+/// How many processes are alive: what `sysinfo(2)` reports as `procs`.
+pub fn process_count() -> usize {
+    PROCESS_MANAGER.try_get().map_or(0, |m| m.table.len())
+}
+
 /// Soft `RLIMIT_NOFILE` of the calling process, or `None` outside a process.
 ///
 /// `open`/`dup` consult this so a lowered descriptor limit is enforced rather
@@ -661,6 +666,13 @@ impl ProcessTable {
     /// `None` if the pid was absent.
     pub fn remove(&self, pid: Pid) -> Option<Arc<Process>> {
         self.table.irqsave_lock().remove(&pid)
+    }
+
+    /// How many processes the table currently holds. This is the number
+    /// `sysinfo(2)` reports as `procs`: every live process, the kernel's own
+    /// root included, the way Linux counts them.
+    pub fn len(&self) -> usize {
+        self.table.irqsave_lock().len()
     }
 }
 

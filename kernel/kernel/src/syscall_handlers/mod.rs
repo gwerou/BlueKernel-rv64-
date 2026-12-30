@@ -1885,6 +1885,12 @@ syscall_table! {
     // from it. riscv64 Linux has no `poll` number at all, so `ppoll` is the
     // one this table registers.
     (Ppoll, sys_ppoll),
+    // The filesystem's account of itself and the machine's: `df` reads statfs,
+    // `free` reads sysinfo, and a shell reads and writes the creation mask.
+    (Statfs, sys_statfs),
+    (Fstatfs, sys_fstatfs),
+    (Umask, sys_umask),
+    (Sysinfo, sys_sysinfo),
 }
 
 #[cfg(not(enable_syscall))]

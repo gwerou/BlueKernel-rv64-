@@ -1655,6 +1655,7 @@ pub fn fstat(fd: i32, buf: *mut Stat) -> c_int {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub struct Statfs {
     pub f_type: libc::c_ulong,
     pub f_bsize: libc::c_ulong,

@@ -101,6 +101,15 @@ pub fn do_openat(dirfd: i32, path: usize, flags: usize, mode: usize) -> isize {
         Err(errno) => return errno,
     };
     let native_flags = translate_open_flags(flags);
+    // A creating open is where `umask(2)` bites: the mode the caller asked for
+    // has the process's mask cleared out of it before the VFS sees it. A plain
+    // open of something that exists does not create anything and its mode is
+    // ignored by the VFS, so applying the mask there changes nothing.
+    let mode = if native_flags & libc::O_CREAT != 0 {
+        super::sys_fsinfo::apply_umask(mode)
+    } else {
+        mode
+    };
     super::super::vfs_syscalls::open(
         buffer.as_ptr() as *const libc::c_char,
         native_flags as libc::c_int,
