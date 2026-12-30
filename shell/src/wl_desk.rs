@@ -1126,7 +1126,7 @@ fn serve(
     comp: &mut Compositor<FbCanvas>,
     owner: u32,
 ) -> Option<(Peer, u32, u32)> {
-    let conn = Connection::new(stream.as_raw_fd());
+    let mut conn = Connection::new(stream.as_raw_fd());
     let mut objects = Objects::new();
     let mut framer = Framer::new();
     let mut surface = 0u32;
