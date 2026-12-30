@@ -424,6 +424,7 @@ if (filter_include(board_features, [ "user_shell" ]) != []) {
     crate_type = "bin"
     sources = [ "src/wl_term.rs" ]
     deps = [
+      "//libs/fbui:fbui",
       "//libs/libc",
       "//libs/librs:crt1",
       "//libs/librs:librs_swi",

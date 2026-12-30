@@ -368,10 +368,25 @@ impl Framer {
         conn: &Connection,
         fds: &mut [i32; MAX_RECEIVE_FDS],
     ) -> Option<(usize, usize)> {
+        self.fill_flags(conn, fds, 0)
+    }
+
+    /// [`fill`](Self::fill) with the receive flags passed through.
+    ///
+    /// A server that watches several clients cannot block on any one of them,
+    /// so it asks with [`crate::fd::DONTWAIT`] and reads `None` as "nothing yet"
+    /// rather than "gone": a peer that closed reports zero bytes instead.
+    pub fn fill_flags(
+        &mut self,
+        conn: &Connection,
+        fds: &mut [i32; MAX_RECEIVE_FDS],
+        flags: i32,
+    ) -> Option<(usize, usize)> {
         if self.len == self.buf.len() {
             return None;
         }
-        let (len, fd_count) = conn.receive(&mut self.buf[self.len..], fds)?;
+        let (len, fd_count) =
+            crate::fd::receive_flags(conn.fd(), &mut self.buf[self.len..], fds, flags)?;
         self.len += len;
         Some((len, fd_count))
     }
