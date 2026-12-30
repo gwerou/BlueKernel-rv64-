@@ -243,7 +243,7 @@ pub fn do_times(buf: usize) -> isize {
             return ret;
         }
     }
-    ns_to_ticks(elapsed)
+    ns_to_ticks(elapsed) as isize
 }
 
 pub(crate) mod sys_prlimit64 {
