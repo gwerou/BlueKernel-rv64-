@@ -1894,6 +1894,9 @@ syscall_table! {
     (Prlimit64, sys_prlimit64),
     (Getrusage, sys_getrusage),
     (Times, sys_times),
+    // `sched_yield(2)`: the native handler already yields the calling thread's
+    // slice; the same implementation serves the Linux number.
+    (SchedYield, sched_yield),
 }
 
 #[cfg(not(enable_syscall))]
@@ -1949,6 +1952,7 @@ mod linux_number_tests {
             GetPpid => Getppid,
             Kill => Kill,
             ExitThread => Exit,
+            SchedYield => SchedYield,
             SigAltStack => Sigaltstack,
             RtSigSuspend => RtSigsuspend,
             RtSigAction => RtSigaction,
