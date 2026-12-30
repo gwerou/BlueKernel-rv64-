@@ -18,6 +18,8 @@ pub use blueos_header::syscalls::NR::{
     Setsockopt, Shutdown, Socket,
 };
 use blueos_scal::bk_syscall;
+#[cfg(syscall_mode = "linux_abi")]
+use blueos_scal::LinuxSysno;
 use core::ffi::{c_int, c_size_t, c_ssize_t, c_void};
 
 #[inline]
@@ -139,7 +141,20 @@ pub unsafe extern "C" fn send(
     length: c_size_t,
     flags: c_int,
 ) -> c_ssize_t {
-    syscall_result(bk_syscall!(Send, socket, buffer, length, flags) as isize) as c_ssize_t
+    // Linux has no `send` number: it is `sendto` with a null destination.
+    #[cfg(syscall_mode = "linux_abi")]
+    let result = bk_syscall!(
+        LinuxSysno::Sendto as usize,
+        socket,
+        buffer,
+        length,
+        flags,
+        0usize,
+        0u32
+    ) as isize;
+    #[cfg(not(syscall_mode = "linux_abi"))]
+    let result = bk_syscall!(Send, socket, buffer, length, flags) as isize;
+    syscall_result(result) as c_ssize_t
 }
 
 /// Send message through socket
@@ -190,7 +205,20 @@ pub unsafe extern "C" fn recv(
     length: c_size_t,
     flags: c_int,
 ) -> c_ssize_t {
-    syscall_result(bk_syscall!(Recv, socket, buffer, length, flags) as isize) as c_ssize_t
+    // Linux has no `recv` number: it is `recvfrom` with no address buffer.
+    #[cfg(syscall_mode = "linux_abi")]
+    let result = bk_syscall!(
+        LinuxSysno::Recvfrom as usize,
+        socket,
+        buffer,
+        length,
+        flags,
+        0usize,
+        0usize
+    ) as isize;
+    #[cfg(not(syscall_mode = "linux_abi"))]
+    let result = bk_syscall!(Recv, socket, buffer, length, flags) as isize;
+    syscall_result(result) as c_ssize_t
 }
 
 /// Recv a message from a socket

@@ -633,8 +633,24 @@ impl Syscall for Sys {
         if fds.len() < 2 {
             return Err(Errno(libc::EINVAL));
         }
-        to_result(bk_syscall!(SocketPair, fds.as_mut_ptr(), domain, type_, protocol) as usize)
-            .map(|_| ())
+        #[cfg(syscall_mode = "linux_abi")]
+        {
+            // Linux `socketpair(domain, type, protocol, fds)` puts the output
+            // array last; the native call puts it first.
+            return to_result(bk_syscall!(
+                LinuxSysno::Socketpair as usize,
+                domain,
+                type_,
+                protocol,
+                fds.as_mut_ptr()
+            ) as usize)
+            .map(|_| ());
+        }
+        #[cfg(not(syscall_mode = "linux_abi"))]
+        {
+            to_result(bk_syscall!(SocketPair, fds.as_mut_ptr(), domain, type_, protocol) as usize)
+                .map(|_| ())
+        }
     }
     unsafe fn memfd_create(name: *const c_char, flags: c_int) -> Result<c_int> {
         to_result(bk_syscall!(MemfdCreate, name, flags) as usize).map(|fd| fd as c_int)
