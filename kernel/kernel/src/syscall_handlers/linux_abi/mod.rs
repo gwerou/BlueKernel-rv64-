@@ -36,7 +36,7 @@ pub(super) mod sys_power;
 pub(super) mod sys_read;
 pub(super) mod sys_rusage;
 pub(super) mod sys_signal;
-pub(super) mod sys_socket;
+pub(super) mod sys_sockets;
 pub(super) mod sys_stat;
 pub(super) mod sys_time;
 pub(super) mod sys_uname;
@@ -72,7 +72,7 @@ pub(crate) use sys_signal::{
     sys_kill, sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigsuspend,
     sys_sigaltstack, sys_tgkill,
 };
-pub(crate) use sys_socket::{
+pub(crate) use sys_sockets::{
     sys_accept, sys_bind, sys_connect, sys_listen, sys_recvfrom, sys_recvmsg, sys_sendmsg,
     sys_sendto, sys_shutdown, sys_socket, sys_socketpair,
 };
