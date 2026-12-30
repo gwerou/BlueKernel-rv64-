@@ -155,12 +155,14 @@ pub fn do_sysinfo(buf: usize) -> isize {
         Err(e) => return e.to_errno() as isize,
     };
     let memory = crate::allocator::memory_info();
-    let mut info = Sysinfo::default();
-    info.uptime = crate::time::now().as_secs() as i64;
-    info.totalram = memory.total as u64;
-    info.freeram = memory.total.saturating_sub(memory.used) as u64;
-    info.procs = crate::process::process_count() as u16;
-    info.mem_unit = 1;
+    let info = Sysinfo {
+        uptime: crate::time::now().as_secs() as i64,
+        totalram: memory.total as u64,
+        freeram: memory.total.saturating_sub(memory.used) as u64,
+        procs: crate::process::process_count() as u16,
+        mem_unit: 1,
+        ..Sysinfo::default()
+    };
     // SAFETY: `info` is a live `Sysinfo` and the view is its own bytes.
     let bytes = unsafe {
         core::slice::from_raw_parts(&info as *const Sysinfo as *const u8, size_of::<Sysinfo>())
