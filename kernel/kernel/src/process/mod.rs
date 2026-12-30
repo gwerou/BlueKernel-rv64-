@@ -625,7 +625,7 @@ pub fn current_process() -> Option<Arc<Process>> {
 
 /// How many processes are alive: what `sysinfo(2)` reports as `procs`.
 pub fn process_count() -> usize {
-    PROCESS_MANAGER.try_get().map_or(0, |m| m.table.len())
+    PROCESS_MANAGER.get().map_or(0, |m| m.table.len())
 }
 
 /// Soft `RLIMIT_NOFILE` of the calling process, or `None` outside a process.
