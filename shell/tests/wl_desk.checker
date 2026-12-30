@@ -36,9 +36,9 @@
 // COUNT: desk task 1 at [0-9]+,[0-9]+ 148x34 == 1
 // COUNT: desk task 2 at [0-9]+,[0-9]+ 148x34 == 1
 // COUNT: desk click [0-9]+,[0-9]+ task == 3
-// COUNT: desk task 0 task raise front 0 shown 3 == 1
+// COUNT: desk task 0 task raise front 2 shown 3 == 1
 // COUNT: desk task 0 task minimise front 1 shown 2 == 1
-// COUNT: desk task 0 task restore front 0 shown 3 == 1
+// COUNT: desk task 0 task restore front 2 shown 3 == 1
 // COUNT: desk grab [0-9]+ at [0-9]+,[0-9]+ == 1
 // COUNT: desk drag [0-9]+ to [0-9]+,[0-9]+ == 1
 // COUNT: desk drag [0-9]+ moved 1 == 1
