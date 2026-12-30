@@ -28,6 +28,18 @@ use blueos_header::syscalls::NR::{
     Write,
 };
 use blueos_scal::bk_syscall;
+
+// The Linux-ABI table has no `open`, `mkdir`, `unlink`, `poll`, `dup2` or
+// `getrlimit`; those calls exist only in the `*at`/`ppoll`/`dup3`/`prlimit64`
+// shapes. When librs is built for `linux_abi`, the methods that reach one of
+// those numbers issue the Linux call directly; the rest of the trait methods
+// go through `bk_syscall!`'s native-number translation.
+#[cfg(syscall_mode = "linux_abi")]
+use blueos_scal::LinuxSysno;
+#[cfg(syscall_mode = "linux_abi")]
+const AT_FDCWD: c_int = -100;
+#[cfg(syscall_mode = "linux_abi")]
+const AT_REMOVEDIR: c_int = 0x200;
 use libc::{
     c_char, c_int, c_uint, c_ulong, c_void, clockid_t, dev_t, mode_t, msghdr, off_t, size_t,
     sockaddr, socklen_t, ssize_t, statvfs, timespec, utsname,
@@ -132,30 +144,46 @@ impl Syscall for Sys {
         to_result(bk_syscall!(Read, fildes, buf.as_mut_ptr() as *mut c_void, buf.len()) as usize)
     }
     fn access(_path: CStr, _mode: c_int) -> Result<()> {
-        // The kernel has no access(2) syscall. Probe the same capability open(2)
-        // would use and close the probe fd immediately; X_OK degrades to an
-        // existence check because the VFS does not expose execute checks here.
-        // newlib's libc bindings do not expose the access mode constants.
-        const F_OK: c_int = 0;
-        const X_OK: c_int = 1;
-        const W_OK: c_int = 2;
-        const R_OK: c_int = 4;
-        const ACCESS_MASK: c_int = F_OK | R_OK | W_OK | X_OK;
-        if _mode & !ACCESS_MASK != 0 {
-            return Err(Errno(libc::EINVAL));
+        #[cfg(syscall_mode = "linux_abi")]
+        {
+            return to_result(unsafe {
+                bk_syscall!(
+                    LinuxSysno::Faccessat as usize,
+                    AT_FDCWD,
+                    _path.as_ptr(),
+                    _mode,
+                    0 as c_int
+                )
+            } as usize)
+            .map(|_| ());
         }
-        let write_only = _mode & W_OK != 0 && _mode & R_OK == 0;
-        let flags = if write_only {
-            libc::O_WRONLY
-        } else {
-            libc::O_RDONLY
-        };
-        let fd = bk_syscall!(Open, _path.as_ptr(), flags, 0 as mode_t) as c_int;
-        if fd < 0 {
-            return Err(Errno(-fd));
+        #[cfg(not(syscall_mode = "linux_abi"))]
+        {
+            // The kernel has no access(2) syscall. Probe the same capability open(2)
+            // would use and close the probe fd immediately; X_OK degrades to an
+            // existence check because the VFS does not expose execute checks here.
+            // newlib's libc bindings do not expose the access mode constants.
+            const F_OK: c_int = 0;
+            const X_OK: c_int = 1;
+            const W_OK: c_int = 2;
+            const R_OK: c_int = 4;
+            const ACCESS_MASK: c_int = F_OK | R_OK | W_OK | X_OK;
+            if _mode & !ACCESS_MASK != 0 {
+                return Err(Errno(libc::EINVAL));
+            }
+            let write_only = _mode & W_OK != 0 && _mode & R_OK == 0;
+            let flags = if write_only {
+                libc::O_WRONLY
+            } else {
+                libc::O_RDONLY
+            };
+            let fd = bk_syscall!(Open, _path.as_ptr(), flags, 0 as mode_t) as c_int;
+            if fd < 0 {
+                return Err(Errno(-fd));
+            }
+            let _ = bk_syscall!(Close, fd);
+            Ok(())
         }
-        let _ = bk_syscall!(Close, fd);
-        Ok(())
     }
     fn chdir(_path: CStr) -> Result<usize> {
         // blueos is not valid for this syscall now
@@ -171,9 +199,21 @@ impl Syscall for Sys {
         to_result(bk_syscall!(Fcntl, fildes, cmd, arg) as usize).map(|e| e as c_int)
     }
     fn getdents(fildes: c_int, buf: &mut [u8]) -> Result<usize> {
-        to_result(
-            bk_syscall!(GetDents, fildes, buf.as_mut_ptr() as *mut c_void, buf.len()) as usize,
-        )
+        #[cfg(syscall_mode = "linux_abi")]
+        {
+            return to_result(bk_syscall!(
+                LinuxSysno::Getdents64 as usize,
+                fildes,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len()
+            ) as usize);
+        }
+        #[cfg(not(syscall_mode = "linux_abi"))]
+        {
+            to_result(
+                bk_syscall!(GetDents, fildes, buf.as_mut_ptr() as *mut c_void, buf.len()) as usize,
+            )
+        }
     }
     fn fchmod(_fildes: c_int, _mode: mode_t) -> Result<()> {
         Err(Errno(libc::ENOSYS))
@@ -232,8 +272,25 @@ impl Syscall for Sys {
         Ok(())
     }
     fn link(path1: CStr, path2: CStr) -> Result<()> {
-        // blueos is not valid for this syscall now
-        to_result(bk_syscall!(Link, path1.as_ptr(), path2.as_ptr()) as usize).map(|_| ())
+        #[cfg(syscall_mode = "linux_abi")]
+        {
+            return to_result(unsafe {
+                bk_syscall!(
+                    LinuxSysno::Linkat as usize,
+                    AT_FDCWD,
+                    path1.as_ptr(),
+                    AT_FDCWD,
+                    path2.as_ptr(),
+                    0 as c_int
+                )
+            } as usize)
+            .map(|_| ());
+        }
+        #[cfg(not(syscall_mode = "linux_abi"))]
+        {
+            // blueos is not valid for this syscall now
+            to_result(bk_syscall!(Link, path1.as_ptr(), path2.as_ptr()) as usize).map(|_| ())
+        }
     }
     fn fsync(_fildes: c_int) -> Result<()> {
         // blueos is not valid for this syscall now
@@ -247,7 +304,26 @@ impl Syscall for Sys {
             .map(|fd| fd as c_int)
     }
     fn dup2(oldfd: c_int, newfd: c_int) -> Result<c_int> {
-        to_result(bk_syscall!(Dup2, oldfd, newfd) as usize).map(|fd| fd as c_int)
+        #[cfg(syscall_mode = "linux_abi")]
+        {
+            // `dup3` refuses `oldfd == newfd` with `EINVAL`; `dup2` is defined
+            // to return `newfd` unchanged in that case.
+            if oldfd == newfd {
+                return if oldfd < 0 {
+                    Err(Errno(libc::EBADF))
+                } else {
+                    Ok(newfd)
+                };
+            }
+            return to_result(
+                bk_syscall!(LinuxSysno::Dup3 as usize, oldfd, newfd, 0 as c_int) as usize,
+            )
+            .map(|fd| fd as c_int);
+        }
+        #[cfg(not(syscall_mode = "linux_abi"))]
+        {
+            to_result(bk_syscall!(Dup2, oldfd, newfd) as usize).map(|fd| fd as c_int)
+        }
     }
     unsafe fn uname(_utsname: *mut utsname) -> Result<()> {
         if _utsname.is_null() {
@@ -286,8 +362,20 @@ impl Syscall for Sys {
         Ok(())
     }
     fn open(path: CStr, oflag: c_int, mode: mode_t) -> c_int {
-        // blueos is not valid for this syscall now
-        bk_syscall!(Open, path.as_ptr(), oflag, mode) as c_int
+        #[cfg(syscall_mode = "linux_abi")]
+        {
+            return bk_syscall!(
+                LinuxSysno::Openat as usize,
+                AT_FDCWD,
+                path.as_ptr(),
+                oflag,
+                mode
+            ) as c_int;
+        }
+        #[cfg(not(syscall_mode = "linux_abi"))]
+        {
+            bk_syscall!(Open, path.as_ptr(), oflag, mode) as c_int
+        }
     }
 
     fn close(fildes: c_int) -> Result<()> {
@@ -298,15 +386,45 @@ impl Syscall for Sys {
         to_result(bk_syscall!(Statfs, _path.as_ptr(), _buf) as usize).map(|_| ())
     }
     fn mkdir(_path: CStr, _mode: mode_t) -> Result<()> {
-        // blueos is not valid for this syscall now
-        to_result(bk_syscall!(Mkdir, _path.as_ptr(), _mode) as usize).map(|_| ())
+        #[cfg(syscall_mode = "linux_abi")]
+        {
+            return to_result(unsafe {
+                bk_syscall!(
+                    LinuxSysno::Mkdirat as usize,
+                    AT_FDCWD,
+                    _path.as_ptr(),
+                    _mode
+                )
+            } as usize)
+            .map(|_| ());
+        }
+        #[cfg(not(syscall_mode = "linux_abi"))]
+        {
+            // blueos is not valid for this syscall now
+            to_result(bk_syscall!(Mkdir, _path.as_ptr(), _mode) as usize).map(|_| ())
+        }
     }
     fn mkfifo(_path: CStr, _mode: mode_t) -> Result<()> {
         Err(Errno(libc::ENOSYS))
     }
     fn rmdir(path: CStr) -> Result<()> {
-        // blueos is not valid for this syscall now
-        to_result(bk_syscall!(Rmdir, path.as_ptr()) as usize).map(|_| ())
+        #[cfg(syscall_mode = "linux_abi")]
+        {
+            return to_result(unsafe {
+                bk_syscall!(
+                    LinuxSysno::Unlinkat as usize,
+                    AT_FDCWD,
+                    path.as_ptr(),
+                    AT_REMOVEDIR
+                )
+            } as usize)
+            .map(|_| ());
+        }
+        #[cfg(not(syscall_mode = "linux_abi"))]
+        {
+            // blueos is not valid for this syscall now
+            to_result(bk_syscall!(Rmdir, path.as_ptr()) as usize).map(|_| ())
+        }
     }
     fn mknod(_path: CStr, _mode: mode_t, _dev: dev_t) -> Result<()> {
         Err(Errno(libc::ENOSYS))
@@ -338,34 +456,104 @@ impl Syscall for Sys {
         Err(Errno(libc::ENOSYS))
     }
     fn readlink(path: CStr, buf: &mut [u8]) -> Result<usize> {
-        to_result(bk_syscall!(
-            Readlink,
-            path.as_ptr(),
-            buf.as_mut_ptr() as *mut c_void,
-            buf.len()
-        ) as usize)
+        #[cfg(syscall_mode = "linux_abi")]
+        {
+            return to_result(unsafe {
+                bk_syscall!(
+                    LinuxSysno::Readlinkat as usize,
+                    AT_FDCWD,
+                    path.as_ptr(),
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len()
+                )
+            } as usize);
+        }
+        #[cfg(not(syscall_mode = "linux_abi"))]
+        {
+            to_result(bk_syscall!(
+                Readlink,
+                path.as_ptr(),
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len()
+            ) as usize)
+        }
     }
     fn lseek(fildes: c_int, offset: off_t, whence: c_int) -> off_t {
         // blueos is not valid for this syscall now
         bk_syscall!(Lseek, fildes, offset as usize, whence) as off_t
     }
     fn rename(oldpath: CStr, newpath: CStr) -> Result<()> {
-        to_result(bk_syscall!(Rename, oldpath.as_ptr(), newpath.as_ptr()) as usize).map(|_| ())
+        #[cfg(syscall_mode = "linux_abi")]
+        {
+            return to_result(unsafe {
+                bk_syscall!(
+                    LinuxSysno::Renameat2 as usize,
+                    AT_FDCWD,
+                    oldpath.as_ptr(),
+                    AT_FDCWD,
+                    newpath.as_ptr(),
+                    0 as c_uint
+                )
+            } as usize)
+            .map(|_| ());
+        }
+        #[cfg(not(syscall_mode = "linux_abi"))]
+        {
+            to_result(bk_syscall!(Rename, oldpath.as_ptr(), newpath.as_ptr()) as usize).map(|_| ())
+        }
     }
     fn unlink(_path: CStr) -> Result<()> {
-        // blueos is not valid for this syscall now
-        to_result(bk_syscall!(Unlink, _path.as_ptr()) as usize).map(|_| ())
+        #[cfg(syscall_mode = "linux_abi")]
+        {
+            return to_result(unsafe {
+                bk_syscall!(
+                    LinuxSysno::Unlinkat as usize,
+                    AT_FDCWD,
+                    _path.as_ptr(),
+                    0 as c_int
+                )
+            } as usize)
+            .map(|_| ());
+        }
+        #[cfg(not(syscall_mode = "linux_abi"))]
+        {
+            // blueos is not valid for this syscall now
+            to_result(bk_syscall!(Unlink, _path.as_ptr()) as usize).map(|_| ())
+        }
     }
     fn symlink(path1: CStr, path2: CStr) -> Result<()> {
-        to_result(bk_syscall!(Symlink, path1.as_ptr(), path2.as_ptr()) as usize).map(|_| ())
+        #[cfg(syscall_mode = "linux_abi")]
+        {
+            return to_result(unsafe {
+                bk_syscall!(
+                    LinuxSysno::Symlinkat as usize,
+                    path1.as_ptr(),
+                    AT_FDCWD,
+                    path2.as_ptr()
+                )
+            } as usize)
+            .map(|_| ());
+        }
+        #[cfg(not(syscall_mode = "linux_abi"))]
+        {
+            to_result(bk_syscall!(Symlink, path1.as_ptr(), path2.as_ptr()) as usize).map(|_| ())
+        }
     }
     fn sync() -> Result<()> {
         // blueos is not valid for this syscall now
         Ok(())
     }
     fn umask(mask: mode_t) -> mode_t {
-        // blueos is not valid for this syscall now
-        mask
+        // The Linux table implements `umask` against the process's `FsEnv`;
+        // the native table never had it, so there the call is a no-op.
+        #[cfg(syscall_mode = "linux_abi")]
+        {
+            return bk_syscall!(LinuxSysno::Umask as usize, mask) as mode_t;
+        }
+        #[cfg(not(syscall_mode = "linux_abi"))]
+        {
+            mask
+        }
     }
     unsafe fn mq_open(
         _name: *const c_char,

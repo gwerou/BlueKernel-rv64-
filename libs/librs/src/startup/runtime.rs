@@ -26,6 +26,8 @@ use blueos_header::{
     syscalls::NR::{ApplicationBeginExit, ApplicationFinishExit, ExitThread},
 };
 use blueos_scal::bk_syscall;
+#[cfg(syscall_mode = "linux_abi")]
+use blueos_scal::LinuxSysno;
 use core::{
     ffi::{c_char, c_int, c_ulong, c_void},
     mem, ptr,
@@ -173,6 +175,28 @@ pub extern "C" fn getauxval(key: c_ulong) -> c_ulong {
 /// The caller must be the main thread started by __libc_start_main. Children
 /// must have joined or detached and be able to finish without main running.
 /// No users of the image or this libc may exist outside the application group.
+#[cfg(syscall_mode = "linux_abi")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn exit(status: c_int) -> ! {
+    // Linux has no `ApplicationBeginExit`/`ApplicationFinishExit` pair: the
+    // process ends by tearing down its whole thread group with `exit_group`.
+    // atexit callbacks are the part of teardown librs itself owns, so run
+    // them first; anything still calling into the runtime afterwards is a
+    // bug that `exit_group` will cut short.
+    loop {
+        let callback = CALLBACKS.lock().pop();
+        let Some(callback) = callback else { break };
+        // SAFETY: only valid application callback pointers are registered.
+        unsafe { callback() };
+    }
+    drop(mem::take(&mut *CALLBACKS.lock()));
+    bk_syscall!(LinuxSysno::ExitGroup as usize, status);
+    loop {
+        bk_syscall!(LinuxSysno::ExitGroup as usize, status);
+    }
+}
+
+#[cfg(not(syscall_mode = "linux_abi"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn exit(status: c_int) -> ! {
     if EXITING.swap(true, Ordering::AcqRel) {

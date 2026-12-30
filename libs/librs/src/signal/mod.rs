@@ -97,6 +97,51 @@ unsafe extern "C" fn __sigreturn_trampoline() {
     }
 }
 
+/// `rt_sigaction`, with the extra `sigsetsize` argument the Linux ABI carries.
+fn rt_sigaction_call(sig: c_int, act: usize, oact: usize) -> isize {
+    #[cfg(syscall_mode = "linux_abi")]
+    {
+        return bk_syscall!(RtSigAction, sig, act, oact, 8usize) as isize;
+    }
+    #[cfg(not(syscall_mode = "linux_abi"))]
+    {
+        bk_syscall!(RtSigAction, sig, act, oact) as isize
+    }
+}
+
+fn rt_sigprocmask_call(how: c_int, set: usize, oset: usize) -> isize {
+    #[cfg(syscall_mode = "linux_abi")]
+    {
+        return bk_syscall!(RtSigProcmask, how, set, oset, 8usize) as isize;
+    }
+    #[cfg(not(syscall_mode = "linux_abi"))]
+    {
+        bk_syscall!(RtSigProcmask, how, set, oset) as isize
+    }
+}
+
+fn rt_sigpending_call(set: usize) -> isize {
+    #[cfg(syscall_mode = "linux_abi")]
+    {
+        return bk_syscall!(RtSigPending, set, 8usize) as isize;
+    }
+    #[cfg(not(syscall_mode = "linux_abi"))]
+    {
+        bk_syscall!(RtSigPending, set) as isize
+    }
+}
+
+fn rt_sigsuspend_call(set: usize) -> isize {
+    #[cfg(syscall_mode = "linux_abi")]
+    {
+        return bk_syscall!(RtSigSuspend, set, 8usize) as isize;
+    }
+    #[cfg(not(syscall_mode = "linux_abi"))]
+    {
+        bk_syscall!(RtSigSuspend, set) as isize
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kill(pid: pid_t, sig: c_int) -> c_int {
     syscall_result(bk_syscall!(Kill, pid, sig) as isize)
@@ -108,9 +153,7 @@ pub unsafe extern "C" fn sigaction(
     act: *const sigaction,
     oact: *mut sigaction,
 ) -> c_int {
-    syscall_result(
-        bk_syscall!(RtSigAction, sig, act as *const c_void, oact as *mut c_void) as isize,
-    )
+    syscall_result(rt_sigaction_call(sig, act as usize, oact as usize))
 }
 
 #[unsafe(no_mangle)]
@@ -199,7 +242,7 @@ pub extern "C" fn signal(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sigpending(set: *mut sigset_t) -> c_int {
-    syscall_result(bk_syscall!(RtSigPending, set) as isize)
+    syscall_result(rt_sigpending_call(set as usize))
 }
 
 #[unsafe(no_mangle)]
@@ -209,7 +252,7 @@ pub unsafe extern "C" fn sigprocmask(
     oset: *mut sigset_t,
 ) -> c_int {
     // only process posix standard signals
-    syscall_result(bk_syscall!(RtSigProcmask, how, set, oset) as isize)
+    syscall_result(rt_sigprocmask_call(how, set as usize, oset as usize))
 }
 
 #[unsafe(no_mangle)]
@@ -239,7 +282,7 @@ pub extern "C" fn sigqueue(pid: pid_t, sig: c_int, val: sigval) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sigsuspend(sigmask: *const sigset_t) -> c_int {
-    syscall_result(bk_syscall!(RtSigSuspend, sigmask) as isize)
+    syscall_result(rt_sigsuspend_call(sigmask as usize))
 }
 
 #[unsafe(no_mangle)]

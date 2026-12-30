@@ -195,8 +195,16 @@ pub mod syscalls {
                 x if x == NR::GetPpid as usize => 173, // getppid
                 x if x == NR::Kill as usize => 129,    // kill
                 x if x == NR::ExitThread as usize => 93, // exit (the thread)
-                x if x == NR::Wait4 as usize => 260,   // wait4
-                x if x == NR::Execve as usize => 221,  // execve
+                // Signals. The native table passes a `sigset_t` inline; the
+                // Linux calls carry an explicit `sigsetsize` argument instead.
+                // librs supplies it at the call sites under `linux_abi`.
+                x if x == NR::SigAltStack as usize => 132, // sigaltstack
+                x if x == NR::RtSigSuspend as usize => 133, // rt_sigsuspend
+                x if x == NR::RtSigAction as usize => 134, // rt_sigaction
+                x if x == NR::RtSigProcmask as usize => 135, // rt_sigprocmask
+                x if x == NR::RtSigPending as usize => 136, // rt_sigpending
+                x if x == NR::Wait4 as usize => 260,       // wait4
+                x if x == NR::Execve as usize => 221,      // execve
                 // Descriptors and files. Both tables use the same argument order
                 // and the same returned `-errno`, and the rv64 ABI's structs are
                 // the Linux ones.

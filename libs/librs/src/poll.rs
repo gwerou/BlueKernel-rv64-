@@ -16,7 +16,10 @@
 //! newlib adapter crate. The caller supplies the C-facing errno policy.
 
 use blueos_header::{syscalls::NR::Poll, PollFd};
+#[cfg(not(syscall_mode = "linux_abi"))]
 use blueos_scal::bk_syscall;
+#[cfg(syscall_mode = "linux_abi")]
+use blueos_scal::{bk_syscall, LinuxSysno};
 use libc::{c_int, c_void, nfds_t};
 
 pub const MAX_NFDS: usize = 64;
@@ -38,6 +41,27 @@ pub unsafe fn poll_raw(fds: *mut c_void, nfds: nfds_t, timeout: c_int) -> Result
         }
         slot.revents = 0;
     }
+    #[cfg(syscall_mode = "linux_abi")]
+    let ret = {
+        // Linux has no `poll` on rv64; `ppoll` takes an absolute-free
+        // `timespec` timeout (null = wait forever) and an optional sigmask.
+        let ts = libc::timespec {
+            tv_sec: (timeout / 1000) as _,
+            tv_nsec: ((timeout % 1000) as libc::c_long) * 1_000_000,
+        };
+        let ts_ptr: *const libc::timespec = if timeout < 0 { core::ptr::null() } else { &ts };
+        unsafe {
+            bk_syscall!(
+                LinuxSysno::Ppoll as usize,
+                staged.as_mut_ptr(),
+                count,
+                ts_ptr,
+                0usize,
+                0usize
+            ) as c_int
+        }
+    };
+    #[cfg(not(syscall_mode = "linux_abi"))]
     let ret = bk_syscall!(Poll, staged.as_mut_ptr(), count, timeout) as c_int;
     if ret < 0 {
         return Err(-ret);
