@@ -90,6 +90,19 @@ const DOCK_H: u32 = 64;
 /// The power button: the disc at the right end of the strip, and the menu it
 /// opens. A session has to have a way out that is not pulling the plug.
 const POWER_R: i32 = 15;
+
+/// How round a window corner is, and how far its shadow reaches: a shadow that
+/// stops dead at the frame reads as a border, not as depth.
+const FRAME_RADIUS: i32 = 10;
+const SHADOW_LAYERS: i32 = 5;
+const SHADOW_ALPHA: u32 = 132;
+
+/// The lighter tone at the top of the strip, and the line under a title bar.
+const DOCK_TOP: u32 = 0x0026_2f3e;
+const TITLE_EDGE: u32 = 0x0038_4456;
+
+/// The power menu's own radius.
+const MENU_RADIUS: i32 = 8;
 const MENU_W: i32 = 176;
 const MENU_H: i32 = 84;
 const MENU_ROW: i32 = 36;
@@ -652,14 +665,31 @@ fn blit(canvas: &mut FbCanvas, win: &Win, out_width: u32, out_height: u32) {
 /// client's own pixels are drawn into the body afterwards and must sit on top
 /// of it rather than under it.
 fn frame(canvas: &mut FbCanvas, win: &Win, out_width: u32, out_height: u32) {
-    let (bx, by, bw, bh) = bar(win, out_width, out_height);
-    let (x, y, width, height) = win.body(out_width, out_height);
-    shell::fill(
+    let (_, by, _, bh) = bar(win, out_width, out_height);
+    let (x, _, width, height) = win.body(out_width, out_height);
+    // The frame is a rounded slab with a shadow under it: the shadow is what
+    // tells a window apart from a panel of the wallpaper, and the round corner
+    // is what tells it apart from a dialog drawn in 1995.
+    let (left, top) = (x - 2, by - 2);
+    let (wide, tall) = (width + 4, height + bh + 4);
+    shell::shadow(
         canvas,
-        x - 2,
-        by - 2,
-        width + 4,
-        height + bh + 4,
+        left,
+        top,
+        wide,
+        tall,
+        FRAME_RADIUS,
+        SHADOW_LAYERS,
+        SHADOW_ALPHA,
+    );
+    shell::round(
+        canvas,
+        left,
+        top,
+        wide,
+        tall,
+        FRAME_RADIUS,
+        shell::CORNERS_ALL,
         shell::FRAME,
     );
 }
@@ -668,7 +698,19 @@ fn frame(canvas: &mut FbCanvas, win: &Win, out_width: u32, out_height: u32) {
 /// the chrome that belongs on top of the client's pixels.
 fn decorate(canvas: &mut FbCanvas, win: &Win, out_width: u32, out_height: u32) {
     let (bx, by, bw, bh) = bar(win, out_width, out_height);
-    shell::fill(canvas, bx, by, bw, bh, shell::TITLE);
+    // The bar shares the frame's top corners, and a hairline of a lighter tone
+    // under it separates the chrome from the pixels the program owns.
+    shell::round(
+        canvas,
+        bx,
+        by,
+        bw,
+        bh,
+        FRAME_RADIUS,
+        shell::CORNERS_TOP,
+        shell::TITLE,
+    );
+    shell::fill(canvas, bx, by + bh as i32 - 1, bw, 1, TITLE_EDGE);
     let radius = shell::BUTTON_R as i32;
     for action in Action::all() {
         let (cx, cy) = button(win, out_width, out_height, action);
@@ -683,7 +725,9 @@ fn decorate(canvas: &mut FbCanvas, win: &Win, out_width: u32, out_height: u32) {
 fn draw_dock(canvas: &mut FbCanvas, windows: &[Win], height: u32, hot: Hot, menu: bool) {
     let top = height - DOCK_H;
     let width = canvas.width();
-    shell::fill(canvas, 0, top as i32, width, DOCK_H, shell::DOCK);
+    // A strip that is a shade lighter at its top edge, so it reads as a surface
+    // in front of the wallpaper rather than a painted band.
+    shell::shade(canvas, 0, top as i32, width, DOCK_H, DOCK_TOP, shell::DOCK);
     shell::fill(canvas, 0, top as i32, width, 1, shell::DOCK_EDGE);
     // The way out: a disc at the right end of the strip, and the menu it opens.
     let (pcx, pcy) = power_centre(width, height);
@@ -694,8 +738,17 @@ fn draw_dock(canvas: &mut FbCanvas, windows: &[Win], height: u32, hot: Hot, menu
     text_centred(canvas, pcx, pcy - 4, shell::ICON_MARK, "P");
     if menu {
         let (mx, my, mw, mh) = menu_rect(width, height);
-        shell::fill(canvas, mx, my, mw as u32, mh as u32, MENU_BG);
-        shell::outline(canvas, mx, my, mw as u32, mh as u32, MENU_EDGE);
+        shell::shadow(canvas, mx, my, mw as u32, mh as u32, MENU_RADIUS, 5, 120);
+        shell::round(
+            canvas,
+            mx,
+            my,
+            mw as u32,
+            mh as u32,
+            MENU_RADIUS,
+            shell::CORNERS_ALL,
+            MENU_BG,
+        );
         for (index, action) in PowerAction::all().into_iter().enumerate() {
             let (rx, ry, rw, rh) = menu_row(index, width, height);
             if hot == Hot::Row(action) {

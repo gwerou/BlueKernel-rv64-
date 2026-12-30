@@ -404,15 +404,212 @@ pub fn outline<C: Canvas>(canvas: &mut C, x: i32, y: i32, width: u32, height: u3
     fill(canvas, x + width as i32 - 1, y, 1, height, pixel);
 }
 
-/// Draw a filled disc: the round buttons, where a square would be wrong.
-pub fn disc<C: Canvas>(canvas: &mut C, cx: i32, cy: i32, radius: i32, pixel: u32) {
-    let limit = radius * radius;
-    for dy in -radius..=radius {
-        for dx in -radius..=radius {
-            if dx * dx + dy * dy <= limit {
-                fill(canvas, cx + dx, cy + dy, 1, 1, pixel);
+/// Blend `over` onto `under`, both XRGB, with `alpha` 0..=255.
+pub fn blend(under: u32, over: u32, alpha: u32) -> u32 {
+    let a = alpha.min(255);
+    if a == 0 {
+        return under;
+    }
+    if a == 255 {
+        return over;
+    }
+    let mix = |bottom: u32, top: u32| {
+        (((bottom & 0xff) * (255 - a) + (top & 0xff) * a + 127) / 255) & 0xff
+    };
+    let red = mix(under >> 16, over >> 16);
+    let green = mix(under >> 8, over >> 8);
+    let blue = mix(under, over);
+    (red << 16) | (green << 8) | blue
+}
+
+/// One pixel blended over what is already there.
+pub fn blend_pixel<C: Canvas>(canvas: &mut C, x: i32, y: i32, pixel: u32, alpha: u32) {
+    let (width, height) = (canvas.width() as i32, canvas.height() as i32);
+    if x < 0 || y < 0 || x >= width || y >= height {
+        return;
+    }
+    let under = canvas.get(x as u32, y as u32);
+    canvas.put(x as u32, y as u32, blend(under, pixel, alpha));
+}
+
+/// Samples per axis when a curve becomes covered pixels: four by four is
+/// sixteen levels of grey, which is what a 7-pixel button needs to stop
+/// looking scalloped.
+const SAMPLES: i32 = 4;
+
+/// How much of one pixel a quarter circle covers, in 0..=16.
+///
+/// `dx`,`dy` are the pixel's offset inside the corner's `radius` square, and
+/// each sample sits on an eighth-pixel grid, so the whole test is integer and
+/// the kernel needs no floating point for it.
+fn circle_cover(dx: i32, dy: i32, radius: i32) -> u32 {
+    let mut covered = 0;
+    let edge = radius * 8;
+    for sy in 0..SAMPLES {
+        for sx in 0..SAMPLES {
+            let x = 8 * dx + 2 * sx + 1 - edge;
+            let y = 8 * dy + 2 * sy + 1 - edge;
+            if x * x + y * y <= edge * edge {
+                covered += 1;
             }
         }
+    }
+    covered
+}
+
+/// A filled disc whose edge is antialiased: the title bar's buttons and the
+/// dock's icons are small enough that a hard circle reads as a gear.
+pub fn disc<C: Canvas>(canvas: &mut C, cx: i32, cy: i32, radius: i32, pixel: u32) {
+    if radius <= 0 {
+        return;
+    }
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            let covered = circle_cover(dx + radius, dy + radius, radius);
+            if covered > 0 {
+                blend_pixel(canvas, cx + dx, cy + dy, pixel, covered * 255 / 16);
+            }
+        }
+    }
+}
+
+/// Corners of a rounded rectangle that are actually round.
+pub const CORNER_TOP_LEFT: u8 = 1;
+pub const CORNER_TOP_RIGHT: u8 = 2;
+pub const CORNER_BOTTOM_LEFT: u8 = 4;
+pub const CORNER_BOTTOM_RIGHT: u8 = 8;
+pub const CORNERS_TOP: u8 = CORNER_TOP_LEFT | CORNER_TOP_RIGHT;
+pub const CORNERS_ALL: u8 = CORNERS_TOP | CORNER_BOTTOM_LEFT | CORNER_BOTTOM_RIGHT;
+
+/// A rectangle whose chosen corners are quarter circles, blended with `alpha`
+/// and antialiased on the curve alone: square corners read as a 1995 dialog.
+pub fn round_blend<C: Canvas>(
+    canvas: &mut C,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    radius: i32,
+    corners: u8,
+    pixel: u32,
+    alpha: u32,
+) {
+    let (w, h) = (width as i32, height as i32);
+    if w <= 0 || h <= 0 || alpha == 0 {
+        return;
+    }
+    let r = radius.max(0).min(w.min(h) / 2);
+    if r == 0 {
+        for row in 0..h {
+            for column in 0..w {
+                blend_pixel(canvas, x + column, y + row, pixel, alpha);
+            }
+        }
+        return;
+    }
+    for dy in 0..h {
+        let top = corners & CORNERS_TOP != 0 && dy < r;
+        let bottom = corners & (CORNER_BOTTOM_LEFT | CORNER_BOTTOM_RIGHT) != 0 && dy >= h - r;
+        if !top && !bottom {
+            for column in 0..w {
+                blend_pixel(canvas, x + column, y + dy, pixel, alpha);
+            }
+            continue;
+        }
+        for dx in 0..w {
+            let corner = if top {
+                if corners & CORNER_TOP_LEFT != 0 && dx < r {
+                    Some((dx, dy))
+                } else if corners & CORNER_TOP_RIGHT != 0 && dx >= w - r {
+                    Some((w - dx - 1, dy))
+                } else {
+                    None
+                }
+            } else if corners & CORNER_BOTTOM_LEFT != 0 && dx < r {
+                Some((dx, h - dy - 1))
+            } else if corners & CORNER_BOTTOM_RIGHT != 0 && dx >= w - r {
+                Some((w - dx - 1, h - dy - 1))
+            } else {
+                None
+            };
+            let covered = match corner {
+                Some((cx, cy)) => circle_cover(cx, cy, r),
+                None => 16,
+            };
+            if covered > 0 {
+                blend_pixel(canvas, x + dx, y + dy, pixel, covered * alpha / 16);
+            }
+        }
+    }
+}
+
+/// A fully opaque rounded rectangle.
+pub fn round<C: Canvas>(
+    canvas: &mut C,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    radius: i32,
+    corners: u8,
+    pixel: u32,
+) {
+    round_blend(canvas, x, y, width, height, radius, corners, pixel, 255);
+}
+
+/// A vertical gradient: `top` at the first row, `bottom` at the last.
+pub fn shade<C: Canvas>(
+    canvas: &mut C,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    top: u32,
+    bottom: u32,
+) {
+    let rows = height.max(1);
+    for row in 0..rows {
+        let step = if rows <= 1 {
+            0
+        } else {
+            (row * 255) / (rows - 1)
+        };
+        fill(
+            canvas,
+            x,
+            y + row as i32,
+            width,
+            1,
+            blend(top, bottom, step),
+        );
+    }
+}
+
+/// A soft drop shadow behind a rounded rectangle: rings further out and
+/// fainter, drawn largest first, so the window looks lifted off the wallpaper.
+pub fn shadow<C: Canvas>(
+    canvas: &mut C,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    radius: i32,
+    layers: i32,
+    alpha: u32,
+) {
+    for layer in (1..=layers).rev() {
+        let grown = layer as u32;
+        round_blend(
+            canvas,
+            x - layer,
+            y - layer,
+            width + 2 * grown,
+            height + 2 * grown,
+            radius + layer,
+            CORNERS_ALL,
+            0x0000_0000,
+            alpha / (layer as u32 + 1),
+        );
     }
 }
 
