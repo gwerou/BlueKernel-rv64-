@@ -79,6 +79,10 @@ pub fn reset(action: Action) -> ! {
             unsafe { core::ptr::write_volatile(address, magic) };
         }
     }
+    // On an architecture with no finisher the command has nowhere to go; the
+    // halt below is the whole of what this kernel can do about it.
+    #[cfg(not(target_arch = "riscv64"))]
+    let _ = action;
     // A finisher that did not exist, or a halt: no further work is scheduled.
     loop {
         #[cfg(target_arch = "riscv64")]
