@@ -51,6 +51,11 @@
 // COUNT: term key 30 == 1
 // COUNT: term line a frame 1 == 1
 // COUNT: desk key echo 1 == 1
+// COUNT: desk pointer to 1 == 1
+// COUNT: term pointer 40 30 == 1
+// COUNT: desk pointer echo 1 == 1
+// COUNT: term click 272 == 1
+// COUNT: desk pointer click 1 == 1
 // COUNT: desk power off == 1
 // COUNT: desk power row 0 == 1
 // COUNT: desk power check -22 == 1

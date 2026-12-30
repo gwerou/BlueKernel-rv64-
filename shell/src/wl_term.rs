@@ -144,6 +144,11 @@ impl Line {
 struct Pressed {
     codes: [u32; KEYS_PER_READ],
     len: usize,
+    /// Where the pointer last was inside this window, in whole pixels: the
+    /// desktop sends `wl_fixed`, and the window is 320x200 of them.
+    at: Option<(i32, i32)>,
+    /// A button the desktop forwarded this round, or zero when there was none.
+    button: u32,
 }
 
 /// `CLOCK_MONOTONIC`, the clock a wait is measured on.
@@ -203,7 +208,7 @@ fn draw_text(mapping: *mut u8, x: i32, y: i32, pixel: u32, text: &str) {
 }
 
 /// Fill the pool: a dark margin, a diagonal, and a crosshair.
-fn fill(mapping: *mut u8, line: &Line) {
+fn fill(mapping: *mut u8, line: &Line, mark: Option<(i32, i32)>) {
     // A terminal is text on a dark ground, so the pattern is rectangles at the
     // rows text would occupy rather than a diagonal.
     for y in 0..HEIGHT as u32 {
@@ -233,6 +238,16 @@ fn fill(mapping: *mut u8, line: &Line) {
     // The typed line sits on the prompt row, to the right of the green bar: a
     // terminal with a cursor but no characters would be a picture of one.
     draw_text(mapping, 26, 28, 0x00d8_e8f4, line.text());
+    // Where the pointer is inside this window: a cross rather than an arrow,
+    // because the frame is 320x200 of its own pixels and an arrow that small
+    // is a dot. It is drawn here, in the client's own frame, so a pointer that
+    // reached the program is visible without the desktop's help.
+    if let Some((x, y)) = mark {
+        for step in -4i32..=4 {
+            put_pixel(mapping, x + step, y, 0x00f0_c060);
+            put_pixel(mapping, x, y + step, 0x00f0_c060);
+        }
+    }
 }
 
 /// Read what has arrived and dispatch every whole message it holds, recording
@@ -362,6 +377,7 @@ fn main() {
     // what it addresses them to, and creating one is the client's way of saying
     // it is ready to receive.
     let mut keyboard = 0u32;
+    let mut pointer = 0u32;
     if let Some(global) = globals.seat {
         let seat = objects.allocate().expect("id");
         client
@@ -389,8 +405,21 @@ fn main() {
             })
             .expect("keyboard object");
         keyboard = id;
+        // A pointer, so the desktop also knows where the clicks inside this
+        // window go.
+        let id = objects.allocate().expect("id");
+        client
+            .request(seat, 0, |w| w.object(id))
+            .expect("get_pointer");
+        objects
+            .insert(conn::Object {
+                id,
+                interface: &proto::WL_POINTER,
+            })
+            .expect("pointer object");
+        pointer = id;
         client.flush().expect("flush seat");
-        println!("wl term seat {seat} keyboard {id}");
+        println!("wl term seat {seat} keyboard {keyboard} pointer {pointer}");
     }
 
     // 3. A surface, a pool, a buffer, and one commit.
@@ -479,6 +508,7 @@ fn main() {
     // commit and replaces what that window shows, which is why nothing here
     // needs to know where the window is.
     let mut line = Line::default();
+    let mut mark = None;
     let mut frames = 0u32;
     loop {
         let mut fds = [0i32; conn::MAX_RECEIVE_FDS];
@@ -495,7 +525,30 @@ fn main() {
         let mut pressed = Pressed::default();
         while let Some(size) = framer.message().map(<[u8]>::len) {
             let mut handler = |pressed: &mut Pressed, _objects: &mut Objects, event: Event| {
-                if event.interface.map(|interface| interface.name) != Some("wl_keyboard") {
+                let Some(name) = event.interface.map(|interface| interface.name) else {
+                    return;
+                };
+                if name == "wl_pointer" {
+                    // `enter` is ("uoff", serial/surface/x/y) and `motion` is
+                    // ("uff", time/x/y): both end in the pair this needs.
+                    let (x, y) = match event.opcode {
+                        0 => (event.values.get(2), event.values.get(3)),
+                        2 => (event.values.get(1), event.values.get(2)),
+                        // `button`: serial, time, button, state.
+                        3 => {
+                            if let Some(Value::Uint(button)) = event.values.get(2) {
+                                pressed.button = *button;
+                            }
+                            return;
+                        }
+                        _ => return,
+                    };
+                    if let (Some(Value::Fixed(x)), Some(Value::Fixed(y))) = (x, y) {
+                        pressed.at = Some((x >> 8, y >> 8));
+                    }
+                    return;
+                }
+                if name != "wl_keyboard" {
                     return;
                 }
                 // `key`: serial, time, key, state. Only the press is news here;
@@ -525,7 +578,14 @@ fn main() {
             .expect("dispatch");
             framer.advance(size);
         }
-        let changed = pressed.len > 0;
+        let changed = pressed.len > 0 || pressed.at.is_some() || pressed.button != 0;
+        if let Some((x, y)) = pressed.at {
+            mark = Some((x, y));
+            println!("term pointer {x} {y}");
+        }
+        if pressed.button != 0 {
+            println!("term click {}", pressed.button);
+        }
         for index in 0..pressed.len {
             let code = pressed.codes[index];
             println!("term key {code}");
@@ -539,7 +599,7 @@ fn main() {
             }
         }
         if changed {
-            fill(mapping, &line);
+            fill(mapping, &line, mark);
             client
                 .request(surface, 1, |w| {
                     w.object(buffer)?;
