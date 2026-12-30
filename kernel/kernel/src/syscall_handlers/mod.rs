@@ -2004,6 +2004,7 @@ mod linux_number_tests {
             Close => Close,
             Lseek => Lseek,
             Fcntl => Fcntl,
+            Ioctl => Ioctl,
             FStat => Fstat,
             Statfs => Statfs,
             FStatfs => Fstatfs,
