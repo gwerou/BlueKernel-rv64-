@@ -224,6 +224,20 @@ pub mod syscalls {
                 x if x == NR::Chdir as usize => 49,     // chdir
                 x if x == NR::Getcwd as usize => 17,    // getcwd
                 x if x == NR::Mount as usize => 40,     // mount
+                // Sockets. Both tables take the same arguments; `send`/`recv`
+                // are absent because Linux spells them as `sendto`/`recvfrom`
+                // with a null address, and `socketpair` is absent because the
+                // native call puts `fds` first while Linux puts it last.
+                x if x == NR::Socket as usize => 198,  // socket
+                x if x == NR::Bind as usize => 200,    // bind
+                x if x == NR::Listen as usize => 201,  // listen
+                x if x == NR::Accept as usize => 202,  // accept
+                x if x == NR::Connect as usize => 203, // connect
+                x if x == NR::Sendto as usize => 206,  // sendto
+                x if x == NR::Recvfrom as usize => 207, // recvfrom
+                x if x == NR::Shutdown as usize => 210, // shutdown
+                x if x == NR::Sendmsg as usize => 211, // sendmsg
+                x if x == NR::Recvmsg as usize => 212, // recvmsg
                 // Memory.
                 x if x == NR::Mmap as usize => 222,     // mmap
                 x if x == NR::Munmap as usize => 215,   // munmap
