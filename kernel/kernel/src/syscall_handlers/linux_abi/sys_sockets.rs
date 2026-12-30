@@ -45,7 +45,7 @@ pub fn do_socket(domain: i32, type_: i32, protocol: i32) -> isize {
     }
     #[cfg(enable_net)]
     {
-        return net::socket(domain, type_, protocol) as isize;
+        net::socket(domain, type_, protocol) as isize
     }
     #[cfg(not(enable_net))]
     {
@@ -75,7 +75,7 @@ pub fn do_bind(fd: i32, addr: usize, len: u32) -> isize {
     }
     #[cfg(enable_net)]
     {
-        return net::bind(fd, addr as *const libc::sockaddr, len) as isize;
+        net::bind(fd, addr as *const libc::sockaddr, len) as isize
     }
     #[cfg(not(enable_net))]
     {
@@ -92,7 +92,7 @@ pub fn do_connect(fd: i32, addr: usize, len: u32) -> isize {
     }
     #[cfg(enable_net)]
     {
-        return net::connect(fd, addr as *const libc::sockaddr, len) as isize;
+        net::connect(fd, addr as *const libc::sockaddr, len) as isize
     }
     #[cfg(not(enable_net))]
     {
@@ -109,7 +109,7 @@ pub fn do_listen(fd: i32, backlog: i32) -> isize {
     }
     #[cfg(enable_net)]
     {
-        return net::listen(fd, backlog) as isize;
+        net::listen(fd, backlog) as isize
     }
     #[cfg(not(enable_net))]
     {
@@ -126,7 +126,7 @@ pub fn do_accept(fd: i32, addr: usize, len: usize) -> isize {
     }
     #[cfg(enable_net)]
     {
-        return net::accept(fd, addr as *mut libc::sockaddr, len as *mut u32) as isize;
+        net::accept(fd, addr as *mut libc::sockaddr, len as *mut u32) as isize
     }
     #[cfg(not(enable_net))]
     {
@@ -145,14 +145,14 @@ pub fn do_sendto(fd: i32, buf: usize, len: usize, flags: i32, addr: usize, addrl
     }
     #[cfg(enable_net)]
     {
-        return net::sendto(
+        net::sendto(
             fd,
             buf as *const core::ffi::c_void,
             len,
             flags,
             addr as *const libc::sockaddr,
             addrlen,
-        );
+        )
     }
     #[cfg(not(enable_net))]
     {
@@ -178,14 +178,14 @@ pub fn do_recvfrom(
     }
     #[cfg(enable_net)]
     {
-        return net::recvfrom(
+        net::recvfrom(
             fd,
             buf as *mut core::ffi::c_void,
             len,
             flags,
             addr as *mut libc::sockaddr,
             addrlen as *mut u32,
-        );
+        )
     }
     #[cfg(not(enable_net))]
     {
@@ -202,7 +202,7 @@ pub fn do_shutdown(fd: i32, how: i32) -> isize {
     }
     #[cfg(enable_net)]
     {
-        return net::shutdown(fd, how) as isize;
+        net::shutdown(fd, how) as isize
     }
     #[cfg(not(enable_net))]
     {
@@ -219,7 +219,7 @@ pub fn do_sendmsg(fd: i32, msg: usize, flags: i32) -> isize {
     }
     #[cfg(enable_net)]
     {
-        return net::sendmsg(fd, msg as *const libc::msghdr, flags);
+        net::sendmsg(fd, msg as *const libc::msghdr, flags)
     }
     #[cfg(not(enable_net))]
     {
@@ -236,7 +236,7 @@ pub fn do_recvmsg(fd: i32, msg: usize, flags: i32) -> isize {
     }
     #[cfg(enable_net)]
     {
-        return net::recvmsg(fd, msg as *mut libc::msghdr, flags);
+        net::recvmsg(fd, msg as *mut libc::msghdr, flags)
     }
     #[cfg(not(enable_net))]
     {
