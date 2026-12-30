@@ -1988,8 +1988,6 @@ mod linux_number_tests {
             Recvmsg => Recvmsg,
             MemfdCreate => MemfdCreate,
             EventFd => Eventfd2,
-            MemfdCreate => MemfdCreate,
-            EventFd => Eventfd2,
             SigAltStack => Sigaltstack,
             RtSigSuspend => RtSigsuspend,
             RtSigAction => RtSigaction,
