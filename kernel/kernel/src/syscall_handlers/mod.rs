@@ -1894,6 +1894,23 @@ syscall_table! {
     (Prlimit64, sys_prlimit64),
     (Getrusage, sys_getrusage),
     (Times, sys_times),
+    // Local sockets and the TCP stack. `AF_UNIX` descriptors (the Wayland
+    // connection, a client's `socketpair`) are ordinary VFS objects; the same
+    // VFS entry points stage raw user pointers through the calling process's
+    // page table, so the Linux numbers can call them directly. `send`/`recv`
+    // have no Linux numbers and are reached through `sendto`/`recvfrom` with a
+    // null address.
+    (Socket, sys_socket),
+    (Socketpair, sys_socketpair),
+    (Bind, sys_bind),
+    (Listen, sys_listen),
+    (Accept, sys_accept),
+    (Connect, sys_connect),
+    (Sendto, sys_sendto),
+    (Recvfrom, sys_recvfrom),
+    (Shutdown, sys_shutdown),
+    (Sendmsg, sys_sendmsg),
+    (Recvmsg, sys_recvmsg),
     // `sched_yield(2)`: the native handler already yields the calling thread's
     // slice; the same implementation serves the Linux number.
     (SchedYield, sched_yield),
@@ -1953,6 +1970,16 @@ mod linux_number_tests {
             Kill => Kill,
             ExitThread => Exit,
             SchedYield => SchedYield,
+            Socket => Socket,
+            Bind => Bind,
+            Listen => Listen,
+            Accept => Accept,
+            Connect => Connect,
+            Sendto => Sendto,
+            Recvfrom => Recvfrom,
+            Shutdown => Shutdown,
+            Sendmsg => Sendmsg,
+            Recvmsg => Recvmsg,
             SigAltStack => Sigaltstack,
             RtSigSuspend => RtSigsuspend,
             RtSigAction => RtSigaction,
@@ -1997,6 +2024,8 @@ mod linux_number_tests {
         assert_eq!(linux::number(NR::Dup2 as usize), linux::UNMAPPED);
         assert_eq!(linux::number(NR::CreateThread as usize), linux::UNMAPPED);
         assert_eq!(linux::number(NR::AtomicWait as usize), linux::UNMAPPED);
+        assert_eq!(linux::number(NR::Send as usize), linux::UNMAPPED);
+        assert_eq!(linux::number(NR::Recv as usize), linux::UNMAPPED);
         assert_eq!(linux::number(NR::Sysconf as usize), linux::UNMAPPED);
         assert_eq!(linux::number(NR::LastNR as usize), linux::UNMAPPED);
     }
