@@ -25,6 +25,8 @@ use crate::{
 
 use blueos_header::syscalls::NR::{Fcntl, Open};
 use blueos_scal::bk_syscall;
+#[cfg(syscall_mode = "linux_abi")]
+use blueos_scal::LinuxSysno;
 use libc::{
     c_char, c_int, c_long, c_ulonglong, mode_t, F_DUPFD, F_GETLK, F_SETFD, F_SETFL, F_SETLK,
     F_SETLKW, O_CREAT, O_TRUNC, O_WRONLY,
@@ -64,6 +66,17 @@ pub unsafe extern "C" fn open(path: *const c_char, oflag: c_int, mut __valist: .
     };
     // open syscall result not mapped in blueos or other os
     // just simply convert the result
+    #[cfg(syscall_mode = "linux_abi")]
+    let fd = unsafe {
+        bk_syscall!(
+            LinuxSysno::Openat as usize,
+            -100 as c_int,
+            path,
+            oflag,
+            mode
+        )
+    } as c_int;
+    #[cfg(not(syscall_mode = "linux_abi"))]
     let fd = bk_syscall!(Open, path, oflag, mode) as c_int;
     if fd < 0 {
         ERRNO.set(-fd);

@@ -58,6 +58,7 @@ build_rust("blueos_scal") {
   cfgs = [ syscall_mode_cfg ]
   if (syscall_mode == "linux_abi") {
     build_deps = [ ":gen_linux_syscalls" ]
+    deps += [ ":linux_syscalls" ]
   }
   if (syscall_mode == "dsc") {
     deps += [ "//kernel/kernel:blueos" ]
@@ -73,6 +74,7 @@ build_rust("blueos_scal_swi") {
   configs += [ "//build/boards/${board}:kernel_config" ]
   if (syscall_mode == "linux_abi") {
     cfgs = [ syscall_mode_cfg ]
+    deps += [ ":linux_syscalls" ]
   } else {
     cfgs = [ "syscall_mode=\"swi\"" ]
   }

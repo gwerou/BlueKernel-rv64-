@@ -31,6 +31,8 @@ use crate::{
 use alloc::vec::Vec;
 use blueos_header::syscalls::NR::{Lseek, Open};
 use blueos_scal::bk_syscall;
+#[cfg(syscall_mode = "linux_abi")]
+use blueos_scal::LinuxSysno;
 use core::{fmt, ops::Deref, ptr};
 use libc::{
     c_char, c_int, c_ulonglong, c_void, off_t, size_t, EINVAL, FD_CLOEXEC, F_GETFL, F_SETFD,
@@ -129,6 +131,17 @@ impl File {
     pub fn open(path: CStr, oflag: c_int) -> Result<Self, Errno> {
         // NOTE: just use blueos syscall, it's internal function
         // we won't adpat internal interface
+        #[cfg(syscall_mode = "linux_abi")]
+        let fd = unsafe {
+            bk_syscall!(
+                LinuxSysno::Openat as usize,
+                -100 as c_int,
+                path.as_ptr(),
+                oflag,
+                0
+            )
+        } as c_int;
+        #[cfg(not(syscall_mode = "linux_abi"))]
         let fd = bk_syscall!(Open, path.as_ptr(), oflag, 0) as c_int;
         if fd < 0 {
             return Err(Errno(fd));

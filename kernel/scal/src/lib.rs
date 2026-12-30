@@ -60,6 +60,12 @@ mod linux_abi {
 #[cfg(syscall_mode = "linux_abi")]
 pub use linux_abi::number as linux_number;
 
+/// The generated Linux syscall numbers, for callers that issue a Linux-only
+/// call directly (`bk_syscall!(LinuxSysno::Openat as usize, ...)`) — an
+/// integer argument to `bk_syscall!` is passed through untranslated.
+#[cfg(syscall_mode = "linux_abi")]
+pub use linux_syscalls::LinuxSysno;
+
 /// The number a `bk_syscall!` argument stands for: the native number itself in
 /// `swi`/`dsc`, the Linux equivalent in `linux_abi`.
 #[cfg(syscall_mode = "linux_abi")]
