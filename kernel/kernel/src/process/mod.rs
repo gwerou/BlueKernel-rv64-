@@ -625,7 +625,7 @@ pub fn current_process() -> Option<Arc<Process>> {
 
 /// How many processes are alive: what `sysinfo(2)` reports as `procs`.
 pub fn process_count() -> usize {
-    PROCESS_MANAGER.get().map_or(0, |m| m.table.len())
+    PROCESS_MANAGER.get().map_or(0, |m| m.table.count())
 }
 
 /// Soft `RLIMIT_NOFILE` of the calling process, or `None` outside a process.
@@ -671,7 +671,7 @@ impl ProcessTable {
     /// How many processes the table currently holds. This is the number
     /// `sysinfo(2)` reports as `procs`: every live process, the kernel's own
     /// root included, the way Linux counts them.
-    pub fn len(&self) -> usize {
+    pub fn count(&self) -> usize {
         self.table.irqsave_lock().len()
     }
 }
