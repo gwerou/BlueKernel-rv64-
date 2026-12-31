@@ -78,6 +78,50 @@ pub trait Canvas {
     fn put(&mut self, x: u32, y: u32, pixel: u32);
     /// Read one back, which is how a check compares a frame with its source.
     fn get(&self, x: u32, y: u32) -> u32;
+    /// Fill an axis-aligned rectangle, clipped to the surface. The default
+    /// keeps the per-pixel `put` path so every canvas can use it; a canvas
+    /// backed by linear memory overrides it with a row-wise store.
+    fn fill_rect(&mut self, x: i32, y: i32, width: u32, height: u32, pixel: u32) {
+        let (cw, ch) = (self.width() as i32, self.height() as i32);
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = x.saturating_add(width as i32).min(cw);
+        let y1 = y.saturating_add(height as i32).min(ch);
+        for row in y0..y1 {
+            for column in x0..x1 {
+                self.put(column as u32, row as u32, pixel);
+            }
+        }
+    }
+    /// Blend a flat colour over an axis-aligned rectangle with `alpha` 0..=255,
+    /// clipped to the surface. The default loops through `get`/`put`; a canvas
+    /// that knows its memory layout can blend a row at a time without the
+    /// trait call per pixel.
+    fn blend_rect(&mut self, x: i32, y: i32, width: u32, height: u32, pixel: u32, alpha: u32) {
+        let a = alpha.min(255);
+        if a == 0 || width == 0 || height == 0 {
+            return;
+        }
+        if a == 255 {
+            self.fill_rect(x, y, width, height, pixel);
+            return;
+        }
+        let (cw, ch) = (self.width() as i32, self.height() as i32);
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = x.saturating_add(width as i32).min(cw);
+        let y1 = y.saturating_add(height as i32).min(ch);
+        for row in y0..y1 {
+            for column in x0..x1 {
+                let under = self.get(column as u32, row as u32);
+                self.put(
+                    column as u32,
+                    row as u32,
+                    crate::shell::blend(under, pixel, a),
+                );
+            }
+        }
+    }
 }
 
 /// A client's pixel storage: a descriptor, its length, and the mapping of it.

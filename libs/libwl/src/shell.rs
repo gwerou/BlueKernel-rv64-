@@ -382,18 +382,7 @@ impl Shell {
 
 /// Fill a rectangle, clipped to the canvas.
 pub fn fill<C: Canvas>(canvas: &mut C, x: i32, y: i32, width: u32, height: u32, pixel: u32) {
-    let (cw, ch) = (canvas.width() as i32, canvas.height() as i32);
-    for row in y..y + height as i32 {
-        if row < 0 || row >= ch {
-            continue;
-        }
-        for column in x..x + width as i32 {
-            if column < 0 || column >= cw {
-                continue;
-            }
-            canvas.put(column as u32, row as u32, pixel);
-        }
-    }
+    canvas.fill_rect(x, y, width, height, pixel);
 }
 
 /// Draw a one-pixel border around a rectangle.
@@ -500,44 +489,52 @@ pub fn round_blend<C: Canvas>(
     }
     let r = radius.max(0).min(w.min(h) / 2);
     if r == 0 {
-        for row in 0..h {
-            for column in 0..w {
-                blend_pixel(canvas, x + column, y + row, pixel, alpha);
-            }
-        }
+        canvas.blend_rect(x, y, width, height, pixel, alpha);
         return;
     }
+    // Rows that do not touch a round corner are one flat span; only the corner
+    // squares need per-pixel coverage. This keeps a shadow or a rounded window
+    // frame to a handful of rectangle fills instead of tens of thousands of
+    // per-pixel get/put calls.
     for dy in 0..h {
         let top = corners & CORNERS_TOP != 0 && dy < r;
         let bottom = corners & (CORNER_BOTTOM_LEFT | CORNER_BOTTOM_RIGHT) != 0 && dy >= h - r;
         if !top && !bottom {
-            for column in 0..w {
-                blend_pixel(canvas, x + column, y + dy, pixel, alpha);
-            }
+            canvas.blend_rect(x, y + dy, width, 1, pixel, alpha);
             continue;
         }
-        for dx in 0..w {
-            let corner = if top {
-                if corners & CORNER_TOP_LEFT != 0 && dx < r {
-                    Some((dx, dy))
-                } else if corners & CORNER_TOP_RIGHT != 0 && dx >= w - r {
-                    Some((w - dx - 1, dy))
-                } else {
-                    None
+        let has_left = if top {
+            corners & CORNER_TOP_LEFT != 0
+        } else {
+            corners & CORNER_BOTTOM_LEFT != 0
+        };
+        let has_right = if top {
+            corners & CORNER_TOP_RIGHT != 0
+        } else {
+            corners & CORNER_BOTTOM_RIGHT != 0
+        };
+        let left = if has_left { r } else { 0 };
+        let right = if has_right { w - r } else { w };
+        if left > 0 {
+            for dx in 0..left.min(w) {
+                let cy = if top { dy } else { h - dy - 1 };
+                let covered = circle_cover(dx, cy, r);
+                if covered > 0 {
+                    blend_pixel(canvas, x + dx, y + dy, pixel, covered * alpha / 16);
                 }
-            } else if corners & CORNER_BOTTOM_LEFT != 0 && dx < r {
-                Some((dx, h - dy - 1))
-            } else if corners & CORNER_BOTTOM_RIGHT != 0 && dx >= w - r {
-                Some((w - dx - 1, h - dy - 1))
-            } else {
-                None
-            };
-            let covered = match corner {
-                Some((cx, cy)) => circle_cover(cx, cy, r),
-                None => 16,
-            };
-            if covered > 0 {
-                blend_pixel(canvas, x + dx, y + dy, pixel, covered * alpha / 16);
+            }
+        }
+        if right > left {
+            canvas.blend_rect(x + left, y + dy, (right - left) as u32, 1, pixel, alpha);
+        }
+        if has_right && right < w {
+            for dx in right.max(0)..w {
+                let lx = w - dx - 1;
+                let cy = if top { dy } else { h - dy - 1 };
+                let covered = circle_cover(lx, cy, r);
+                if covered > 0 {
+                    blend_pixel(canvas, x + dx, y + dy, pixel, covered * alpha / 16);
+                }
             }
         }
     }
