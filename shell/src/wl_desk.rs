@@ -414,6 +414,9 @@ struct FlushRect {
 }
 
 fn flush_rect(fd: i32, x: i32, y: i32, width: i32, height: i32) {
+    // Make the plain framebuffer stores visible to the device before the
+    // ioctl that transfers the rectangle to the host.
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     let mut rect = FlushRect {
         x: x as u32,
         y: y as u32,
@@ -447,12 +450,87 @@ impl Canvas for FbCanvas {
 
     fn put(&mut self, x: u32, y: u32, pixel: u32) {
         let at = (y * self.stride + x) as usize;
-        unsafe { core::ptr::write_volatile(self.base.add(at), pixel) };
+        unsafe { core::ptr::write(self.base.add(at), pixel) };
     }
 
     fn get(&self, x: u32, y: u32) -> u32 {
         let at = (y * self.stride + x) as usize;
-        unsafe { core::ptr::read_volatile(self.base.add(at)) }
+        unsafe { core::ptr::read(self.base.add(at)) }
+    }
+
+    /// A flat rectangle straight into the mapped scanout, one row at a time:
+    /// a wallpaper repaint and a dock strip are big opaque fills, and going
+    /// through `put` per pixel made each one a call plus a volatile store.
+    fn fill_rect(&mut self, x: i32, y: i32, width: u32, height: u32, pixel: u32) {
+        let x0 = x.max(0) as u32;
+        let y0 = y.max(0) as u32;
+        let x1 = (x as i64 + width as i64).min(self.width as i64).max(0) as u32;
+        let y1 = (y as i64 + height as i64).min(self.height as i64).max(0) as u32;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let count = (x1 - x0) as usize;
+        for row in y0..y1 {
+            let start = (row * self.stride + x0) as usize;
+            let dst = unsafe { self.base.add(start) };
+            let mut index = 0usize;
+            // Two pixels per 64-bit store when the row is aligned to eight
+            // bytes, then a scalar tail.
+            if (dst as usize) & 4 != 0 {
+                unsafe { core::ptr::write(dst, pixel) };
+                index = 1;
+            }
+            let pairs = (count - index) / 2;
+            if pairs > 0 {
+                let packed = (pixel as u64) | ((pixel as u64) << 32);
+                unsafe {
+                    let words =
+                        core::ptr::slice_from_raw_parts_mut(dst.add(index).cast::<u64>(), pairs);
+                    (*words).fill(packed);
+                }
+                index += pairs * 2;
+            }
+            while index < count {
+                unsafe { core::ptr::write(dst.add(index), pixel) };
+                index += 1;
+            }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Blend a flat translucent rectangle (window shadows, hover tints) with
+    /// the alpha factor computed once and raw reads/writes to the scanout.
+    fn blend_rect(&mut self, x: i32, y: i32, width: u32, height: u32, pixel: u32, alpha: u32) {
+        let a = alpha.min(255);
+        if a == 0 || width == 0 || height == 0 {
+            return;
+        }
+        if a == 255 {
+            self.fill_rect(x, y, width, height, pixel);
+            return;
+        }
+        let x0 = x.max(0) as u32;
+        let y0 = y.max(0) as u32;
+        let x1 = (x as i64 + width as i64).min(self.width as i64).max(0) as u32;
+        let y1 = (y as i64 + height as i64).min(self.height as i64).max(0) as u32;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let inv = 255 - a;
+        let mix = |bottom: u32, top: u32| -> u32 {
+            (((bottom & 0xff) * inv + (top & 0xff) * a + 127) / 255) & 0xff
+        };
+        for row in y0..y1 {
+            for column in x0..x1 {
+                let at = (row * self.stride + column) as usize;
+                let under = unsafe { core::ptr::read(self.base.add(at)) };
+                let out = (mix(under >> 16, pixel >> 16) << 16)
+                    | (mix(under >> 8, pixel >> 8) << 8)
+                    | mix(under, pixel);
+                unsafe { core::ptr::write(self.base.add(at), out) };
+            }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -631,10 +709,31 @@ fn button(win: &Win, out_width: u32, out_height: u32, action: Action) -> (i32, i
 
 /// Copy the pixels of a rectangle out of the canvas.
 fn snapshot(canvas: &FbCanvas, x: i32, y: i32, width: u32, height: u32) -> Vec<u32> {
-    let mut face = Vec::with_capacity((width * height) as usize);
-    for row in 0..height {
-        for column in 0..width {
-            face.push(canvas.get((x + column as i32) as u32, (y + row as i32) as u32));
+    let mut face = vec![0u32; (width * height) as usize];
+    if width == 0 || height == 0 {
+        return face;
+    }
+    let x0 = x.max(0) as u32;
+    let y0 = y.max(0) as u32;
+    let x1 = (x as i64 + width as i64).min(canvas.width as i64).max(0) as u32;
+    let y1 = (y as i64 + height as i64).min(canvas.height as i64).max(0) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return face;
+    }
+    let copy_w = (x1 - x0) as usize;
+    for row in y0..y1 {
+        let src_at = (row * canvas.stride + x0) as usize;
+        let dst_row = (row as i64 - y as i64) as usize;
+        let dst_col = (x0 as i64 - x as i64) as usize;
+        let dst_at = dst_row * width as usize + dst_col;
+        // SAFETY: both ranges were clipped to the scanout and to `face`, which
+        // is `width * height` words.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                canvas.base.add(src_at),
+                face.as_mut_ptr().add(dst_at),
+                copy_w,
+            );
         }
     }
     face
@@ -648,17 +747,63 @@ fn blit(canvas: &mut FbCanvas, win: &Win, out_width: u32, out_height: u32) {
     if width == 0 || height == 0 || win.width == 0 || win.height == 0 {
         return;
     }
-    for row in 0..height {
-        let source_row = (row as u64 * win.height as u64 / height.max(1) as u64) as u32;
-        for column in 0..width {
-            let source_column = (column as u64 * win.width as u64 / width.max(1) as u64) as u32;
-            let at = (source_row * win.width + source_column) as usize;
-            let Some(pixel) = win.face.get(at) else {
+    let x0 = x.max(0) as u32;
+    let y0 = y.max(0) as u32;
+    let x1 = (x as i64 + width as i64).min(canvas.width as i64).max(0) as u32;
+    let y1 = (y as i64 + height as i64).min(canvas.height as i64).max(0) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let dst_w = canvas.width;
+    let stride = canvas.stride;
+    let base = canvas.base;
+    if width == win.width
+        && height == win.height
+        && win.face.len() == (win.width * win.height) as usize
+    {
+        // Unscaled body (the usual window): copy whole rows, clipped to the
+        // scanout, instead of indexing pixel by pixel.
+        for dest_row in y0..y1 {
+            let row = (dest_row as i64 - y as i64) as u32;
+            let src_col = (x0 as i64 - x as i64) as u32;
+            let src_at = row as usize * win.width as usize + src_col as usize;
+            let dst_at = (dest_row * stride + x0) as usize;
+            // SAFETY: `row < height == win.height`, the horizontal span lies
+            // inside `width == win.width`, and `dest` is clipped to the panel.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    win.face.as_ptr().add(src_at),
+                    base.add(dst_at),
+                    (x1 - x0) as usize,
+                );
+            }
+        }
+        return;
+    }
+    // Scaled body (maximised): map every source column once, then walk rows
+    // with only a multiply per row instead of two 64-bit divisions per pixel.
+    let mut columns = vec![0u32; width as usize];
+    for (column, slot) in columns.iter_mut().enumerate() {
+        *slot = (column as u64 * win.width as u64 / width as u64) as u32;
+    }
+    let face = &win.face;
+    for dest_row in y0..y1 {
+        let row = (dest_row as i64 - y as i64) as u32;
+        let source_row = (row as u64 * win.height as u64 / height as u64) as usize;
+        let row_base = source_row * win.width as usize;
+        let dst_base = (dest_row * stride) as usize;
+        for dest_col in x0..x1 {
+            let column = (dest_col as i64 - x as i64) as usize;
+            let source_column = columns[column] as usize;
+            let Some(pixel) = face.get(row_base + source_column) else {
                 continue;
             };
-            canvas.put((x + column as i32) as u32, (y + row as i32) as u32, *pixel);
+            // SAFETY: `dest_col < dst_w == canvas.width` and `dest_row <
+            // canvas.height`; the row step is the mapped stride.
+            unsafe { core::ptr::write(base.add(dst_base + dest_col as usize), *pixel) };
         }
     }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// Draw the outer rectangle a window wears. This goes down first, because the
