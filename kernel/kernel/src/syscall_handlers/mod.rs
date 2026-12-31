@@ -1775,6 +1775,8 @@ syscall_table! {
     // space.
     (ExitGroup, sys_exit_group),
     (Mmap, mmap),
+    // Page permissions: librs/CRT relies on mprotect for relro and guard pages.
+    (Mprotect, mprotect),
     (Getrandom, getrandom),
     (Brk, sys_brk),
     (Munmap, sys_munmap),
