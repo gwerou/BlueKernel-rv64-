@@ -40,6 +40,7 @@ extern crate rsrt;
 pub mod c_str;
 pub mod ctype;
 pub mod direct;
+pub mod epoll;
 pub mod errno;
 pub mod fcntl;
 pub mod io;

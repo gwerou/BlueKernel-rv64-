@@ -18,6 +18,7 @@ pub(super) mod futex;
 pub(super) mod sys_brk;
 pub(super) mod sys_close;
 pub(super) mod sys_cwd;
+pub(super) mod sys_epoll;
 pub(super) mod sys_exec;
 pub(super) mod sys_exit;
 pub(super) mod sys_fd;
@@ -53,6 +54,7 @@ pub(crate) use futex::sys_futex;
 // Four identity calls share one module because they answer from one piece of
 // state; the table wants one entry point per number, so the inner modules are
 // what it names.
+pub(crate) use sys_epoll::{sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait};
 pub(crate) use sys_identity::{
     sys_getegid, sys_geteuid, sys_getgid, sys_getgroups, sys_getpid, sys_getppid, sys_gettid,
     sys_getuid, sys_set_robust_list, sys_set_tid_address,

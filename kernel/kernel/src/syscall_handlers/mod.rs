@@ -1928,6 +1928,11 @@ syscall_table! {
     // (`sched_getaffinity`) before sizing its thread pools.
     (SchedGetaffinity, sys_sched_getaffinity),
     (SchedSetaffinity, sys_sched_setaffinity),
+    // Readiness sets for event loops: create an epoll descriptor, manage its
+    // watch list, and wait for a watch to become ready.
+    (EpollCreate1, sys_epoll_create1),
+    (EpollCtl, sys_epoll_ctl),
+    (EpollPwait, sys_epoll_pwait),
 }
 
 #[cfg(not(enable_syscall))]

@@ -598,7 +598,44 @@ const _: [(); 8] = [(); mem::size_of::<crate::off_t>()];
 #[cfg(all(target_os = "blueos", target_pointer_width = "64"))]
 const _: [(); 8] = [(); mem::size_of::<crate::clockid_t>()];
 
+/// `struct epoll_event` as the Linux ABI lays it out on LP64: a 32-bit mask,
+/// 32 bits of padding and a 64-bit caller tag.
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct epoll_event {
+    pub events: u32,
+    pub data: u64,
+}
+
+pub const EPOLLIN: c_int = 0x001;
+pub const EPOLLPRI: c_int = 0x002;
+pub const EPOLLOUT: c_int = 0x004;
+pub const EPOLLERR: c_int = 0x008;
+pub const EPOLLHUP: c_int = 0x010;
+pub const EPOLLRDHUP: c_int = 0x2000;
+pub const EPOLLONESHOT: c_int = 0x4000_0000u32 as c_int;
+pub const EPOLLET: c_int = 0x8000_0000u32 as c_int;
+pub const EPOLL_CLOEXEC: c_int = 0x80000;
+pub const EPOLL_CTL_ADD: c_int = 1;
+pub const EPOLL_CTL_DEL: c_int = 2;
+pub const EPOLL_CTL_MOD: c_int = 3;
+
 extern "C" {
+    pub fn epoll_create1(flags: c_int) -> c_int;
+    pub fn epoll_ctl(epfd: c_int, op: c_int, fd: c_int, event: *mut epoll_event) -> c_int;
+    pub fn epoll_wait(
+        epfd: c_int,
+        events: *mut epoll_event,
+        maxevents: c_int,
+        timeout: c_int,
+    ) -> c_int;
+    pub fn epoll_pwait(
+        epfd: c_int,
+        events: *mut epoll_event,
+        maxevents: c_int,
+        timeout: c_int,
+        sigmask: *const c_void,
+    ) -> c_int;
     pub fn futimens(fd: c_int, times: *const timespec) -> c_int;
     pub fn utimensat(
         dirfd: c_int,
