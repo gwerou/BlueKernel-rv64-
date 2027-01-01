@@ -601,7 +601,7 @@ const _: [(); 8] = [(); mem::size_of::<crate::clockid_t>()];
 /// `struct epoll_event` as the Linux ABI lays it out on LP64: a 32-bit mask,
 /// 32 bits of padding and a 64-bit caller tag.
 #[repr(C)]
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Default, Debug)]
 pub struct epoll_event {
     pub events: u32,
     pub data: u64,
