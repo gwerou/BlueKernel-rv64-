@@ -30,7 +30,8 @@
 //! refused instead of silently accepted.
 
 use super::vfs_syscalls;
-use crate::mm::user_access;
+use crate::{devices::framebuffer::FramebufferCursor, mm::user_access};
+use alloc::vec;
 use libc::c_int;
 
 /// `fb_fix_screeninfo` is 80 bytes on BlueOS' LP64 userland as well as the
@@ -42,10 +43,18 @@ pub const FBIOPUT_VSCREENINFO: u32 = 0x4601;
 pub const FBIOPAN_DISPLAY: u32 = 0x4606;
 /// BlueKernel extension: transfer/flush one changed visible-frame rectangle.
 pub const BKFBIO_FLUSH_RECT: u32 = 0x46F0;
+/// BlueKernel extension: install a hardware cursor plane image.
+pub const BKFBIO_SET_CURSOR: u32 = 0x46F1;
+/// BlueKernel extension: move the hardware cursor plane.
+pub const BKFBIO_MOVE_CURSOR: u32 = 0x46F2;
 
 const FIXED_LEN: usize = 80;
 const VAR_LEN: usize = 160;
 const RECT_LEN: usize = 16;
+const CURSOR_POS_LEN: usize = 8;
+/// virtio-gpu's cursor plane is a fixed 64x64 ARGB image.
+const CURSOR_SIZE: usize = 64;
+const CURSOR_BYTES: usize = CURSOR_SIZE * CURSOR_SIZE * 4;
 
 /// Bytes staged for one request: the larger of the two fbdev structs.
 #[repr(C, align(8))]
@@ -60,6 +69,8 @@ pub const fn is_framebuffer_request(cmd: u32) -> bool {
             | FBIOPUT_VSCREENINFO
             | FBIOPAN_DISPLAY
             | BKFBIO_FLUSH_RECT
+            | BKFBIO_SET_CURSOR
+            | BKFBIO_MOVE_CURSOR
     )
 }
 
@@ -70,11 +81,15 @@ pub const fn is_framebuffer_request(cmd: u32) -> bool {
 /// paths already report.
 pub fn dispatch(root: usize, fd: c_int, request: u64, arg: usize) -> isize {
     let cmd = request as u32;
+    if cmd == BKFBIO_SET_CURSOR {
+        return dispatch_set_cursor(root, fd, request, arg);
+    }
     let (len, direction) = match cmd {
         FBIOGET_FSCREENINFO => (FIXED_LEN, Direction::Out),
         FBIOGET_VSCREENINFO => (VAR_LEN, Direction::Out),
         FBIOPUT_VSCREENINFO | FBIOPAN_DISPLAY => (VAR_LEN, Direction::In),
         BKFBIO_FLUSH_RECT => (RECT_LEN, Direction::In),
+        BKFBIO_MOVE_CURSOR => (CURSOR_POS_LEN, Direction::In),
         _ => return -libc::EINVAL as isize,
     };
     if arg == 0 {
@@ -107,6 +122,41 @@ pub fn dispatch(root: usize, fd: c_int, request: u64, arg: usize) -> isize {
         return e.to_errno() as isize;
     }
     0
+}
+
+/// Stage a cursor image in two copies: the header, then the `pixels` buffer it
+/// points at. The header handed to the driver carries a kernel pointer to the
+/// staged pixels, so the driver never touches user memory.
+fn dispatch_set_cursor(root: usize, fd: c_int, request: u64, arg: usize) -> isize {
+    if arg == 0 {
+        return -libc::EFAULT as isize;
+    }
+    let mut header = FramebufferCursor::default();
+    let header_bytes = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&mut header as *mut FramebufferCursor).cast::<u8>(),
+            core::mem::size_of::<FramebufferCursor>(),
+        )
+    };
+    if let Err(e) = user_access::copy_from_user(root, header_bytes, arg) {
+        return e.to_errno() as isize;
+    }
+    if header.width as usize != CURSOR_SIZE
+        || header.height as usize != CURSOR_SIZE
+        || header.hot_x as usize >= CURSOR_SIZE
+        || header.hot_y as usize >= CURSOR_SIZE
+        || header.pixels == 0
+    {
+        return -libc::EINVAL as isize;
+    }
+    let mut image = vec![0u8; CURSOR_BYTES];
+    if let Err(e) = user_access::copy_from_user(root, &mut image, header.pixels) {
+        return e.to_errno() as isize;
+    }
+    let mut staged = header;
+    staged.pixels = image.as_ptr() as usize;
+    let ptr: *mut core::ffi::c_void = (&mut staged as *mut FramebufferCursor).cast();
+    vfs_syscalls::ioctl(fd, request, ptr) as isize
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

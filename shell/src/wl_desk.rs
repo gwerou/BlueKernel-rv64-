@@ -136,6 +136,30 @@ const CURSOR_W: i32 = 13;
 const CURSOR_H: i32 = 19;
 const CURSOR_FILL: u32 = 0x00f4_f8fc;
 const CURSOR_EDGE: u32 = 0x0018_1c24;
+/// virtio-gpu's hardware cursor plane is a fixed 64x64 ARGB bitmap.
+const HW_CURSOR_SIZE: u32 = 64;
+/// The arrow rows, most significant bit first, with their lit width.
+const ARROW: [(u16, u8); 19] = [
+    (0b1000_0000_0000, 1),
+    (0b1100_0000_0000, 2),
+    (0b1110_0000_0000, 3),
+    (0b1111_0000_0000, 4),
+    (0b1111_1000_0000, 5),
+    (0b1111_1100_0000, 6),
+    (0b1111_1110_0000, 7),
+    (0b1111_1111_0000, 8),
+    (0b1111_1111_1000, 9),
+    (0b1111_1111_1100, 10),
+    (0b1111_1111_1110, 11),
+    (0b1111_1111_0000, 8),
+    (0b1111_0111_0000, 7),
+    (0b1110_0011_1000, 7),
+    (0b1100_0011_1000, 7),
+    (0b1000_0001_1100, 6),
+    (0b0000_0001_1100, 6),
+    (0b0000_0000_1100, 4),
+    (0b0000_0000_0100, 3),
+];
 
 /// Whether this image is the self-test build: the same desktop, opening both
 /// dock applications without a pointer so a check can read what a person sees.
@@ -1143,9 +1167,70 @@ fn hot(windows: &[Win], width: u32, height: u32, x: i32, y: i32, menu: bool) -> 
     }
 }
 
+/// `BKFBIO_SET_CURSOR` argument: where the cursor image starts, its size, the
+/// pointer hotspot inside it, and the ARGB pixels (little-endian `0xAARRGGBB`).
+#[repr(C)]
+struct CursorImage {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    hot_x: u32,
+    hot_y: u32,
+    pixels: *const u32,
+}
+
+/// `BKFBIO_MOVE_CURSOR` argument: the pointer hotspot in panel coordinates.
+#[repr(C)]
+struct CursorPosition {
+    x: i32,
+    y: i32,
+}
+
+/// Paint the arrow into a transparent 64x64 ARGB plane image, the same shape
+/// the software cursor draws, with its hotspot at `0,0`.
+fn hw_cursor_image() -> Vec<u32> {
+    let size = (HW_CURSOR_SIZE * HW_CURSOR_SIZE) as usize;
+    let mut pixels = vec![0u32; size];
+    let mut put = |x: i32, y: i32, pixel: u32| {
+        if x >= 0 && y >= 0 && x < HW_CURSOR_SIZE as i32 && y < HW_CURSOR_SIZE as i32 {
+            pixels[(y as u32 * HW_CURSOR_SIZE + x as u32) as usize] = pixel;
+        }
+    };
+    for &(dx, dy) in &[
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (1, 1),
+        (-1, 1),
+        (1, -1),
+    ] {
+        for (row, &(bits, width)) in ARROW.iter().enumerate() {
+            for column in 0..width as i32 {
+                if bits & (1 << (11 - column)) != 0 {
+                    put(dx + column, dy + row as i32, CURSOR_EDGE | 0xff00_0000);
+                }
+            }
+        }
+    }
+    for (row, &(bits, width)) in ARROW.iter().enumerate() {
+        for column in 0..width as i32 {
+            if bits & (1 << (11 - column)) != 0 {
+                put(column, row as i32, CURSOR_FILL | 0xff00_0000);
+            }
+        }
+    }
+    pixels
+}
+
 /// The pointer as the panel draws it: a small arrow that keeps a copy of the
 /// pixels under it, so moving it puts those pixels back rather than repainting
-/// a million of them.
+/// a million of them. When the display has a hardware cursor plane, the host
+/// draws the arrow above the scanout instead: the framebuffer holds no pointer
+/// pixels, a motion is one plane-position request, and a redraw underneath
+/// never has to lift the arrow first.
 struct Cursor {
     x: i32,
     y: i32,
@@ -1153,6 +1238,7 @@ struct Cursor {
     height: i32,
     under: [u32; (CURSOR_W * CURSOR_H) as usize],
     shown: bool,
+    hardware: bool,
 }
 
 impl Cursor {
@@ -1164,6 +1250,37 @@ impl Cursor {
             height: height as i32,
             under: [0; (CURSOR_W * CURSOR_H) as usize],
             shown: false,
+            hardware: false,
+        }
+    }
+
+    /// Install the arrow in the display's hardware cursor plane. Returns false
+    /// when the driver has no cursor plane, leaving the caller to draw it in
+    /// the framebuffer instead.
+    fn enable_hardware(&mut self, fd: i32, x: i32, y: i32) -> bool {
+        let pixels = hw_cursor_image();
+        let mut image = CursorImage {
+            x,
+            y,
+            width: HW_CURSOR_SIZE,
+            height: HW_CURSOR_SIZE,
+            hot_x: 0,
+            hot_y: 0,
+            pixels: pixels.as_ptr(),
+        };
+        let ret = ioctl(
+            fd,
+            libc::BKFBIO_SET_CURSOR as u64,
+            (&mut image as *mut CursorImage).cast(),
+        );
+        if ret == 0 {
+            self.hardware = true;
+            self.x = x;
+            self.y = y;
+            self.shown = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -1179,7 +1296,7 @@ impl Cursor {
     /// Put back what the arrow covered, without flushing the rectangle: the
     /// caller decides whether the restore is visible yet.
     fn lift(&mut self, canvas: &mut FbCanvas) {
-        if !self.shown {
+        if !self.shown || self.hardware {
             return;
         }
         for row in 0..CURSOR_H {
@@ -1199,6 +1316,17 @@ impl Cursor {
     /// `x`,`y` over a fresh copy of what is there now.
     fn follow(&mut self, canvas: &mut FbCanvas, fd: i32, x: i32, y: i32) {
         if self.shown && self.x == x && self.y == y {
+            return;
+        }
+        if self.hardware {
+            let mut pos = CursorPosition { x, y };
+            let _ = ioctl(
+                fd,
+                libc::BKFBIO_MOVE_CURSOR as u64,
+                (&mut pos as *mut CursorPosition).cast(),
+            );
+            self.x = x;
+            self.y = y;
             return;
         }
         if self.shown {
@@ -1233,27 +1361,6 @@ impl Cursor {
 /// The arrow itself: the same shape the boot console draws, one pixel per
 /// pixel, with an outline so it reads on a dark wallpaper and on a window.
 fn arrow(canvas: &mut FbCanvas, x: i32, y: i32) {
-    const ARROW: [(u16, u8); 19] = [
-        (0b1000_0000_0000, 1),
-        (0b1100_0000_0000, 2),
-        (0b1110_0000_0000, 3),
-        (0b1111_0000_0000, 4),
-        (0b1111_1000_0000, 5),
-        (0b1111_1100_0000, 6),
-        (0b1111_1110_0000, 7),
-        (0b1111_1111_0000, 8),
-        (0b1111_1111_1000, 9),
-        (0b1111_1111_1100, 10),
-        (0b1111_1111_1110, 11),
-        (0b1111_1111_0000, 8),
-        (0b1111_0111_0000, 7),
-        (0b1110_0011_1000, 7),
-        (0b1100_0011_1000, 7),
-        (0b1000_0001_1100, 6),
-        (0b0000_0001_1100, 6),
-        (0b0000_0000_1100, 4),
-        (0b0000_0000_0100, 3),
-    ];
     for &(dx, dy) in &[
         (-1, 0),
         (1, 0),
@@ -1867,7 +1974,14 @@ fn main() {
         println!("desk icon {} {x},{y}", app.name());
     }
     let mut cursor = Cursor::new(width, height);
-    cursor.follow(comp.canvas_mut(), fb, width as i32 / 2, height as i32 / 2);
+    let start_x = width as i32 / 2;
+    let start_y = height as i32 / 2;
+    if cursor.enable_hardware(fb, start_x, start_y) {
+        println!("desk cursor hardware");
+    } else {
+        println!("desk cursor software");
+        cursor.follow(comp.canvas_mut(), fb, start_x, start_y);
+    }
 
     // The self-test build clicks the two icons itself: the same icons a person
     // hits, the same programs, and the same windows, only without a pointer.

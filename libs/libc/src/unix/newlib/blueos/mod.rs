@@ -319,6 +319,14 @@ pub const FBIOPAN_DISPLAY: c_ulong = 0x4606;
 /// The argument is a `struct { u32 x, y, width, height; }` in visible-frame
 /// coordinates. Unlike `FBIOPAN_DISPLAY`, this never changes the scanout.
 pub const BKFBIO_FLUSH_RECT: c_ulong = 0x46F0;
+/// BlueKernel extension: install a 64x64 ARGB cursor plane image. The
+/// argument is a `struct FramebufferCursor` (position, size, hotspot, pixel
+/// pointer); a driver without a hardware cursor plane returns `ENOTTY`/`EIO`.
+pub const BKFBIO_SET_CURSOR: c_ulong = 0x46F1;
+/// BlueKernel extension: move the hardware cursor plane. The argument is a
+/// `struct FramebufferCursorPosition { i32 x, y; }` holding the pointer
+/// hotspot in visible-frame coordinates.
+pub const BKFBIO_MOVE_CURSOR: c_ulong = 0x46F2;
 pub const TCGETS: c_ulong = 0x5401;
 pub const TCSETS: c_ulong = 0x5402;
 pub const TCSETSW: c_ulong = 0x5403;

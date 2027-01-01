@@ -14,6 +14,7 @@
 // COUNT: desk icon terminal [0-9]+,[0-9]+ == 1
 // COUNT: desk icon paint [0-9]+,[0-9]+ == 1
 // COUNT: desk pointer [0-9]+ nodes == 1
+// COUNT: desk cursor hardware == 1
 //
 // The image booted the way a person boots it: `-M virt`, a virtio-gpu, and no
 // command line at all. The shell finds the panel, finds no request for the test

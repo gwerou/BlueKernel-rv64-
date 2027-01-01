@@ -282,9 +282,48 @@ impl FramebufferOps for VirtioGpuFramebuffer {
         self.dirty = false;
         Ok(())
     }
+
+    /// Install the 64x64 cursor plane image from `image` and show it at the
+    /// pointer hotspot `x`,`y`. The host renders the cursor above the scanout,
+    /// so moving the pointer no longer restores pixels, redraws the arrow and
+    /// flushes two rectangles per motion event.
+    fn set_cursor(
+        &mut self,
+        image: &[u8],
+        x: i32,
+        y: i32,
+        hot_x: u32,
+        hot_y: u32,
+    ) -> Result<(), ErrorKind> {
+        if image.len() != (CURSOR_SIZE * CURSOR_SIZE * 4) as usize
+            || hot_x >= CURSOR_SIZE
+            || hot_y >= CURSOR_SIZE
+        {
+            return Err(ErrorKind::InvalidInput);
+        }
+        let (cx, cy) = self.clamped_cursor(x, y);
+        self.gpu
+            .setup_cursor(image, cx, cy, hot_x, hot_y)
+            .map_err(device_error)
+    }
+
+    fn move_cursor(&mut self, x: i32, y: i32) -> Result<(), ErrorKind> {
+        let (cx, cy) = self.clamped_cursor(x, y);
+        self.gpu.move_cursor(cx, cy).map_err(device_error)
+    }
 }
 
+const CURSOR_SIZE: u32 = 64;
+
 impl VirtioGpuFramebuffer {
+    /// The virtio-gpu cursor position is unsigned; keep a pointer that leaves
+    /// the scanout pinned to its nearest edge instead of wrapping.
+    fn clamped_cursor(&self, x: i32, y: i32) -> (u32, u32) {
+        let cx = x.clamp(0, self.width.saturating_sub(1) as i32) as u32;
+        let cy = y.clamp(0, self.height.saturating_sub(1) as i32) as u32;
+        (cx, cy)
+    }
+
     /// Turn `offset .. offset + count` into a start index, or reject it.
     fn checked_range(&self, offset: u64, count: usize) -> Result<usize, ErrorKind> {
         let start = usize::try_from(offset).map_err(|_| ErrorKind::InvalidInput)?;
