@@ -17,8 +17,8 @@ use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use blueos_infra::tinyrwlock::RwLock;
 use embedded_io::ErrorKind;
 use libc::{
-    BKFBIO_FLUSH_RECT, FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO, FBIOPAN_DISPLAY,
-    FBIOPUT_VSCREENINFO,
+    BKFBIO_FLUSH_RECT, BKFBIO_MOVE_CURSOR, BKFBIO_SET_CURSOR, FBIOGET_FSCREENINFO,
+    FBIOGET_VSCREENINFO, FBIOPAN_DISPLAY, FBIOPUT_VSCREENINFO,
 };
 
 /// Linux framebuffer character-device major number.
@@ -157,8 +157,37 @@ pub struct FramebufferFlushRect {
     pub height: u32,
 }
 
+/// One hardware cursor plane image for [`FramebufferOps::set_cursor`].
+///
+/// The syscall layer copies the bitmap out of the caller's address space and
+/// rewrites `pixels` to a kernel buffer before the driver sees this struct, so
+/// the driver never dereferences a user pointer. `x`,`y` is the cursor image
+/// origin in visible-frame coordinates, and `hot_x`,`hot_y` is the pointer
+/// hotspot inside the image (always zero for the BlueOS arrow).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct FramebufferCursor {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+    pub pixels: usize,
+}
+
+/// Position update for an already installed hardware cursor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct FramebufferCursorPosition {
+    pub x: i32,
+    pub y: i32,
+}
+
 const _: [(); 12] = [(); core::mem::size_of::<FramebufferBitfield>()];
 const _: [(); 16] = [(); core::mem::size_of::<FramebufferFlushRect>()];
+const _: [(); 32] = [(); core::mem::size_of::<FramebufferCursor>()];
+const _: [(); 8] = [(); core::mem::size_of::<FramebufferCursorPosition>()];
 const _: [(); 80] = [(); core::mem::size_of::<FramebufferFixedInfo>()];
 const _: [(); 160] = [(); core::mem::size_of::<FramebufferVariableInfo>()];
 
@@ -259,6 +288,29 @@ pub trait FramebufferOps {
     fn pan(&mut self, yoffset: u32) -> Result<(), ErrorKind> {
         let _ = yoffset;
         self.flush()
+    }
+
+    /// Install a hardware cursor plane image and place it at `x`,`y`.
+    ///
+    /// `image` holds `width * height` 32-bit pixels in the scanout's format
+    /// (little-endian `0xAARRGGBB`, alpha zero meaning transparent). Devices
+    /// without a cursor plane keep the default error so a compositor falls
+    /// back to drawing the pointer into the framebuffer.
+    fn set_cursor(
+        &mut self,
+        _image: &[u8],
+        _x: i32,
+        _y: i32,
+        _hot_x: u32,
+        _hot_y: u32,
+    ) -> Result<(), ErrorKind> {
+        Err(ErrorKind::Unsupported)
+    }
+
+    /// Move an installed hardware cursor plane to `x`,`y` without uploading
+    /// the image again.
+    fn move_cursor(&mut self, _x: i32, _y: i32) -> Result<(), ErrorKind> {
+        Err(ErrorKind::Unsupported)
     }
 }
 
@@ -410,6 +462,36 @@ impl<T: FramebufferOps + 'static> Device for FramebufferDevice<T> {
                 let requested_info =
                     unsafe { load_user_variable_info(arg as *const FramebufferVariableInfo)? };
                 self.ops.write().pan(requested_info.yoffset)
+            }
+            req if req == BKFBIO_SET_CURSOR as u32 => {
+                if arg == 0 {
+                    return Err(ErrorKind::InvalidInput);
+                }
+                let cursor = unsafe { core::ptr::read_unaligned(arg as *const FramebufferCursor) };
+                if cursor.width == 0
+                    || cursor.height == 0
+                    || cursor.hot_x >= cursor.width
+                    || cursor.hot_y >= cursor.height
+                    || cursor.pixels == 0
+                {
+                    return Err(ErrorKind::InvalidInput);
+                }
+                let len = (cursor.width as usize)
+                    .checked_mul(cursor.height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or(ErrorKind::InvalidInput)?;
+                let image = unsafe { core::slice::from_raw_parts(cursor.pixels as *const u8, len) };
+                self.ops
+                    .write()
+                    .set_cursor(image, cursor.x, cursor.y, cursor.hot_x, cursor.hot_y)
+            }
+            req if req == BKFBIO_MOVE_CURSOR as u32 => {
+                if arg == 0 {
+                    return Err(ErrorKind::InvalidInput);
+                }
+                let pos =
+                    unsafe { core::ptr::read_unaligned(arg as *const FramebufferCursorPosition) };
+                self.ops.write().move_cursor(pos.x, pos.y)
             }
             req if req == FBIOPUT_VSCREENINFO as u32 => {
                 let requested_info =
